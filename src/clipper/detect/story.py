@@ -26,6 +26,7 @@ import numpy as np
 from ..config import DetectionSettings
 from ..ffmpeg import FFmpegBinaries, FFmpegError, make_thumbnail
 from ..gpu import (
+    GpuMemory,
     VramCheck,
     VramError,
     check_vram,
@@ -48,6 +49,7 @@ from .ears import AudioReading, listen_clip
 from .hud import HudLine, HudReading, chat_cue, display_text, event_lines, read_hud
 from .llama_runtime import (
     LFM3_OMNI_2B,
+    active_server,
     expected_runtime_mb,
     model_spec,
 )
@@ -1218,6 +1220,24 @@ class _VramPlan:
     check: VramCheck | None = None
 
 
+def _missing_vram_check(spec, snapshot: GpuMemory | None) -> VramCheck | None:
+    """Return a failing headroom check only when a model is not already loaded.
+
+    A resident llama-server already owns its VRAM. Re-checking the full model
+    allocation against free memory would reject every file after the first one
+    in a batch, even though the server can be reused.
+    """
+
+    if spec is None or active_server(spec.id) is not None:
+        return None
+    check = check_vram(
+        expected_runtime_mb(spec),
+        label=spec.name,
+        memory=snapshot,
+    )
+    return check if check.known and not check.fits else None
+
+
 def _serial_plan(
     settings: DetectionSettings,
     ears_is_main: bool,
@@ -1231,7 +1251,13 @@ def _serial_plan(
         return _VramPlan(True, "low_power")
     if main_spec is None or ears_spec is None:
         return _VramPlan(False, "not_needed")
-    expected_mb = expected_runtime_mb(main_spec) + expected_runtime_mb(ears_spec)
+    expected_mb = 0
+    if active_server(main_spec.id) is None:
+        expected_mb += expected_runtime_mb(main_spec)
+    if active_server(ears_spec.id) is None:
+        expected_mb += expected_runtime_mb(ears_spec)
+    if expected_mb <= 0:
+        return _VramPlan(False, "resident")
     memory = query_nvidia_memory()
     check = check_vram(
         expected_mb,
@@ -1501,25 +1527,16 @@ def direct_clip(
         if vram_plan.check is not None
         else query_nvidia_memory()
     )
-    if main_spec is not None:
-        main_check = check_vram(
-            expected_runtime_mb(main_spec),
-            label=main_spec.name,
-            memory=snapshot,
+    main_check = _missing_vram_check(main_spec, snapshot)
+    if main_check is not None:
+        raise AIError(
+            f"Insufficient free VRAM to safely initialise {main_spec.name}. "
+            f"{main_check.message} Close GPU-heavy applications or use the "
+            "Lite model."
         )
-        if main_check.known and not main_check.fits:
-            raise AIError(
-                f"Insufficient free VRAM to safely initialise {main_spec.name}. "
-                f"{main_check.message} Close GPU-heavy applications or use the "
-                "Lite model."
-            )
     if settings.ai_ears and not ears_is_main and ears_target is not None:
-        ears_check = check_vram(
-            expected_runtime_mb(ears_target),
-            label=ears_target.name,
-            memory=snapshot,
-        )
-        if ears_check.known and not ears_check.fits:
+        ears_check = _missing_vram_check(ears_target, snapshot)
+        if ears_check is not None:
             raise AIError(
                 f"Insufficient free VRAM to safely initialise {ears_target.name}. "
                 f"{ears_check.message} Close GPU-heavy applications, turn off "

@@ -4714,6 +4714,26 @@ class MainWindow(QMainWindow):
                 self.tree.addTopLevelItem(item)
                 if first_clip is None:
                     first_clip = item
+            if not analysis.clips:
+                warning = next(
+                    (
+                        str(text).strip()
+                        for text in analysis.warnings
+                        if str(text).strip()
+                    ),
+                    "",
+                )
+                if warning:
+                    item = QTreeWidgetItem(
+                        ["", analysis.name, "", "", "", "", warning]
+                    )
+                    item.setToolTip(1, analysis.path)
+                    item.setToolTip(
+                        6,
+                        "\n".join(str(text) for text in analysis.warnings),
+                    )
+                    item.setForeground(6, QColor("#d8a23f"))
+                    self.tree.addTopLevelItem(item)
         self.tree.blockSignals(False)
         self.select_all_btn.show()
         self.select_none_btn.show()

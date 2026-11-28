@@ -157,6 +157,13 @@ def test_desktop_exposes_library_presets_evidence_and_queue() -> None:
     assert "Only when idle" in source
 
 
+def test_empty_scan_warnings_are_rendered_in_the_tree() -> None:
+    source = inspect.getsource(MainWindow._append_analysis)
+    assert "analysis.warnings" in source
+    assert 'QColor("#d8a23f")' in source
+    assert "addTopLevelItem" in source
+
+
 def test_ai_model_picker_only_lists_bundled_and_local_server_models() -> None:
     source = inspect.getsource(MainWindow._populate_ai_model_combo)
     assert '"Ollama"' not in source

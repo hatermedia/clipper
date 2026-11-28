@@ -52,9 +52,16 @@ Security and consistency fixes from a full code audit.
 - CI runs the test suite and a desktop smoke test on Windows and builds and
   probes the Docker image.
 
+### Fixed
+
+- The AI Director reuses an already-running model server instead of rejecting
+  later files in a batch with a false low-VRAM error.
+- Files that finish with warnings but no clips now appear in the highlights
+  list, so the reason is visible instead of an unexplained empty scan.
+
 ## [0.9.0] - 2026-11-28
 
-Local test build. Not published.
+Windows x64 release.
 
 ### Added
 

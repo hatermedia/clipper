@@ -650,6 +650,41 @@ def test_vram_guard_is_conservative_without_telemetry(monkeypatch) -> None:
     assert story._vram_requires_serial(MINICPM_O_4_5, LFM3_OMNI_2B)
 
 
+def test_missing_vram_check_skips_an_already_resident_model(monkeypatch) -> None:
+    from clipper.detect.llama_runtime import MINICPM_O_4_5
+
+    monkeypatch.setattr(story, "active_server", lambda _model_id: object())
+    monkeypatch.setattr(
+        story,
+        "check_vram",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("resident model must not be re-checked")
+        ),
+    )
+    assert story._missing_vram_check(MINICPM_O_4_5, None) is None
+
+
+def test_serial_plan_treats_resident_servers_as_no_extra_allocation(
+    monkeypatch,
+) -> None:
+    from clipper.detect.llama_runtime import LFM3_OMNI_2B, MINICPM_O_4_5
+
+    settings = DetectionSettings(ai=True, ai_ears=True, low_power=False)
+    monkeypatch.setattr(story, "active_server", lambda _model_id: object())
+    monkeypatch.setattr(
+        story,
+        "query_nvidia_memory",
+        lambda: (_ for _ in ()).throw(
+            AssertionError("resident pair needs no new headroom")
+        ),
+    )
+    plan = story._serial_plan(
+        settings, False, MINICPM_O_4_5, LFM3_OMNI_2B
+    )
+    assert plan.serial is False
+    assert plan.reason == "resident"
+
+
 def test_serial_plan_low_power_forces_serial(monkeypatch) -> None:
     from clipper.detect.llama_runtime import LFM3_OMNI_2B, MINICPM_O_4_5
     from clipper.gpu import GpuMemory
