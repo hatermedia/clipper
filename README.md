@@ -11,11 +11,11 @@ no uploads, no browser.
 
 *Workflow demo: select footage, detect highlights, preview, and export. [Watch the full MP4](https://raw.githubusercontent.com/hatermedia/clipper/main/docs/media/demo.mp4).*
 
-**Website:** [hatermedia.github.io/clipper](https://hatermedia.github.io/clipper/) | **Latest release:** [v0.9.0](https://github.com/hatermedia/clipper/releases/tag/v0.9.0)
+**Website:** [hatermedia.github.io/clipper](https://hatermedia.github.io/clipper/) | **Latest release:** [v0.9.1](https://github.com/hatermedia/clipper/releases/tag/v0.9.1)
 
 ## Install
 
-**Windows 10/11 installer (recommended):** [Download ClipperSetup-0.9.0.exe](https://github.com/hatermedia/clipper/releases/download/v0.9.0/ClipperSetup-0.9.0.exe)
+**Windows 10/11 installer (recommended):** [Download ClipperSetup-0.9.1.exe](https://github.com/hatermedia/clipper/releases/download/v0.9.1/ClipperSetup-0.9.1.exe)
 
 - Per-user install, no admin prompt
 - Installs to `%LOCALAPPDATA%\Programs\Clipper`
@@ -43,10 +43,10 @@ The llama.cpp runtime is a separate download of 749 MB (715 MiB), and about
 Running a newer installer over an older install reuses the same per-user folder
 and overwrites it in place. It does not create a second Clipper installation.
 
-Prefer a portable copy? [Download the native zip](https://github.com/hatermedia/clipper/releases/download/v0.9.0/clipper-0.9.0-windows-x64-native.zip)
+Prefer a portable copy? [Download the native zip](https://github.com/hatermedia/clipper/releases/download/v0.9.1/clipper-0.9.1-windows-x64-native.zip)
 and run `Clipper.exe`. Both packages include `BUILD_INFO.txt` with the version,
 full build commit, build date, platform, and tool versions; `Clipper.exe`
-reports 0.9.0 file and product versions in Windows Explorer.
+reports 0.9.1 file and product versions in Windows Explorer.
 
 ### Requirements
 
@@ -115,7 +115,7 @@ Clipper 0.9 adds the post-detection workflow:
 
 See [docs/WORKFLOW_0.9.md](docs/WORKFLOW_0.9.md) for behavior, storage, CLI
 examples, and current limitations, or the
-[0.9.0 release notes](docs/RELEASE_NOTES_v0.9.0.md) for the feature summary.
+[0.9.1 release notes](docs/RELEASE_NOTES_v0.9.1.md) for the release summary.
 
 ## First run and local AI
 

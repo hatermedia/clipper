@@ -4,9 +4,9 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.1] - 2026-11-29
 
-Security and consistency fixes from a full code audit.
+Security hardening, consistency fixes, and reliable batch scanning.
 
 ### Security
 
