@@ -1220,16 +1220,29 @@ class _VramPlan:
     check: VramCheck | None = None
 
 
-def _missing_vram_check(spec, snapshot: GpuMemory | None) -> VramCheck | None:
+def _missing_vram_check(
+    spec, snapshot: GpuMemory | None, adjust_mb: int = 0
+) -> VramCheck | None:
     """Return a failing headroom check only when a model is not already loaded.
 
     A resident llama-server already owns its VRAM. Re-checking the full model
     allocation against free memory would reject every file after the first one
     in a batch, even though the server can be reused.
+
+    ``adjust_mb`` credits memory that a serial swap frees just before this
+    model loads, so the preflight measures the moment the load actually
+    happens instead of the current residency.
     """
 
     if spec is None or active_server(spec.id) is not None:
         return None
+    if adjust_mb > 0 and snapshot is not None:
+        # Memory the serial swap frees before this model loads.
+        snapshot = replace(
+            snapshot,
+            free_mb=snapshot.free_mb + int(adjust_mb),
+            used_mb=max(0, snapshot.used_mb - int(adjust_mb)),
+        )
     check = check_vram(
         expected_runtime_mb(spec),
         label=spec.name,
@@ -1269,6 +1282,26 @@ def _serial_plan(
     if not check.fits:
         return _VramPlan(True, "insufficient", check)
     return _VramPlan(False, "available", check)
+
+
+def _preflight_adjustments(serial_swap: bool, main_spec, ears_spec) -> tuple[int, int]:
+    """Credit VRAM the serial swap frees before each model loads.
+
+    The swap stops the resident model before loading the other one, so a
+    preflight for the not-yet-resident model may count the resident model's
+    footprint as memory that is about to be freed. Returns (main_adjust,
+    ears_adjust).
+    """
+
+    if not serial_swap:
+        return 0, 0
+    main_adjust = 0
+    ears_adjust = 0
+    if main_spec is not None and active_server(main_spec.id) is not None:
+        ears_adjust = expected_runtime_mb(main_spec)
+    if ears_spec is not None and active_server(ears_spec.id) is not None:
+        main_adjust = expected_runtime_mb(ears_spec)
+    return main_adjust, ears_adjust
 
 
 def _vram_requires_serial(main_spec, ears_spec) -> bool:
@@ -1527,7 +1560,10 @@ def direct_clip(
         if vram_plan.check is not None
         else query_nvidia_memory()
     )
-    main_check = _missing_vram_check(main_spec, snapshot)
+    main_adjust, ears_adjust = _preflight_adjustments(
+        serial_swap, main_spec, ears_target
+    )
+    main_check = _missing_vram_check(main_spec, snapshot, adjust_mb=main_adjust)
     if main_check is not None:
         raise VramError(
             f"Insufficient free VRAM to safely initialise {main_spec.name}. "
@@ -1535,7 +1571,9 @@ def direct_clip(
             "Lite model."
         )
     if settings.ai_ears and not ears_is_main and ears_target is not None:
-        ears_check = _missing_vram_check(ears_target, snapshot)
+        ears_check = _missing_vram_check(
+            ears_target, snapshot, adjust_mb=ears_adjust
+        )
         if ears_check is not None:
             raise VramError(
                 f"Insufficient free VRAM to safely initialise {ears_target.name}. "

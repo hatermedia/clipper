@@ -685,6 +685,73 @@ def test_serial_plan_treats_resident_servers_as_no_extra_allocation(
     assert plan.reason == "resident"
 
 
+def test_preflight_credits_the_resident_model_in_serial_swap(monkeypatch) -> None:
+    from clipper.detect.llama_runtime import LFM3_OMNI_2B, MINICPM_O_4_5
+
+    monkeypatch.setattr(
+        story,
+        "active_server",
+        lambda model_id: object() if model_id == MINICPM_O_4_5.id else None,
+    )
+    assert story._preflight_adjustments(True, MINICPM_O_4_5, LFM3_OMNI_2B) == (
+        0,
+        6600,
+    )
+    assert story._preflight_adjustments(False, MINICPM_O_4_5, LFM3_OMNI_2B) == (
+        0,
+        0,
+    )
+
+
+def test_preflight_adjustments_credit_a_resident_ears_model(monkeypatch) -> None:
+    from clipper.detect.llama_runtime import LFM3_OMNI_2B, MINICPM_O_4_5
+
+    monkeypatch.setattr(
+        story,
+        "active_server",
+        lambda model_id: object() if model_id == LFM3_OMNI_2B.id else None,
+    )
+    assert story._preflight_adjustments(True, MINICPM_O_4_5, LFM3_OMNI_2B) == (
+        3000,
+        0,
+    )
+
+
+def test_missing_vram_check_accepts_a_serial_swap_credit(monkeypatch) -> None:
+    from clipper.detect.llama_runtime import LFM3_OMNI_2B
+    from clipper.gpu import GpuMemory
+
+    monkeypatch.setattr(story, "active_server", lambda _model_id: None)
+    snap = GpuMemory(
+        index=0,
+        name="RTX 3080",
+        uuid="GPU-0",
+        total_mb=10240,
+        used_mb=7440,
+        free_mb=2800,
+    )
+    assert story._missing_vram_check(LFM3_OMNI_2B, snap) is not None
+    assert story._missing_vram_check(LFM3_OMNI_2B, snap, adjust_mb=6600) is None
+
+
+def test_missing_vram_check_still_fails_when_the_card_is_too_small(
+    monkeypatch,
+) -> None:
+    from clipper.detect.llama_runtime import MINICPM_O_4_5
+    from clipper.gpu import GpuMemory
+
+    monkeypatch.setattr(story, "active_server", lambda _model_id: None)
+    snap = GpuMemory(
+        index=0,
+        name="RTX 3050",
+        uuid="GPU-0",
+        total_mb=4096,
+        used_mb=3596,
+        free_mb=500,
+    )
+    assert story._missing_vram_check(MINICPM_O_4_5, snap, adjust_mb=6600) is not None
+
+
 def test_serial_plan_low_power_forces_serial(monkeypatch) -> None:
     from clipper.detect.llama_runtime import LFM3_OMNI_2B, MINICPM_O_4_5
     from clipper.gpu import GpuMemory
