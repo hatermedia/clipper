@@ -99,6 +99,15 @@ llama API keys, and prompt fencing. The installer remains unsigned and
 `UPDATE_PUBLIC_KEYS` is empty, so checksum-signature enforcement is not active
 for this release.
 
+## Published website and downloads
+
+- `https://hatermedia.github.io/clipper/` serves the 0.9.1 page from `main`.
+- The 0.9.1 installer and portable zip links resolve with the published byte
+  sizes; `RELEASE_NOTES_v0.9.1.md` and this validation record return HTTP 200.
+- Both release files were downloaded again from the public v0.9.1 release and
+  their SHA-256 values matched the table above.
+- GitHub reports v0.9.1 as the latest release, not a draft or prerelease.
+
 ## Remaining limitations
 
 - The installer is unsigned, so SmartScreen warnings remain.
