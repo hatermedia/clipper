@@ -1,0 +1,385 @@
+name: release
+
+# Builds the Windows installer + portable zip and publishes them to GitHub
+# Releases when a v* tag is pushed. The actual packaging logic lives in
+# packaging\build_installer.ps1; this workflow only provisions the toolchain
+# (pinned FFmpeg, NSIS 3.11, venv), guards the inputs, and uploads results.
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Never cancel a half-finished release run: artifacts are uploaded at the end.
+  cancel-in-progress: false
+
+jobs:
+  windows-release:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # Qt tests run without a display.
+      QT_QPA_PLATFORM: offscreen
+      # packaging\build_desktop.ps1 copies ffmpeg.exe/ffprobe.exe from this
+      # directory when the variable is set, so the build never depends on
+      # whatever FFmpeg happens to be preinstalled on the runner. It sits in
+      # the workspace, so the staging step below also adds it to
+      # .git\info\exclude to keep `git status --porcelain` clean.
+      CLIPPER_FFMPEG_DIR: "${{ github.workspace }}\\tools\\ffmpeg\\bin"
+    steps:
+      # Must run BEFORE checkout: packaging\build_desktop.ps1 and
+      # build_installer.ps1 refuse a dirty tree (`git status --porcelain`).
+      # A CRLF-rewriting checkout would leave every text file modified, so the
+      # repository has to be materialised byte-exact.
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Setting core.autocrlf=false before checkout"
+          git config --global core.autocrlf false
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # Idempotency guard: a release for the tag may already exist (published
+      # manually from pre-validated artifacts, or a previous run got as far as
+      # uploading). In that case every build/upload step below is skipped so we
+      # never spend 90 minutes rebuilding or overwrite a published release.
+      # The non-zero exit of `gh release view` is handled here instead of with
+      # continue-on-error, so the step itself always succeeds.
+      - name: Does the release already exist?
+        id: exists
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          Write-Host "Checking for an existing GitHub release for '$tag' in $env:GITHUB_REPOSITORY ..."
+
+          # A missing release is the normal path and gh reports it on stderr.
+          # ErrorActionPreference is relaxed around the call so that diagnostic
+          # output can never terminate the step; the exit code decides instead.
+          $stdout = Join-Path $env:RUNNER_TEMP 'gh-release-view.out'
+          $stderr = Join-Path $env:RUNNER_TEMP 'gh-release-view.err'
+          $strict = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag --repo $env:GITHUB_REPOSITORY 1> $stdout 2> $stderr
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $strict
+
+          if ($code -eq 0) {
+            Write-Host "Release '$tag' already exists. Nothing to build or publish."
+            Get-Content $stdout -ErrorAction SilentlyContinue | Write-Host
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=true'
+          }
+          else {
+            Write-Host "No existing release for '$tag' (gh exit code $code). Proceeding with the build."
+            Get-Content $stderr -ErrorAction SilentlyContinue | Write-Host
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=false'
+          }
+
+      # The bundled GPL FFmpeg is pinned by hash. A silent rollover of the
+      # gyan.dev build would change the binaries (and the GPL corresponding-
+      # source obligation recorded in FFMPEG_SOURCE_MANIFEST.txt), so a hash
+      # mismatch must abort the release rather than ship something new.
+      - name: Stage pinned FFmpeg binaries
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $pins = [ordered]@{
+            'ffmpeg.exe'  = 'ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07'
+            'ffprobe.exe' = 'df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08'
+          }
+          $url = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+          $work = Join-Path $env:RUNNER_TEMP 'ffmpeg-release'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-release-essentials.zip'
+
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $work | Out-Null
+
+          Write-Host "Downloading $url"
+          Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+          Expand-Archive -Path $zip -DestinationPath $work -Force
+
+          $binDir = $env:CLIPPER_FFMPEG_DIR
+          New-Item -ItemType Directory -Force $binDir | Out-Null
+
+          # The binaries live inside the checkout (CLIPPER_FFMPEG_DIR points at
+          # $GITHUB_WORKSPACE\tools\ffmpeg\bin) but must not make the tree look
+          # dirty: build_desktop.ps1 / build_installer.ps1 run
+          # `git status --porcelain` and abort. .git\info\exclude is
+          # checkout-local, so this keeps the tracked tree untouched.
+          $exclude = Join-Path $env:GITHUB_WORKSPACE '.git\info\exclude'
+          if ((Test-Path $exclude) -and -not (Select-String -Path $exclude -Pattern '^/?tools/?$' -Quiet)) {
+            Add-Content -Path $exclude -Value 'tools/'
+            Write-Host "Excluded tools/ from git status (checkout-local .git/info/exclude)"
+          }
+
+          foreach ($name in $pins.Keys) {
+            $found = Get-ChildItem -Path $work -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "Could not find $name in the downloaded FFmpeg archive." }
+            $actual = (Get-FileHash $found.FullName -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $pins[$name]) {
+              throw "SHA-256 mismatch for ${name}: expected $($pins[$name]), got $actual. Refusing to release a changed FFmpeg build."
+            }
+            Copy-Item $found.FullName (Join-Path $binDir $name) -Force
+            Write-Host "Verified $name ($actual) -> $binDir"
+          }
+
+      # build_installer.ps1 hardcodes %USERPROFILE%\tools\nsis\nsis-3.11\
+      # makensis.exe, so the zip (which contains a top-level nsis-3.11 folder)
+      # is unpacked into %USERPROFILE%\tools\nsis and the exact path asserted.
+      - name: Install NSIS 3.11
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          $expected = 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
+          $url = 'https://phoenixnap.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1'
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+          $target = Join-Path $env:USERPROFILE 'tools\nsis'
+
+          # Prefer curl: it follows SourceForge's mirror interstitial, which
+          # Invoke-WebRequest has been observed to leave as an HTML page. The
+          # hash check below is what actually authenticates the download.
+          Write-Host "Downloading $url"
+          $strict = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          & curl.exe -fsSL -o $zip $url
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $strict
+          if ($code -ne 0) { throw "curl failed to download NSIS (exit code $code)." }
+
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) {
+            throw "SHA-256 mismatch for the NSIS archive: expected $expected, got $actual."
+          }
+
+          Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $target -Force
+
+          $makensis = Join-Path $target 'nsis-3.11\makensis.exe'
+          if (-not (Test-Path $makensis)) { throw "makensis.exe not found at $makensis." }
+          Write-Host "NSIS ready: $makensis"
+
+      # The packaging scripts hardcode <repo>\.venv\Scripts\python.exe.
+      # pyinstaller and PySide6 are pinned so the frozen app and the wheel set
+      # stay byte-reproducible with what was validated for this tag.
+      - name: Create build venv
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Creating .venv with $((Get-Command python).Source)"
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
+
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed ($LASTEXITCODE)" }
+
+          .\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop]" "pyinstaller==6.22.3" "PySide6==6.12.0"
+          if ($LASTEXITCODE -ne 0) { throw "dependency install failed ($LASTEXITCODE)" }
+
+      # The installer, the app's self-report and the release title must all
+      # agree; tagging vX.Y.Z while the package still says something else is
+      # caught here instead of after a 90-minute build.
+      - name: Version guard
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          Write-Host "Tag '$tag' implies version '$version'"
+          $appVersion = (& .\.venv\Scripts\python.exe -c "import clipper; print(clipper.__version__)" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not read clipper.__version__ ($LASTEXITCODE)." }
+          Write-Host "src\clipper\__init__.py reports '$appVersion'"
+          if ($appVersion -ne $version) {
+            Write-Host "::error::Version mismatch: tag '$tag' implies '$version' but src\clipper\__init__.py says '$appVersion'. Bump the version before tagging."
+            exit 1
+          }
+
+      - name: Unit tests
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Running pytest"
+          .\.venv\Scripts\python.exe -m pytest -q
+          if ($LASTEXITCODE -ne 0) { throw "pytest failed ($LASTEXITCODE)" }
+
+      # GPL compliance: stage the corresponding source tarballs and pre-seed
+      # SHA256SUMS.txt with their hashes (bare filenames, two spaces, lowercase
+      # hex). build_installer.ps1 keeps any line that is not one of its own
+      # artifacts and appends the installer/zip hashes, so the published
+      # SHA256SUMS.txt lists the tarballs and the manifest too.
+      - name: Stage GPL corresponding source
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+
+          Write-Host "Downloading hash-verified FFmpeg/x264/x265 source tarballs"
+          # The script sets $ErrorActionPreference='Stop' itself and throws on a
+          # hash mismatch or failed download, so a terminating error propagates
+          # to this step. ($LASTEXITCODE is not meaningful for a .ps1 call.)
+          & .\packaging\fetch_ffmpeg_source.ps1
+
+          $releaseDir = 'packaging\release'
+          New-Item -ItemType Directory -Force $releaseDir | Out-Null
+          Copy-Item 'packaging\FFMPEG_SOURCE_MANIFEST.txt' (Join-Path $releaseDir 'FFMPEG_SOURCE_MANIFEST.txt') -Force
+
+          $uploaded = @(Get-ChildItem -Path (Join-Path $releaseDir 'ffmpeg-source') -File -Filter '*.tar.gz' | Sort-Object Name)
+          if ($uploaded.Count -ne 3) { throw "Expected 3 source tarballs, found $($uploaded.Count)." }
+          $uploaded += Get-Item (Join-Path $releaseDir 'FFMPEG_SOURCE_MANIFEST.txt')
+
+          $lines = foreach ($file in $uploaded) {
+            $hash = (Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower()
+            "$hash  $($file.Name)"
+          }
+          Set-Content -Path (Join-Path $releaseDir 'SHA256SUMS.txt') -Value $lines -Encoding ascii
+          Write-Host "Pre-seeded $releaseDir\SHA256SUMS.txt:"
+          $lines | ForEach-Object { Write-Host "  $_" }
+
+      - name: Build installer and portable zip
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          # Optional offline Ed25519 release key. When unset the parameter is
+          # omitted and packaging\build_installer.ps1 produces unsigned
+          # checksums (a build with UPDATE_PUBLIC_KEYS set will refuse them).
+          CLIPPER_SIGNING_KEY: ${{ secrets.CLIPPER_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          Write-Host "Building Clipper $version from tag $tag"
+
+          $params = @{}
+          if ($env:CLIPPER_SIGNING_KEY) {
+            # sign_release.py reads the key from a file path. The secret may be
+            # either a path (self-hosted runner) or the 32-byte hex seed itself,
+            # so materialise a seed into the runner's temp dir when needed.
+            $key = $env:CLIPPER_SIGNING_KEY.Trim()
+            if (-not (Test-Path $key)) {
+              if ($key -notmatch '^[0-9a-fA-F]{64}$') {
+                throw "CLIPPER_SIGNING_KEY is neither an existing key file nor a 64-character hex Ed25519 seed."
+              }
+              $keyPath = Join-Path $env:RUNNER_TEMP 'clipper-release.key'
+              Set-Content -Path $keyPath -Value $key -Encoding ascii -NoNewline
+              $key = $keyPath
+              Write-Host "Signing with the key material supplied in CLIPPER_SIGNING_KEY"
+            }
+            else {
+              Write-Host "Signing with the key file supplied in CLIPPER_SIGNING_KEY"
+            }
+            $params['SigningKey'] = $key
+          }
+          else {
+            Write-Host "CLIPPER_SIGNING_KEY is not set; checksums will be unsigned."
+          }
+
+          $root = $env:GITHUB_WORKSPACE
+          $releaseDir = Join-Path $root 'packaging\release'
+          Push-Location $root
+          try {
+            # build_installer.ps1 throws on any failure (it sets
+            # $ErrorActionPreference='Stop' itself) and does Set-Location
+            # packaging\, so the location is restored explicitly afterwards and
+            # all paths below are absolute.
+            & (Join-Path $root 'packaging\build_installer.ps1') @params
+          }
+          finally {
+            Pop-Location
+          }
+
+          foreach ($artifact in @(
+            (Join-Path $releaseDir "ClipperSetup-$version.exe"),
+            (Join-Path $releaseDir "clipper-$version-windows-x64-native.zip"),
+            (Join-Path $releaseDir 'SHA256SUMS.txt'),
+            (Join-Path $releaseDir "SHA256SUMS-$version.txt")
+          )) {
+            if (-not (Test-Path $artifact)) { throw "Expected artifact missing: $artifact" }
+            $hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
+            Write-Host "Artifact $artifact ($hash)"
+          }
+          $sig = Join-Path $releaseDir "SHA256SUMS-$version.txt.sig"
+          if (Test-Path $sig) { Write-Host "Signature present: $sig" }
+
+      - name: Publish release
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          $releaseDir = 'packaging\release'
+
+          $files = @(
+            (Join-Path $releaseDir "ClipperSetup-$version.exe"),
+            (Join-Path $releaseDir "clipper-$version-windows-x64-native.zip"),
+            (Join-Path $releaseDir 'SHA256SUMS.txt'),
+            (Join-Path $releaseDir "SHA256SUMS-$version.txt")
+          )
+          $sig = Join-Path $releaseDir "SHA256SUMS-$version.txt.sig"
+          if (Test-Path $sig) { $files += $sig }
+          else { Write-Host "No signature file ($sig); uploading unsigned checksums." }
+
+          $files += @(Get-ChildItem -Path (Join-Path $releaseDir 'ffmpeg-source') -File -Filter '*.tar.gz' | Sort-Object Name | ForEach-Object { $_.FullName })
+          $files += (Join-Path $releaseDir 'FFMPEG_SOURCE_MANIFEST.txt')
+
+          foreach ($file in $files) {
+            if (-not (Test-Path $file)) { throw "Release asset missing: $file" }
+          }
+
+          $ghArgs = @(
+            'release', 'create', $tag,
+            '--repo', $env:GITHUB_REPOSITORY,
+            '--title', "Clipper $tag"
+          )
+          # Prefer docs\RELEASE_NOTES_<version>.md as specified; the repository's
+          # existing notes are named with the tag (RELEASE_NOTES_vX.Y.Z.md), so
+          # that spelling is checked as a fallback before letting gh generate.
+          $notes = "docs\RELEASE_NOTES_$version.md"
+          if (-not (Test-Path $notes)) { $notes = "docs\RELEASE_NOTES_$tag.md" }
+          if (Test-Path $notes) {
+            Write-Host "Using release notes: $notes"
+            $ghArgs += @('--notes-file', $notes)
+          }
+          else {
+            Write-Host "No release notes for $tag; letting gh generate notes."
+            $ghArgs += '--generate-notes'
+          }
+          $ghArgs += $files
+
+          Write-Host "Publishing $tag with $($files.Count) assets"
+          # Relaxed around the call so gh's stderr diagnostics surface as
+          # output instead of a terminating error; the exit code is checked.
+          $strict = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh @ghArgs
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = $strict
+          if ($code -ne 0) { throw "gh release create failed ($code)" }
+          Write-Host "Release $tag published."
