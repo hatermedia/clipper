@@ -4,6 +4,26 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.4] - 2026-11-30
+
+Multi-file scans with Audio ears no longer stop on the second file, and
+restarting the app applies a downloaded update.
+
+### Fixed
+
+- The VRAM preflight ran before the serial model swap, so a folder scan with a
+  vision model plus Audio ears could process the first file and then stop on
+  the second with a false "insufficient free VRAM" for the ears model. The
+  preflight now measures the moment the model actually loads. A model that
+  cannot fit even after the swap still stops the scan honestly.
+
+### Added
+
+- Restarting Clipper automatically installs an update downloaded in a previous
+  session, after the same version and SHA-256 checks as before. A scan or queue
+  job that is already running defers the install behind the
+  "Restart and install" button. Downloads made mid-session still ask first.
+
 ## [0.9.3] - 2026-11-29
 
 Clearer failures, and failed scans are no longer treated as done.
