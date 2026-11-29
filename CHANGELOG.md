@@ -4,6 +4,23 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.3] - 2026-11-29
+
+Clearer failures, and failed scans are no longer treated as done.
+
+### Fixed
+
+- The full failure reason is available for a file that produced no clips: hover
+  the row, or open **Why this clip?**. It was previously cut off at the end of
+  the row.
+- The status line now says the scan stopped and why, instead of claiming the
+  result was saved as if it succeeded.
+- A watch-folder or queue job that fails on GPU memory is marked failed and is
+  not remembered as "already scanned", so it runs again once the GPU is free.
+- The single-instance lock now waits briefly for the previous copy to exit, so
+  the app opens normally after **Restart and install** instead of reporting that
+  another Clipper is already running.
+
 ## [0.9.2] - 2026-11-29
 
 Batch scans stop immediately when the GPU cannot fit the AI model.

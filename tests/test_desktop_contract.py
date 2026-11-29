@@ -164,6 +164,45 @@ def test_empty_scan_warnings_are_rendered_in_the_tree() -> None:
     assert "addTopLevelItem" in source
 
 
+def test_failed_files_show_the_full_reason() -> None:
+    source = inspect.getsource(MainWindow._append_analysis)
+    assert "ROLE_ERROR" in source
+    assert "setToolTip(6, analysis.error)" in source
+
+    preview = inspect.getsource(MainWindow._show_preview)
+    assert "_show_failure" in preview
+
+    failure = inspect.getsource(MainWindow._show_failure)
+    assert "html.escape(message)" in failure
+    assert "Scan failed for this file" in failure
+
+
+def test_failed_scans_are_not_marked_as_seen() -> None:
+    source = inspect.getsource(MainWindow._on_queue_done)
+    assert "and not analysis.error" in source
+
+
+def test_queue_job_fails_when_a_file_could_not_be_scanned() -> None:
+    source = inspect.getsource(MainWindow._on_queue_done)
+    assert "self.workflow.fail(job_id, reason)" in source
+    assert "if failed:" in source
+
+
+def test_status_reports_a_stopped_scan_instead_of_saving_clips() -> None:
+    source = inspect.getsource(MainWindow._on_analyzed)
+    assert "could not be scanned" in source
+    assert "failed files are not marked as seen" in source
+
+
+def test_instance_lock_waits_out_an_update_relaunch() -> None:
+    source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
+    start = source.index("def _acquire_instance_lock")
+    body = source[start : start + 1600]
+    assert "deadline" in body
+    assert "time.sleep" in body
+    assert "setStaleLockTime(30_000)" in body
+
+
 def test_ai_model_picker_only_lists_bundled_and_local_server_models() -> None:
     source = inspect.getsource(MainWindow._populate_ai_model_combo)
     assert '"Ollama"' not in source

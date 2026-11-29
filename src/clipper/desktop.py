@@ -180,6 +180,7 @@ ROLE_END = ROLE_PREVIEW + 3
 ROLE_INDEX = ROLE_PREVIEW + 4
 ROLE_NAME = ROLE_PREVIEW + 5
 ROLE_CLIP_ID = ROLE_PREVIEW + 6
+ROLE_ERROR = ROLE_PREVIEW + 7
 CONNECT_SERVER = "__connect_local_server__"
 SERVER_PREFIX = "server:"
 
@@ -3360,18 +3361,34 @@ class MainWindow(QMainWindow):
             error = str(exc)
         try:
             self.workflow.mark_seen(
-                [analysis.path for analysis in summary.files if analysis.path]
+                [
+                    analysis.path
+                    for analysis in summary.files
+                    if analysis.path and not analysis.error
+                ]
             )
         except WorkflowError:
             pass
-        self.workflow.finish(job_id, scan_id=scan_id, clips=summary.total_clips)
+        failed = [item for item in summary.files if item.error]
+        if failed:
+            # The queue must not treat a GPU failure as a finished recording.
+            reason = str(failed[0].error or "scan failed").strip()
+            self.workflow.fail(job_id, reason)
+        else:
+            self.workflow.finish(
+                job_id, scan_id=scan_id, clips=summary.total_clips
+            )
         self._queue_job_id = None
         self.queue_worker = None
         self._set_running(False)
         self.progress.setValue(100)
         job = self.workflow.job(job_id)
         name = job.name if job is not None else "recording"
-        if error:
+        if failed:
+            self.status.setText(
+                f"Queue: {name} failed. {str(failed[0].error or '').strip()}"
+            )
+        elif error:
             self.status.setText(f"Queue: {name} finished, but Library save failed: {error}")
         else:
             self.status.setText(f"Queue: {name} finished.{saved}")
@@ -4585,11 +4602,21 @@ class MainWindow(QMainWindow):
                 self._summary_text(summary.total_clips, len(summary.files))
             )
             self._update_selection_label()
+        failed = [item for item in summary.files if item.error]
         status = f"Found {summary.total_clips} clip(s) in {len(summary.files)} file(s)."
+        if failed:
+            first = failed[0]
+            reason = str(first.error or "").split(".")[0].strip()
+            status = (
+                f"Stopped: {len(failed)} file(s) could not be scanned. "
+                f"{first.name}: {reason}."
+            )
         if library_error:
             status += f" Library save failed: {library_error}"
-        elif self.library_scan_id:
+        elif self.library_scan_id and not failed:
             status += " Saved to Library."
+        elif self.library_scan_id:
+            status += " Partial result saved to Library; failed files are not marked as seen."
         self.status.setText(status)
         self.open_folder.setEnabled(summary.total_clips > 0)
         if self._screenshot_path:
@@ -4671,6 +4698,9 @@ class MainWindow(QMainWindow):
                 ["", analysis.name, "", "", "", "", analysis.error]
             )
             item.setToolTip(1, analysis.path)
+            item.setToolTip(6, analysis.error)
+            item.setData(0, ROLE_ERROR, analysis.error)
+            item.setData(0, ROLE_NAME, analysis.name)
             item.setForeground(6, Qt.red)
             self.tree.addTopLevelItem(item)
         else:
@@ -4840,7 +4870,16 @@ class MainWindow(QMainWindow):
             self.preview_player.toggle_play()
 
     def _show_preview(self, current: QTreeWidgetItem | None, previous=None) -> None:
-        if current is None or current.data(0, ROLE_VIDEO) is None:
+        if current is None:
+            self.preview_player.clear()
+            self._show_evidence(None)
+            return
+        failure = str(current.data(0, ROLE_ERROR) or "")
+        if failure:
+            self.preview_player.clear()
+            self._show_failure(failure)
+            return
+        if current.data(0, ROLE_VIDEO) is None:
             self.preview_player.clear()
             self._show_evidence(None)
             return
@@ -4860,6 +4899,22 @@ class MainWindow(QMainWindow):
         )
         clip = self._clip_for_id(str(current.data(0, ROLE_CLIP_ID) or ""))
         self._show_evidence(clip)
+
+    def _show_failure(self, message: str) -> None:
+        """Show the full failure reason for a file that produced no clips."""
+
+        self._meta_clip_id = ""
+        self._meta_dirty = False
+        self._loading_meta = True
+        self.note_edit.clear()
+        self.tags_edit.clear()
+        self._loading_meta = False
+        self.evidence.setHtml(
+            "<div style='color:#e06c6c; font-weight:600; margin-bottom:8px;'>"
+            "Scan failed for this file</div>"
+            "<div style='color:#d4d4d8; white-space:pre-wrap;'>"
+            f"{html.escape(message)}</div>"
+        )
 
     def _show_evidence(self, clip: ClipWindow | None) -> None:
         if self._meta_dirty and self._meta_clip_id and not self._loading_meta:
@@ -5622,12 +5677,17 @@ def _run_self_test(report_path: str | None) -> int:
     return 0 if all(result.get(key) for key in ("whisper", "rapidocr", "yamnet")) else 1
 
 
-def _acquire_instance_lock():
+def _acquire_instance_lock(timeout: float = 8.0):
     """Hold a per-user lock so only one Clipper edits the library and queue.
 
     Returns the held QLockFile, or None when another live Clipper owns it.
     QLockFile records the owner's PID, so a lock left by a crash is reclaimed.
+
+    An update relaunches the app while the previous copy is still shutting down,
+    so retry briefly instead of reporting a false "already running" error.
     """
+
+    import time
 
     from PySide6.QtCore import QLockFile
 
@@ -5638,13 +5698,19 @@ def _acquire_instance_lock():
         folder.mkdir(parents=True, exist_ok=True)
     except OSError:
         return object()  # cannot create the folder: do not block startup
-    lock = QLockFile(str(folder / "clipper.lock"))
-    lock.setStaleLockTime(0)
-    if lock.tryLock(200):
-        return lock
-    if lock.removeStaleLockFile() and lock.tryLock(200):
-        return lock
-    return None
+    lock_path = str(folder / "clipper.lock")
+    lock = QLockFile(lock_path)
+    # A pid-stamped lock can still be released when its owner exits.
+    lock.setStaleLockTime(30_000)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if lock.tryLock(200):
+            return lock
+        if lock.removeStaleLockFile():
+            continue
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.25)
 
 
 def main(argv: list[str] | None = None) -> int:
