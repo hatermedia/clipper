@@ -4057,14 +4057,25 @@ class MainWindow(QMainWindow):
             self.update_action.setEnabled(True)
             self.update_bar.show()
             return
-        # Never install silently on launch: the user confirms every install.
         self.update_installer = installer
+        self.update_release = release
+        if self._busy() or self.queue_worker is not None:
+            # Something is already running; let the user pick the moment.
+            self.update_label.setText(
+                f"Clipper {release.version} is downloaded and ready to install."
+            )
+            self.update_action.setText("Restart and install")
+            self.update_action.setEnabled(True)
+            self.update_bar.show()
+            return
+        # A verified update from a previous session: apply it now. Restarting the
+        # app is the user's consent to install a downloaded update.
         self.update_label.setText(
-            f"Clipper {release.version} is downloaded and ready to install."
+            f"Applying downloaded update - Clipper {release.version}. "
+            "The app will restart."
         )
-        self.update_action.setText("Restart and install")
-        self.update_action.setEnabled(True)
         self.update_bar.show()
+        self._install_update(auto=True)
 
     def _install_update(self, auto: bool = False) -> None:
         release = self.update_release

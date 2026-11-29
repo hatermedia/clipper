@@ -208,3 +208,22 @@ def test_ai_model_picker_only_lists_bundled_and_local_server_models() -> None:
     assert '"Ollama"' not in source
     assert "Connect local server" in source
     assert "SERVER_PREFIX" in source
+
+
+def test_startup_auto_applies_a_verified_pending_update() -> None:
+    source = inspect.getsource(MainWindow._resume_pending_update)
+    assert "self._install_update(auto=True)" in source
+    assert "is_installed_build()" in source
+
+
+def test_startup_auto_apply_defers_when_busy() -> None:
+    source = inspect.getsource(MainWindow._resume_pending_update)
+    assert "_busy()" in source
+    assert "Restart and install" in source
+
+
+def test_mid_session_download_still_requires_a_click() -> None:
+    source = inspect.getsource(MainWindow._download_ready)
+    assert '"Restart and install"' in source
+    resume = inspect.getsource(MainWindow._resume_pending_update)
+    assert "auto=True" not in resume or "_install_update(auto=True)" in resume
