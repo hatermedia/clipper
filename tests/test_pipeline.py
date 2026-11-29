@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from clipper.config import ClipperError
+from clipper.config import ClipperError, DetectionSettings
 from clipper.pipeline import scan_inputs
 
 
@@ -46,3 +46,38 @@ def test_scan_single_file(tmp_path) -> None:
 def test_scan_rejects_missing_folder(tmp_path) -> None:
     with pytest.raises(ClipperError):
         scan_inputs(tmp_path / "nope")
+
+
+def test_batch_stops_after_the_first_vram_failure(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.gpu import VramError
+    from clipper.models import FileAnalysis, MediaInfo
+    from clipper.pipeline import analyze_target
+
+    for name in ("a.mp4", "b.mp4", "c.mp4"):
+        touch(tmp_path / name)
+
+    calls: list[str] = []
+    done: list[FileAnalysis] = []
+
+    def fake_analyze_file(path, settings, bins, preview_dir=None, progress=None):
+        calls.append(path.name)
+        raise VramError("Insufficient free VRAM to safely initialise MiniCPM-o 4.5.")
+
+    monkeypatch.setattr(
+        "clipper.pipeline.find_ffmpeg", lambda: object()
+    )
+    monkeypatch.setattr("clipper.pipeline.configure_cpu_limits", lambda _threads: None)
+    monkeypatch.setattr("clipper.pipeline.analyze_file", fake_analyze_file)
+
+    summary = analyze_target(
+        tmp_path,
+        DetectionSettings(ai=True),
+        on_file_done=done.append,
+    )
+
+    assert calls == ["a.mp4"]
+    assert len(summary.files) == 1
+    assert "Scan stopped after 1/3 file" in (summary.files[0].error or "")
+    assert len(done) == 1

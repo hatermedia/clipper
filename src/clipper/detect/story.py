@@ -1447,7 +1447,7 @@ def _configure_with_serial_fallback(
         return configure_runtime(settings, ears=not serial_swap), serial_swap, ""
     except VramError as exc:
         if serial_swap:
-            raise AIError(str(exc)) from exc
+            raise
         if progress:
             progress(
                 0.862,
@@ -1456,8 +1456,8 @@ def _configure_with_serial_fallback(
             )
         try:
             runtime = configure_runtime(settings, ears=False)
-        except VramError as exc2:
-            raise AIError(str(exc2)) from exc2
+        except VramError:
+            raise
         return runtime, True, str(exc)
 
 
@@ -1529,7 +1529,7 @@ def direct_clip(
     )
     main_check = _missing_vram_check(main_spec, snapshot)
     if main_check is not None:
-        raise AIError(
+        raise VramError(
             f"Insufficient free VRAM to safely initialise {main_spec.name}. "
             f"{main_check.message} Close GPU-heavy applications or use the "
             "Lite model."
@@ -1537,7 +1537,7 @@ def direct_clip(
     if settings.ai_ears and not ears_is_main and ears_target is not None:
         ears_check = _missing_vram_check(ears_target, snapshot)
         if ears_check is not None:
-            raise AIError(
+            raise VramError(
                 f"Insufficient free VRAM to safely initialise {ears_target.name}. "
                 f"{ears_check.message} Close GPU-heavy applications, turn off "
                 "Audio ears, or use the Lite model."

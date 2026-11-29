@@ -816,7 +816,7 @@ def test_configure_with_serial_fallback_reports_failure(monkeypatch) -> None:
         raise VramError("still not enough free VRAM")
 
     monkeypatch.setattr(story, "configure_runtime", fake_configure)
-    with pytest.raises(story.AIError, match="still not enough"):
+    with pytest.raises(VramError, match="still not enough"):
         story._configure_with_serial_fallback(settings, True, None)
 
 

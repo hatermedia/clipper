@@ -21,6 +21,7 @@ from .config import (
 from .detect.audio import ScoreTrack, analyze_wav
 from .detect.merge import fuse_tracks, pick_peaks, resample_track
 from .detect.visual import analyze_visual_tracks
+from .gpu import VramError
 from .ffmpeg import (
     FFmpegError,
     extract_audio,
@@ -253,6 +254,11 @@ def analyze_file(
                     jerk=jerk_track,
                 )
                 warnings.extend(ai_warnings)
+            except VramError:
+                # A GPU that cannot hold the model will not recover between
+                # files. Abort the batch instead of failing every remaining
+                # file one by one.
+                raise
             except Exception as exc:
                 # AI-only product: never silently replace the director with the
                 # old audio/motion peak cutter. Report the failure instead.
@@ -330,6 +336,22 @@ def analyze_target(
                 on_file_done(analysis)
         except Cancelled:
             raise
+        except VramError as exc:
+            # One GPU cannot serve the model, and free memory will not recover
+            # between files. Record the reason once and stop the batch so the
+            # app does not retry every remaining file.
+            analysis = FileAnalysis(
+                path=str(file.resolve()),
+                name=file.name,
+                info=MediaInfo(path=str(file.resolve()), duration=0.0),
+                warnings=[],
+                error=f"{exc} Scan stopped after {index + 1}/{len(files)} file(s).",
+            )
+            analyses.append(analysis)
+            if on_file_done is not None:
+                on_file_done(analysis)
+            _report(progress, (index + 1) / len(files), "Stopped: not enough GPU memory")
+            break
         except Exception as exc:  # keep batch runs alive when one file is broken
             analysis = FileAnalysis(
                 path=str(file.resolve()),

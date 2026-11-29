@@ -4,6 +4,17 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.2] - 2026-11-29
+
+Batch scans stop immediately when the GPU cannot fit the AI model.
+
+### Fixed
+
+- A folder scan now ends on the first out-of-VRAM model start instead of
+  repeating the same failure for every remaining file. Finished files stay in
+  the results, and the stopped file explains why. This matters when Game Guard
+  is off and a running game is using the GPU.
+
 ## [0.9.1] - 2026-11-29
 
 Security hardening, consistency fixes, and reliable batch scanning.
