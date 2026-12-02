@@ -719,7 +719,11 @@ def test_payload_sanitizer_scans_binary_files_for_local_paths(
     internal = dist / "_internal"
     internal.mkdir(parents=True)
     (dist / "Clipper.exe").write_bytes(b"exe")
-    leak = str(Path.home()).encode("utf-8", errors="replace")
+    # Use a deterministic non-hosted profile instead of the real home. On a
+    # hosted runner Path.home() is runneradmin, which takes the (still
+    # rejecting) hosted-vendor branch and would mask this specific assertion.
+    profile = _synthetic_profile()
+    leak = profile.encode("utf-8", errors="replace")
     (internal / "leak.bin").write_bytes(b"\x00\x01" + leak + b"\\clipper\x00")
     proc = subprocess.run(
         [
@@ -735,6 +739,7 @@ def test_payload_sanitizer_scans_binary_files_for_local_paths(
         capture_output=True,
         text=True,
         check=False,
+        env=_sanitizer_env(profile),
     )
     assert proc.returncode != 0
     assert "build machine path" in proc.stderr
@@ -802,12 +807,21 @@ def _binary_with(*chunks: str) -> bytes:
     return bytes(payload)
 
 
+def _synthetic_profile() -> str:
+    # A deterministic, non-hosted profile. Windows-style bytes are compared as
+    # opaque data, so the same value works when HOME is set on POSIX.
+    return "C:\\Users\\ExampleUser"
+
+
 def _sanitizer_env(profile: str | None) -> dict[str, str]:
+    # Path.home() honours USERPROFILE on Windows and HOME elsewhere, so set both
+    # to keep the sanitizer's profile detection deterministic on every runner.
     env = dict(os.environ)
-    if profile is None:
-        env.pop("USERPROFILE", None)
-    else:
-        env["USERPROFILE"] = profile
+    for name in ("USERPROFILE", "HOME"):
+        if profile is None:
+            env.pop(name, None)
+        else:
+            env[name] = profile
     return env
 
 
@@ -960,7 +974,10 @@ def test_hosted_runner_metadata_files_stay_strict(tmp_path: Path) -> None:
     proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
     assert proc.returncode != 0
     assert "non-vendor file" in proc.stderr
-    assert "_internal\\numpy\\__config__.py" in proc.stderr
+    # The reported relative path is host-native, so build it with Path instead
+    # of hard-coding backslashes (POSIX renders it with forward slashes).
+    config_rel = str(Path("_internal") / "numpy" / "__config__.py")
+    assert config_rel in proc.stderr
     assert "DELVEWHEEL" in proc.stderr
 
 
