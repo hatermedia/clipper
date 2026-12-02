@@ -261,13 +261,26 @@ def test_scan_omits_links_that_escape_roots(tmp_path: Path, monkeypatch) -> None
 
 
 def test_scan_recursive_omits_escaping_subfolder_link(tmp_path: Path, monkeypatch) -> None:
+    """A directory link out of the roots can never disclose what it points at.
+
+    Traversal differs by host: ``Path.rglob`` does not follow directory
+    symlinks (3.10-3.13 on Linux), so the escaping folder contributes no
+    candidate and ``omitted`` is 0, while Windows junctions and opt-in
+    traversal do enumerate its files and the gate rejects them (``omitted``
+    is 1). Both outcomes are safe, so assert the invariant -- the approved
+    input stays, nothing outside the roots is listed or named, and the counter
+    matches what the host actually enumerated -- instead of pinning
+    ``omitted`` to one traversal policy.
+    """
+
     root = tmp_path / "root"
     (root / "sub").mkdir(parents=True)
     (root / "sub" / "ok.mp4").write_bytes(b"x")
     outside = tmp_path / "outside"
     outside.mkdir()
     (outside / "hidden.mp4").write_bytes(b"x")
-    _link_or_skip(root / "escape", outside, is_dir=True)
+    link = root / "escape"
+    _link_or_skip(link, outside, is_dir=True)
     monkeypatch.setenv("CLIPPER_ROOTS", str(root))
 
     payload = client.post(
@@ -275,8 +288,56 @@ def test_scan_recursive_omits_escaping_subfolder_link(tmp_path: Path, monkeypatc
     ).json()
     names = sorted(item["name"] for item in payload["files"])
     assert names == ["ok.mp4"]
-    assert payload["omitted"] == 1
+    # 0 means the host never descended the link; 1 means it did and the
+    # confinement gate dropped the escaping file. Any other value is drift.
+    assert payload["omitted"] in {0, 1}
     assert "hidden" not in str(payload)
+    assert str(outside) not in str(payload)
+    confined_root = root.resolve()
+    for item in payload["files"]:
+        assert Path(item["path"]).resolve().is_relative_to(confined_root)
+
+    # The link itself is a canonical path outside the roots and is refused.
+    refused = client.post("/api/scan", json={"input": str(link)})
+    assert refused.status_code == 403
+    assert "hidden" not in refused.text
+    assert str(outside) not in refused.text
+
+
+@pytest.mark.parametrize("descends", [False, True], ids=["not-traversed", "traversed"])
+def test_scan_confinement_holds_for_either_traversal_policy(
+    tmp_path: Path, monkeypatch, descends: bool
+) -> None:
+    """Stub both host behaviors so both branches run on every platform.
+
+    ``descends=False`` mirrors Linux ``Path.rglob`` (directory symlinks are not
+    followed), ``descends=True`` mirrors Windows junctions and opt-in
+    traversal. The API must expose the approved file either way and never name
+    or list the outside file; only the omitted counter follows the policy.
+    """
+
+    root = tmp_path / "root"
+    root.mkdir()
+    good = root / "ok.mp4"
+    good.write_bytes(b"x")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    hidden = outside / "hidden.mp4"
+    hidden.write_bytes(b"secret")
+    monkeypatch.setenv("CLIPPER_ROOTS", str(root))
+    candidates = [good, hidden] if descends else [good]
+    monkeypatch.setattr(
+        web_app, "scan_inputs", lambda target, recursive=False: list(candidates)
+    )
+
+    payload = client.post(
+        "/api/scan", json={"input": str(root), "recursive": True}
+    ).json()
+    assert [item["name"] for item in payload["files"]] == ["ok.mp4"]
+    assert payload["omitted"] == (1 if descends else 0)
+    assert "hidden" not in str(payload)
+    assert "secret" not in str(payload)
+    assert str(outside) not in str(payload)
 
 
 def test_analyze_rejects_when_every_discovered_target_escapes(
