@@ -368,13 +368,52 @@ def _download(
 ) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(target.suffix + ".part")
-    if target.is_file() and (
-        not expected_size or target.stat().st_size == expected_size
-    ):
-        if not expected_sha256 or _sha256(target).lower() == expected_sha256.lower():
+
+    def verified(path: Path) -> bool:
+        try:
+            if not path.is_file():
+                return False
+            if expected_size and path.stat().st_size != expected_size:
+                return False
+            if expected_sha256 and _sha256(path).lower() != expected_sha256.lower():
+                return False
+        except OSError:
+            return False
+        return True
+
+    if target.is_file():
+        if verified(target):
             return target
         target.unlink(missing_ok=True)
+
+    # A previous run may have finished the transfer and crashed before the
+    # final rename. Validate and promote that .part instead of asking the
+    # server for bytes=<size>-, which can never make progress. A stale,
+    # oversized, or corrupt partial is discarded so the retry starts at zero.
+    if partial.is_file():
+        try:
+            partial_size = partial.stat().st_size
+        except OSError:
+            partial_size = 0
+        if partial_size == 0 or (
+            expected_size and partial_size > expected_size
+        ):
+            partial.unlink(missing_ok=True)
+        elif (expected_size or expected_sha256) and verified(partial):
+            # Confirm the completed partial still matches, then promote it
+            # before any HTTP request so no impossible range is asked for.
+            try:
+                partial.replace(target)
+            except OSError as exc:
+                # Keep the verified partial for a later promotion attempt.
+                raise RuntimeError(f"Could not finalize download: {exc}") from exc
+            return target
+        elif expected_size and partial_size == expected_size:
+            # Right length, wrong bytes: never resume from a corrupt file.
+            partial.unlink(missing_ok=True)
+
     attempts = 0
+    last_error = ""
     while attempts < 3:
         attempts += 1
         start = partial.stat().st_size if partial.is_file() else 0
@@ -386,6 +425,7 @@ def _download(
             with urllib.request.urlopen(request, timeout=timeout) as response:
                 status = getattr(response, "status", 200)
                 if start and status != 206:
+                    # The server ignored the range request; restart the file.
                     start = 0
                     partial.unlink(missing_ok=True)
                 total = expected_size or 0
@@ -406,24 +446,115 @@ def _download(
                         downloaded += len(block)
                         if progress:
                             progress(downloaded, total)
-            if expected_size and partial.stat().st_size != expected_size:
-                raise RuntimeError(
-                    f"Downloaded {partial.stat().st_size} bytes, expected {expected_size}"
-                )
-            if expected_sha256:
-                actual = _sha256(partial)
-                if actual.lower() != expected_sha256.lower():
-                    partial.unlink(missing_ok=True)
-                    raise RuntimeError("Download checksum did not match")
-            partial.replace(target)
-            return target
         except RuntimeError:
+            # Cancellation keeps the partial so a later run can resume.
             raise
-        except Exception as exc:
+        except urllib.error.HTTPError as exc:
+            # 416 means the saved prefix cannot be resumed; drop it and retry
+            # from zero instead of requesting the same impossible range.
+            if exc.code == 416:
+                partial.unlink(missing_ok=True)
+            last_error = f"HTTP {exc.code}"
             if attempts >= 3:
                 raise RuntimeError(f"Download failed: {exc}") from exc
             time.sleep(1.0)
-    raise RuntimeError("Download failed")
+            continue
+        except Exception as exc:
+            last_error = str(exc)
+            if attempts >= 3:
+                raise RuntimeError(f"Download failed: {exc}") from exc
+            time.sleep(1.0)
+            continue
+
+        try:
+            size = partial.stat().st_size if partial.is_file() else 0
+        except OSError:
+            size = 0
+        if expected_size and size != expected_size:
+            # Too many or no bytes at all: start over. A short transfer is
+            # kept and resumed on the next attempt.
+            if size > expected_size or size == 0:
+                partial.unlink(missing_ok=True)
+            last_error = f"Downloaded {size} bytes, expected {expected_size}"
+            if attempts >= 3:
+                raise RuntimeError(last_error)
+            time.sleep(1.0)
+            continue
+        if expected_sha256 and (
+            not partial.is_file()
+            or _sha256(partial).lower() != expected_sha256.lower()
+        ):
+            partial.unlink(missing_ok=True)
+            last_error = "Download checksum did not match"
+            if attempts >= 3:
+                raise RuntimeError(last_error)
+            time.sleep(1.0)
+            continue
+        partial.replace(target)
+        return target
+    raise RuntimeError(last_error or "Download failed")
+
+
+def _make_runtime_stage(root: Path) -> Path:
+    """Create an owned staging directory on the runtime's own volume.
+
+    Downloads and zip extraction must not live on the system temp volume:
+    an ``os.replace`` promotion is only atomic, and on Windows only
+    guaranteed to work at all, within one volume. Keeping the stage beside
+    the runtime root turns the final move into a rename and leaves the
+    existing runtime untouched when an install fails.
+    """
+
+    prefix = f".{root.name}-stage-"
+    for parent in (root.parent, root):
+        try:
+            parent.mkdir(parents=True, exist_ok=True)
+            return Path(tempfile.mkdtemp(prefix=prefix, dir=parent))
+        except OSError:
+            continue
+    raise RuntimeError(
+        "Could not create a staging directory for the llama.cpp runtime"
+    )
+
+
+def _extract_zip(archive: Path, destination: Path) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    root = destination.resolve()
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            if not (destination / member.filename).resolve().is_relative_to(root):
+                raise RuntimeError(
+                    f"{archive.name} contains an unsafe path: {member.filename}"
+                )
+        bundle.extractall(destination)
+
+
+def _promote_staged_file(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(source, destination)
+    except OSError as exc:
+        raise RuntimeError(f"Could not install {destination}: {exc}") from exc
+
+
+def _promote_staged_tree(unpacked: Path, root: Path) -> None:
+    for entry in unpacked.iterdir():
+        if entry.is_dir():
+            for child in entry.rglob("*"):
+                if child.is_file():
+                    _promote_staged_file(child, root / child.relative_to(entry))
+        elif entry.is_file():
+            _promote_staged_file(entry, root / entry.name)
+
+
+def _write_ready_marker(root: Path) -> None:
+    marker = root / ".ready"
+    temporary = root / f".ready.{os.getpid()}.tmp"
+    try:
+        temporary.write_text("ok", encoding="utf-8")
+        os.replace(temporary, marker)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def install_runtime(
@@ -435,33 +566,38 @@ def install_runtime(
         return runtime_server()
     root = runtime_root()
     root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="clipper_llama_") as raw:
-        temp = Path(raw)
+    stage = _make_runtime_stage(root)
+    try:
+        unpacked = stage / "unpacked"
         for item in RUNTIME_FILES:
             archive = _download(
                 item.url,
-                temp / item.name,
+                stage / item.name,
                 expected_sha256=item.sha256,
                 expected_size=item.size,
                 progress=progress,
                 cancelled=cancelled,
             )
-            with zipfile.ZipFile(archive) as bundle:
-                bundle.extractall(temp / "unpacked")
-        for entry in (temp / "unpacked").iterdir():
-            if entry.is_dir():
-                for child in entry.rglob("*"):
-                    if child.is_file():
-                        destination = root / child.relative_to(entry)
-                        destination.parent.mkdir(parents=True, exist_ok=True)
-                        child.replace(destination)
-            elif entry.is_file():
-                entry.replace(root / entry.name)
+            _extract_zip(archive, unpacked)
+        if runtime_ready():
+            # Another install finished while this one was downloading. Its
+            # runtime is the same pinned, hash-verified build, so keep it
+            # instead of rewriting files underneath a live install.
+            _stage_runtime_dlls(root)
+            return runtime_server()
+        # Only drop the ready marker once every archive is staged and
+        # verified. A failed download or extraction leaves the previous
+        # runtime and its files exactly as they were.
+        (root / ".ready").unlink(missing_ok=True)
+        _promote_staged_tree(unpacked, root)
+    finally:
+        # Remove only our own staging directory, never the runtime root.
+        shutil.rmtree(stage, ignore_errors=True)
     server = runtime_server()
     if not server.is_file():
         raise RuntimeError("The llama.cpp runtime did not contain llama-server.exe")
     _stage_runtime_dlls(root)
-    (root / ".ready").write_text("ok", encoding="utf-8")
+    _write_ready_marker(root)
     return server
 
 

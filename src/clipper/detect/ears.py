@@ -117,7 +117,7 @@ def transcript_overlap(speech: str, transcript: str) -> float:
 
     Containment is the right measure here: the Omni model often hears a short
     phrase while Whisper has the full sentence. A single common word is not
-    enough to trust a line.
+    enough to trust a line; callers must also require two shared content words.
     """
 
     heard = _content_words(speech)
@@ -127,6 +127,14 @@ def transcript_overlap(speech: str, transcript: str) -> float:
     if not known:
         return 0.0
     return len(heard & known) / len(heard)
+
+
+def _shared_content_words(speech: str, transcript: str) -> set[str]:
+    """Non-stopwords that both the Omni chunk and Whisper actually heard."""
+
+    if not transcript.strip():
+        return set()
+    return _content_words(speech) & _content_words(transcript)
 
 
 def _energy(audio: Any, start: float, end: float) -> float:
@@ -272,12 +280,12 @@ def _verdict_to_chunk(
     sound = str(verdict.get("sound") or "").strip()
     proof = str(verdict.get("proof") or "").strip()
     overlap = transcript_overlap(speech, transcript)
-    words = len(_content_words(speech))
+    shared = len(_shared_content_words(speech, transcript))
     # A laugh or shout is trustworthy when the acoustic track agrees, even if
-    # the words are unclear. A tone claim needs at least two words that Whisper
-    # also heard, so a hallucinated line cannot invent a reaction.
+    # the words are unclear. A tone claim needs two content words that Whisper
+    # also heard: one overlapping word must not invent a reaction.
     trusted = (
-        (overlap >= 0.25 and words >= 2)
+        (overlap >= 0.25 and shared >= 2)
         or (laughter and energy >= 0.22)
         or (shouting and energy >= 0.55)
     )

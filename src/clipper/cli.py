@@ -15,6 +15,7 @@ from .config import (
     ClipperError,
     DetectionSettings,
     FFmpegNotFound,
+    ai_confidence_for_sensitivity,
     default_threads,
     find_ffmpeg,
 )
@@ -61,10 +62,15 @@ def _build_batch_parser() -> argparse.ArgumentParser:
         "--sensitivity",
         type=float,
         default=0.5,
-        help="0..1, higher finds more moments (default: 0.5)",
+        help=(
+            "0..1, higher keeps more moments by lowering the AI confidence bar "
+            "(default: 0.5 = 0.55 confidence)"
+        ),
     )
-    parser.add_argument("--pre", type=float, default=8.0, help="seconds before peak (default: 8)")
-    parser.add_argument("--post", type=float, default=5.0, help="seconds after peak (default: 5)")
+    # Accepted for compatibility with older scripts. The AI director picks its
+    # own padding, so these no longer advertise or change the cut.
+    parser.add_argument("--pre", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--post", type=float, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--min-clip",
         type=float,
@@ -77,18 +83,10 @@ def _build_batch_parser() -> argparse.ArgumentParser:
         default=30,
         help="maximum clips per video (default: 30)",
     )
-    parser.add_argument(
-        "--audio-weight",
-        type=float,
-        default=0.6,
-        help="audio contribution to the fused score (default: 0.6)",
-    )
-    parser.add_argument(
-        "--visual-weight",
-        type=float,
-        default=0.4,
-        help="motion contribution to the fused score (default: 0.4)",
-    )
+    # Legacy fused-score knobs. The AI director decides what matters, so these
+    # are parsed for compatibility only (hidden, warned about, ignored).
+    parser.add_argument("--audio-weight", type=float, default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--visual-weight", type=float, default=None, help=argparse.SUPPRESS)
     parser.add_argument(
         "--sample-fps",
         type=float,
@@ -134,14 +132,20 @@ def _build_batch_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ai-min-confidence",
         type=float,
-        default=0.55,
-        help="minimum AI confidence to keep a candidate (default: 0.55)",
+        default=None,
+        help=(
+            "minimum AI confidence to keep a candidate; default follows "
+            "--sensitivity (0.5 => 0.55)"
+        ),
     )
     parser.add_argument(
         "--ai-max-candidates",
         type=int,
         default=60,
-        help="maximum candidates sent to the vision model (default: 60)",
+        help=(
+            "cap how many visual windows the AI director reviews "
+            "(default: 60; the run stays bounded either way)"
+        ),
     )
     parser.add_argument(
         "--game-guard",
@@ -152,7 +156,10 @@ def _build_batch_parser() -> argparse.ArgumentParser:
         "--merge-gap",
         type=float,
         default=1.0,
-        help="merge clips separated by this many seconds (default: 1)",
+        help=(
+            "merge candidate clips whose gap is at most this many seconds "
+            "(default: 1; 0 merges only overlaps)"
+        ),
     )
     parser.add_argument(
         "--reencode",
@@ -348,14 +355,19 @@ def _print_summary(summary: AnalysisSummary, show_previews: bool = True) -> None
             f"{info.width}x{info.height}  {info.fps:.1f}fps"
         )
         if not analysis.clips:
-            print("  No highlights detected. Try --sensitivity 0.7 or a longer --pre/--post.")
+            print(
+                "  No highlights detected. Try --sensitivity 0.7 or a lower "
+                "--ai-min-confidence."
+            )
         for index, clip in enumerate(analysis.clips, start=1):
             print(
                 f"  {index:02d}  {fmt_time(clip.start)} -> {fmt_time(clip.end)}  "
                 f"{clip.duration:5.1f}s  score {clip.score_pct:3d}  [{clip.reason}]"
             )
             if show_previews and index - 1 < len(analysis.previews):
-                print(f"      preview: {analysis.previews[index - 1]}")
+                preview = analysis.previews[index - 1]
+                if preview:
+                    print(f"      preview: {preview}")
         for warning in analysis.warnings:
             print(f"  ! {warning}")
     print(f"\nTotal: {summary.total_clips} clip(s) from {len(summary.files)} file(s)")
@@ -376,15 +388,32 @@ def _make_progress(quiet: bool, as_json: bool):
     return progress
 
 
+def _warn(message: str) -> None:
+    print(f"! {message}", file=sys.stderr)
+
+
 def _run_batch(args: argparse.Namespace) -> int:
+    # The AI director owns padding and ignores the legacy fused detector
+    # weights. Keep the flags parseable for old scripts, but say so once on
+    # stderr so JSON on stdout stays a single object.
+    if args.pre is not None:
+        _warn("--pre is ignored: the AI director chooses its own padding")
+    if args.post is not None:
+        _warn("--post is ignored: the AI director chooses its own padding")
+    if args.audio_weight is not None:
+        _warn("--audio-weight is ignored: the AI director weighs evidence itself")
+    if args.visual_weight is not None:
+        _warn("--visual-weight is ignored: the AI director weighs evidence itself")
+
+    ai_min_confidence = (
+        args.ai_min_confidence
+        if args.ai_min_confidence is not None
+        else ai_confidence_for_sensitivity(args.sensitivity)
+    )
     settings = DetectionSettings(
         sensitivity=args.sensitivity,
-        pre=args.pre,
-        post=args.post,
         min_clip=args.min_clip,
         max_clips=args.max_clips,
-        audio_weight=args.audio_weight,
-        visual_weight=args.visual_weight,
         sample_fps=args.sample_fps,
         merge_gap=args.merge_gap,
         preview=not args.no_previews,
@@ -395,7 +424,7 @@ def _run_batch(args: argparse.Namespace) -> int:
         ai_model=args.ai_model,
         ai_game=args.ai_game,
         ai_mode="director",
-        ai_min_confidence=args.ai_min_confidence,
+        ai_min_confidence=ai_min_confidence,
         ai_max_candidates=args.ai_max_candidates,
     )
     if args.game_guard:
@@ -414,14 +443,14 @@ def _run_batch(args: argparse.Namespace) -> int:
     # Auto-enable GPU when it actually works; respect an explicit --no-gpu.
     gpu_enabled = bool(args.gpu) if args.gpu is not None else nvenc
     if gpu_enabled and not nvenc:
-        print("! NVENC is not usable on this machine; the analysis proxy will use CPU.")
+        _warn("NVENC is not usable on this machine; the analysis proxy will use CPU.")
         gpu_enabled = False
     settings.gpu = gpu_enabled
     if args.reencode:
         if args.encoder == "auto":
             args.encoder = "h264_nvenc" if nvenc else "libx264"
         elif args.encoder in {"h264_nvenc", "hevc_nvenc"} and not has_encoder(args.encoder, bins):
-            print(f"! {args.encoder} not available in this ffmpeg build; falling back to libx264")
+            _warn(f"{args.encoder} not available in this ffmpeg build; falling back to libx264")
             args.encoder = "libx264"
     if not args.quiet and not args.as_json:
         print(f"Clipper {__version__}")

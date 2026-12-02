@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
 import tempfile
 import threading
+import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .config import (
+    Cancelled,
     ClipperError,
     FFmpegBinaries,
     FFmpegNotFound,
@@ -26,6 +29,97 @@ _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 _LAST_PROXY_BACKEND = ""
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 _ACTIVE_LOCK = threading.Lock()
+_CANCEL_POLL_SECONDS = 0.25
+_HARDLINK_UNSUPPORTED = {
+    getattr(errno, name)
+    for name in ("EPERM", "EOPNOTSUPP", "ENOTSUP", "EXDEV", "EMLINK", "ENOSYS")
+    if hasattr(errno, name)
+}
+
+
+def _discard(path: Path) -> None:
+    """Remove a partial output this process owns; never raise on cleanup."""
+
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _temp_sibling(path: Path) -> Path:
+    """A private, same-directory temp path that keeps the real extension.
+
+    The random middle segment keeps concurrent jobs from sharing an output
+    file, and the trailing ``.mp4``/``.jpg``/... lets ffmpeg infer the same
+    container it was asked to produce.
+    """
+
+    return path.with_name(f".{path.stem}.{os.urandom(8).hex()}.part{path.suffix}")
+
+
+def _terminate_owned(proc: subprocess.Popen, grace: float = 2.0) -> None:
+    """Terminate one child we spawned, escalating to kill; never use a raw PID."""
+
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=grace)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=grace)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def _collect(proc: subprocess.Popen, timeout: float = 5.0) -> tuple[str, str]:
+    """Drain a stopped child's pipes without blocking forever."""
+
+    try:
+        return proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            return proc.communicate(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            return "", ""
+    except (OSError, ValueError):
+        return "", ""
+
+
+_LOG_TAIL_CHARS = 64 * 1024
+
+
+def _drain_bounded(pipe, limit: int = _LOG_TAIL_CHARS) -> str:
+    """Read a child pipe to EOF, keeping only a bounded tail for diagnostics."""
+
+    chunks: list[str] = []
+    total = 0
+    try:
+        while True:
+            chunk = pipe.read(8192)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            while total > limit and len(chunks) > 1:
+                total -= len(chunks.pop(0))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            pipe.close()
+        except OSError:
+            pass
+    return "".join(chunks)
 
 
 def terminate_active_processes() -> None:
@@ -34,22 +128,7 @@ def terminate_active_processes() -> None:
     with _ACTIVE_LOCK:
         active = list(_ACTIVE_PROCS)
     for proc in active:
-        try:
-            proc.terminate()
-        except OSError:
-            pass
-    for proc in active:
-        try:
-            proc.wait(timeout=2)
-        except (OSError, subprocess.TimeoutExpired):
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
+        _terminate_owned(proc)
     with _ACTIVE_LOCK:
         _ACTIVE_PROCS.clear()
 
@@ -70,7 +149,17 @@ def _run(
     timeout: float | None = None,
     *,
     cwd: str | Path | None = None,
+    cancel: Callable[[], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
+    """Run one child process, optionally polling a user cancel callback.
+
+    Cancellation is checked between bounded polling slices. A cancelled run
+    raises ``Cancelled``; it is never reported as a codec/timeout failure.
+    The cancel path drains stdout/stderr on reader threads and keeps only the
+    tail, so a chatty child can neither fill a pipe (deadlock) nor grow memory
+    without bound.
+    """
+
     args = [str(part) for part in cmd]
     try:
         proc = subprocess.Popen(
@@ -87,20 +176,59 @@ def _run(
         raise FFmpegNotFound(f"Could not execute {cmd[0]!r}") from exc
     with _ACTIVE_LOCK:
         _ACTIVE_PROCS.add(proc)
+    started = time.monotonic()
     try:
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
+        if cancel is None:
             try:
-                proc.kill()
-            except OSError:
-                pass
-            stdout, stderr = proc.communicate()
-            raise FFmpegError(f"Command timed out after {timeout}s: {cmd[0]}")
+                stdout, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _terminate_owned(proc)
+                _collect(proc)
+                raise FFmpegError(f"Command timed out after {timeout}s: {cmd[0]}")
+            return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+        captured = {"out": "", "err": ""}
+        readers: list[threading.Thread] = []
+        for pipe, key in ((proc.stdout, "out"), (proc.stderr, "err")):
+            if pipe is None:
+                continue
+            reader = threading.Thread(
+                target=lambda p=pipe, k=key: captured.__setitem__(k, _drain_bounded(p)),
+                daemon=True,
+            )
+            reader.start()
+            readers.append(reader)
+        try:
+            while True:
+                if proc.poll() is not None:
+                    break
+                if timeout is not None:
+                    remaining = timeout - (time.monotonic() - started)
+                    if remaining <= 0:
+                        _terminate_owned(proc)
+                        raise FFmpegError(
+                            f"Command timed out after {timeout}s: {cmd[0]}"
+                        )
+                if cancel():
+                    _terminate_owned(proc)
+                    raise Cancelled(f"Cancelled {Path(args[0]).name}")
+                time.sleep(
+                    _CANCEL_POLL_SECONDS
+                    if timeout is None
+                    else min(_CANCEL_POLL_SECONDS, max(0.01, remaining))
+                )
+        finally:
+            for reader in readers:
+                reader.join(timeout=2.0)
+        return subprocess.CompletedProcess(
+            args,
+            proc.returncode if proc.returncode is not None else -1,
+            captured["out"],
+            captured["err"],
+        )
     finally:
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS.discard(proc)
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
 
 
 def _tail(text: str, lines: int = 6) -> str:
@@ -115,8 +243,107 @@ def _checked(cmd: Sequence[str], timeout: float | None = None) -> subprocess.Com
     return proc
 
 
+def publish_unique(
+    temp: Path | str,
+    final: Path | str,
+    *,
+    limit: int = 1000,
+) -> Path:
+    """Publish ``temp`` at the first free ``final``/``_2``/``_3``... name.
+
+    The destination is claimed with :func:`atomic_publish`, so a concurrent
+    job that chose the same name loses the race and lands on the next suffix
+    instead of overwriting the winner. ``limit`` matches the historical
+    filename search bound.
+    """
+
+    base = Path(final)
+    last_error: OSError | None = None
+    for index in range(1, max(2, int(limit))):
+        candidate = (
+            base
+            if index == 1
+            else base.with_name(f"{base.stem}_{index}{base.suffix}")
+        )
+        try:
+            return atomic_publish(temp, candidate)
+        except FileExistsError as exc:
+            last_error = exc
+            continue
+    raise ClipperError(
+        f"Could not find a free filename for {base.name}"
+    ) from last_error
+
+
 def _bins(binaries: FFmpegBinaries | None) -> FFmpegBinaries:
     return binaries or find_ffmpeg()
+
+
+def private_output_path(final: Path | str) -> Path:
+    """Return an unused, same-directory temp path that keeps ``final``'s suffix.
+
+    Rendering into this path lets a job fail or be cancelled without touching
+    any other job's output. Callers publish it with :func:`atomic_publish`.
+    """
+
+    out = Path(final)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    return _temp_sibling(out)
+
+
+def _exclusive_copy(temp: Path, final: Path) -> None:
+    """No-clobber publish for filesystems without hard links.
+
+    ``O_EXCL`` atomically reserves the destination, so a concurrent publisher
+    gets ``FileExistsError`` and picks the next ``_2`` name. The byte copy is
+    not atomic; a reader can observe a growing file until it is complete.
+    """
+
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    fd = os.open(final, flags)
+    try:
+        with os.fdopen(fd, "wb") as dst, open(temp, "rb") as src:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                dst.write(chunk)
+            dst.flush()
+            os.fsync(dst.fileno())
+    except BaseException:
+        _discard(final)
+        raise
+
+
+def atomic_publish(temp: Path | str, final: Path | str) -> Path:
+    """Publish ``temp`` at ``final`` atomically, never replacing a file.
+
+    Raises ``FileExistsError`` when another job already owns ``final`` so the
+    caller can retry with the next ``_2`` collision name.
+
+    * Windows: ``os.rename`` does not replace an existing destination.
+    * POSIX: ``os.link`` is an atomic no-clobber publish. Filesystems that do
+      not support hard links fall back to an exclusive create + copy, which is
+      still no-clobber but not atomic.
+    """
+
+    src = Path(temp)
+    dst = Path(final)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        os.rename(src, dst)
+        return dst
+
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in _HARDLINK_UNSUPPORTED:
+            raise
+        _exclusive_copy(src, dst)
+    _discard(src)
+    return dst
 
 
 def nvidia_memory_mb() -> int | None:
@@ -289,30 +516,35 @@ def extract_audio(
     bins = _bins(bins)
     out = Path(output_wav)
     out.parent.mkdir(parents=True, exist_ok=True)
-    _checked(
-        [
-            bins.ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            *_thread_args(threads),
-            "-i",
-            str(path),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            *_thread_args(threads),
-            str(out),
-        ],
-        timeout=900,
-    )
-    if not out.is_file() or out.stat().st_size <= 44:
-        raise FFmpegError("ffmpeg produced an empty audio track")
+    staging = private_output_path(out)
+    try:
+        _checked(
+            [
+                bins.ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                *_thread_args(threads),
+                "-i",
+                str(path),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-c:a",
+                "pcm_s16le",
+                *_thread_args(threads),
+                str(staging),
+            ],
+            timeout=900,
+        )
+        if not staging.is_file() or staging.stat().st_size <= 44:
+            raise FFmpegError("ffmpeg produced an empty audio track")
+        os.replace(staging, out)
+    finally:
+        _discard(staging)
     return out
 
 
@@ -336,7 +568,7 @@ def make_proxy(
     out.parent.mkdir(parents=True, exist_ok=True)
     nvenc = gpu and nvenc_available(bins)
 
-    def command(use_hwaccel: bool, use_nvenc: bool, codec: str) -> list[str]:
+    def command(use_hwaccel: bool, use_nvenc: bool, codec: str, target: Path) -> list[str]:
         cmd = [bins.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
         if use_hwaccel:
             cmd.extend(["-hwaccel", "auto"])
@@ -349,25 +581,36 @@ def make_proxy(
             cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "30"])
         else:
             cmd.extend(["-c:v", "mjpeg", "-q:v", "6"])
-        cmd.extend(["-pix_fmt", "yuv420p", *_thread_args(threads), str(out)])
+        cmd.extend(["-pix_fmt", "yuv420p", *_thread_args(threads), str(target)])
         return cmd
 
-    attempts: list[tuple[str, list[str]]] = []
+    attempts: list[tuple[str, bool, bool, str]] = []
     if nvenc:
-        attempts.append(("NVENC + hardware decode", command(use_hwaccel=True, use_nvenc=True, codec="h264_nvenc")))
-        attempts.append(("NVENC", command(use_hwaccel=False, use_nvenc=True, codec="h264_nvenc")))
-    attempts.append(("libx264 (CPU)", command(use_hwaccel=False, use_nvenc=False, codec="libx264")))
-    attempts.append(("mjpeg (CPU)", command(use_hwaccel=False, use_nvenc=False, codec="mjpeg")))
+        attempts.append(("NVENC + hardware decode", True, True, "h264_nvenc"))
+        attempts.append(("NVENC", False, True, "h264_nvenc"))
+    attempts.append(("libx264 (CPU)", False, False, "libx264"))
+    attempts.append(("mjpeg (CPU)", False, False, "mjpeg"))
 
     global _LAST_PROXY_BACKEND
     last_error = ""
-    for label, cmd in attempts:
-        out.unlink(missing_ok=True)
-        proc = _run(cmd, timeout=3600)
-        if proc.returncode == 0 and out.is_file() and out.stat().st_size > 0:
-            _LAST_PROXY_BACKEND = label
-            return out
-        last_error = _tail(proc.stderr or proc.stdout)
+    for label, use_hwaccel, use_nvenc, codec in attempts:
+        staging = private_output_path(out)
+        try:
+            proc = _run(
+                command(use_hwaccel, use_nvenc, codec, staging),
+                timeout=3600,
+            )
+            if (
+                proc.returncode == 0
+                and staging.is_file()
+                and staging.stat().st_size > 0
+            ):
+                os.replace(staging, out)
+                _LAST_PROXY_BACKEND = label
+                return out
+            last_error = _tail(proc.stderr or proc.stdout)
+        finally:
+            _discard(staging)
     _LAST_PROXY_BACKEND = "failed"
     raise FFmpegError(last_error or "Could not build the analysis proxy")
 
@@ -388,29 +631,39 @@ def make_thumbnail(
         video_filter = f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},scale={width}:-2"
     else:
         video_filter = f"scale={width}:-2"
-    _checked(
-        [
-            bins.ffmpeg,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-threads",
-            "1",
-            "-ss",
-            f"{max(0.0, timestamp):.3f}",
-            "-i",
-            str(path),
-            "-frames:v",
-            "1",
-            "-vf",
-            video_filter,
-            "-q:v",
-            "3",
-            str(out),
-        ],
-        timeout=120,
-    )
+    staging = private_output_path(out)
+    try:
+        _checked(
+            [
+                bins.ffmpeg,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-threads",
+                "1",
+                "-ss",
+                f"{max(0.0, timestamp):.3f}",
+                "-i",
+                str(path),
+                "-frames:v",
+                "1",
+                "-vf",
+                video_filter,
+                "-q:v",
+                "3",
+                str(staging),
+            ],
+            timeout=120,
+        )
+        if not staging.is_file() or staging.stat().st_size == 0:
+            raise FFmpegError("ffmpeg produced an empty thumbnail")
+        # Direct preview callers intentionally overwrite their target. Rendering
+        # to a temp file first means a failure/cancel never leaves a truncated
+        # JPEG and two concurrent writers never interleave bytes.
+        os.replace(staging, out)
+    finally:
+        _discard(staging)
     return out
 
 
@@ -522,14 +775,21 @@ def render_clip(
     audio_bitrate: str = "192k",
     reframe_plan: Any | None = None,
     fallback_encoder: str = "libx264",
+    cancel: Callable[[], bool] | None = None,
 ) -> tuple[Path, bool]:
-    """Render one clip. Returns (output_path, used_reencode).
+    """Render one clip. Returns (published_path, used_reencode).
 
     Stream copy is effectively instant but starts on a keyframe, so the first
     fraction of a second may include extra footage. Re-encoding is frame-accurate.
     A reframe plan adds a tracked crop with FFmpeg sendcmd commands; if the
     dynamic path fails, the renderer retries with a static crop and then with
     libx264 so a clip is never lost to a filter problem.
+
+    Every attempt writes to a private same-directory temp file. The successful
+    file is published atomically without replacing an existing output, so two
+    concurrent exports of the same name keep both files (``_2``, ``_3``, ...).
+    ``cancel`` is polled while FFmpeg runs; a cancelled render raises
+    ``Cancelled`` and leaves no partial file.
     """
 
     bins = _bins(bins)
@@ -562,6 +822,7 @@ def render_clip(
         force_reencode: bool,
         video_encoder: str = resolved_encoder,
         *,
+        target: Path,
         use_reframe: bool = True,
         use_crop: bool = True,
     ) -> list[str]:
@@ -594,10 +855,12 @@ def render_clip(
                 cmd.extend(["-vf", active_filter])
         else:
             cmd.extend(["-c", "copy"])
-        if out.suffix.lower() in {".mp4", ".mov", ".m4v"}:
+        if target.suffix.lower() in {".mp4", ".mov", ".m4v"}:
             cmd.extend(["-movflags", "+faststart"])
-        cmd.append(str(out))
+        cmd.append(str(target))
         return cmd
+
+    run_extra: dict[str, Any] = {} if cancel is None else {"cancel": cancel}
 
     def run_attempt(
         force_reencode: bool,
@@ -605,68 +868,108 @@ def render_clip(
         *,
         use_reframe: bool = True,
         use_crop: bool = True,
-    ) -> tuple[subprocess.CompletedProcess[str], bool]:
+    ) -> tuple[subprocess.CompletedProcess[str], bool, Path]:
+        """Render one attempt into a private temp file next to the destination."""
+
         nonlocal used_reencode
-        out.unlink(missing_ok=True)
-        if use_reframe and reframe_plan is not None:
-            with tempfile.TemporaryDirectory(prefix="clipper_reframe_") as raw:
-                temp = Path(raw)
-                command_writer = getattr(reframe_plan, "command_text", None)
-                try:
-                    command_text = (
-                        command_writer(fps=60.0) if callable(command_writer) else ""
+        staging = private_output_path(out)
+        try:
+            if use_reframe and reframe_plan is not None:
+                with tempfile.TemporaryDirectory(prefix="clipper_reframe_") as raw:
+                    temp = Path(raw)
+                    command_writer = getattr(reframe_plan, "command_text", None)
+                    try:
+                        command_text = (
+                            command_writer(fps=60.0) if callable(command_writer) else ""
+                        )
+                    except TypeError:
+                        command_text = (
+                            command_writer() if callable(command_writer) else ""
+                        )
+                    (temp / "reframe.cmd").write_text(
+                        str(command_text),
+                        encoding="utf-8",
                     )
-                except TypeError:
-                    command_text = command_writer() if callable(command_writer) else ""
-                (temp / "reframe.cmd").write_text(
-                    str(command_text),
-                    encoding="utf-8",
+                    cmd = build(
+                        force_reencode,
+                        video_encoder,
+                        target=staging,
+                        use_reframe=True,
+                        use_crop=use_crop,
+                    )
+                    # Insert sendcmd before the crop filter, using a relative
+                    # file name so Windows drive letters never need filter
+                    # escaping.
+                    if use_crop and target_width and target_height:
+                        filter_index = cmd.index("-vf") + 1
+                        cmd[filter_index] = f"sendcmd=f=reframe.cmd,{cmd[filter_index]}"
+                    proc = _run(cmd, timeout=3600, cwd=temp, **run_extra)
+            else:
+                proc = _run(
+                    build(
+                        force_reencode,
+                        video_encoder,
+                        target=staging,
+                        use_reframe=False,
+                        use_crop=use_crop,
+                    ),
+                    timeout=3600,
+                    **run_extra,
                 )
-                cmd = build(
-                    force_reencode,
-                    video_encoder,
-                    use_reframe=True,
-                    use_crop=use_crop,
-                )
-                # Insert sendcmd before the crop filter, using a relative file
-                # name so Windows drive letters never need filter escaping.
-                if use_crop and target_width and target_height:
-                    filter_index = cmd.index("-vf") + 1
-                    cmd[filter_index] = f"sendcmd=f=reframe.cmd,{cmd[filter_index]}"
-                proc = _run(cmd, timeout=3600, cwd=temp)
-        else:
-            proc = _run(
-                build(force_reencode, video_encoder, use_reframe=False, use_crop=use_crop),
-                timeout=3600,
-            )
+        except BaseException:
+            _discard(staging)
+            raise
         used_reencode = force_reencode
-        failed = proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0
-        return proc, failed
+        failed = (
+            proc.returncode != 0
+            or not staging.is_file()
+            or staging.stat().st_size == 0
+        )
+        return proc, failed, staging
 
     used_reencode = force_encode
-    proc = _run(
-        build(force_encode, resolved_encoder, use_reframe=False, use_crop=False),
-        timeout=3600,
-    ) if not force_encode else None
-    if proc is None:
+    proc: subprocess.CompletedProcess[str] | None = None
+    staging: Path | None = None
+    failed = True
+
+    if not force_encode:
+        proc, failed, staging = run_attempt(
+            False, resolved_encoder, use_reframe=False, use_crop=False
+        )
+    elif reframe_plan is not None and target_width and target_height:
         # The first render may be a dynamic reframe, a static target size, or a
         # plain frame-accurate encode. Try the richest path first.
-        if reframe_plan is not None and target_width and target_height:
-            proc, failed = run_attempt(True, resolved_encoder, use_reframe=True)
-            if failed:
-                proc, failed = run_attempt(True, resolved_encoder, use_reframe=False)
-        else:
-            proc, failed = run_attempt(True, resolved_encoder, use_reframe=False)
+        proc, failed, staging = run_attempt(
+            True, resolved_encoder, use_reframe=True
+        )
+        if failed:
+            _discard(staging)
+            proc, failed, staging = run_attempt(
+                True, resolved_encoder, use_reframe=False
+            )
     else:
-        failed = proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0
+        proc, failed, staging = run_attempt(
+            True, resolved_encoder, use_reframe=False
+        )
 
     if failed and (not force_encode or resolved_encoder in {"h264_nvenc", "hevc_nvenc"}):
         # Container/codec mismatch, or a GPU encoder that is listed but unusable
         # on this machine: retry with a clean software output.
-        proc, failed = run_attempt(True, fallback_encoder, use_reframe=False)
-    if proc is None or proc.returncode != 0 or not out.is_file() or out.stat().st_size == 0:
+        _discard(staging)
+        proc, failed, staging = run_attempt(
+            True, fallback_encoder, use_reframe=False
+        )
+
+    if failed or staging is None:
+        if staging is not None:
+            _discard(staging)
         raise FFmpegError(
             _tail((proc.stderr or proc.stdout) if proc is not None else "")
             or f"Failed to render {out.name}"
         )
-    return out, used_reencode
+
+    try:
+        published = publish_unique(staging, out)
+    finally:
+        _discard(staging)
+    return published, used_reencode

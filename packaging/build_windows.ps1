@@ -17,6 +17,12 @@ if (-not (Test-Path $Python)) {
 $Version = & $Python -c "import clipper; print(clipper.__version__)"
 if (-not $Version) { throw "Could not read clipper.__version__" }
 
+# FFmpeg ships under the GPLv3 and packaging\FFMPEG_SOURCE_MANIFEST.txt records
+# its corresponding source plus the exact bundled pair. Authenticate both
+# executables before the long PyInstaller run and copy exactly those files.
+$FfmpegBin = if ($env:CLIPPER_FFMPEG_DIR) { $env:CLIPPER_FFMPEG_DIR } else { Join-Path $env:USERPROFILE "tools\ffmpeg\bin" }
+$FfmpegBinaries = & (Join-Path $PSScriptRoot "verify_ffmpeg.ps1") -BinDir $FfmpegBin
+
 Write-Host "Building Clipper $Version portable..." -ForegroundColor Cyan
 Remove-Item -Recurse -Force $Dist, $Build -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Release | Out-Null
@@ -51,12 +57,11 @@ New-Item -ItemType Directory -Force $Release | Out-Null
     (Join-Path $PSScriptRoot "clipper_entry.py")
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed with exit code $LASTEXITCODE" }
 
-$FfmpegBin = if ($env:CLIPPER_FFMPEG_DIR) { $env:CLIPPER_FFMPEG_DIR } else { Join-Path $env:USERPROFILE "tools\ffmpeg\bin" }
-foreach ($exe in @("ffmpeg.exe", "ffprobe.exe")) {
-    $source = Join-Path $FfmpegBin $exe
-    if (-not (Test-Path $source)) { throw "Missing $source. Set CLIPPER_FFMPEG_DIR or install FFmpeg." }
-    New-Item -ItemType Directory -Force (Join-Path $Dist "bin") | Out-Null
-    Copy-Item $source (Join-Path $Dist "bin\$exe") -Force
+$DistBin = Join-Path $Dist "bin"
+New-Item -ItemType Directory -Force $DistBin | Out-Null
+foreach ($binary in $FfmpegBinaries) {
+    Copy-Item $binary.Path (Join-Path $DistBin $binary.Name) -Force
+    Write-Host "Bundled $($binary.Name) ($($binary.Sha256))"
 }
 
 Copy-Item (Join-Path $PSScriptRoot "launcher-ui.cmd") (Join-Path $Dist "Clipper UI.cmd") -Force

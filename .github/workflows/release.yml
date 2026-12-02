@@ -20,7 +20,10 @@ concurrency:
 jobs:
   windows-release:
     runs-on: windows-latest
-    timeout-minutes: 90
+    # The build itself plus a full install/upgrade/smoke/uninstall validation on
+    # the runner: PyInstaller payload, NSIS install, previous-release download
+    # (~400 MB) and the portable zip extraction all happen inside this budget.
+    timeout-minutes: 120
     env:
       # Qt tests run without a display.
       QT_QPA_PLATFORM: offscreen
@@ -56,8 +59,13 @@ jobs:
       # manually from pre-validated artifacts, or a previous run got as far as
       # uploading). In that case every build/upload step below is skipped so we
       # never spend 90 minutes rebuilding or overwrite a published release.
-      # The non-zero exit of `gh release view` is handled here instead of with
-      # continue-on-error, so the step itself always succeeds.
+      #
+      # `gh release view` cannot be used for this decision: it exits non-zero
+      # both for a genuinely missing release and for auth failures, rate limits
+      # and GitHub 5xx errors, and treating the latter as "missing" would start
+      # a doomed 90-minute build. `gh api --include` instead prints the HTTP
+      # status line, so the one expected case (404 on the tag) is recognised
+      # specifically and every other non-200 fails the release.
       - name: Does the release already exist?
         id: exists
         shell: pwsh
@@ -66,34 +74,94 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:GITHUB_REF_NAME
-          Write-Host "Checking for an existing GitHub release for '$tag' in $env:GITHUB_REPOSITORY ..."
+          $repo = $env:GITHUB_REPOSITORY
+          Write-Host "Checking for an existing GitHub release for '$tag' in $repo ..."
 
-          # A missing release is the normal path and gh reports it on stderr.
-          # ErrorActionPreference is relaxed around the call so that diagnostic
-          # output can never terminate the step; the exit code decides instead.
-          $stdout = Join-Path $env:RUNNER_TEMP 'gh-release-view.out'
-          $stderr = Join-Path $env:RUNNER_TEMP 'gh-release-view.err'
+          # gh's diagnostics must surface as output, never as a terminating
+          # error; the exit code and status line decide instead.
           $strict = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          gh release view $tag --repo $env:GITHUB_REPOSITORY 1> $stdout 2> $stderr
+
+          # Prove the token can see the repository first. Without this a bad or
+          # expired token answers 404 on the releases endpoint too (GitHub hides
+          # private repositories from unauthorised callers), which would be
+          # misread as "no release yet".
+          $repoOut = Join-Path $env:RUNNER_TEMP 'gh-api-repo.out'
+          $repoErr = Join-Path $env:RUNNER_TEMP 'gh-api-repo.err'
+          gh api --include "repos/$repo" 1> $repoOut 2> $repoErr
+          $repoCode = $LASTEXITCODE
+          $repoLine = Get-Content $repoOut -TotalCount 1 -ErrorAction SilentlyContinue
+          $repoStatus = $null
+          if ($repoLine -and $repoLine -match '^HTTP/\S+\s+(\d{3})') {
+            $repoStatus = [int]$Matches[1]
+          }
+          if ($repoCode -ne 0 -or $repoStatus -ne 200) {
+            Get-Content $repoErr -ErrorAction SilentlyContinue | Write-Host
+            throw "Cannot read repository '$repo' via the GitHub API (gh exit code $repoCode, HTTP status $(if ($null -ne $repoStatus) { $repoStatus } else { 'none' }))."
+          }
+
+          $stdout = Join-Path $env:RUNNER_TEMP 'gh-api-release.out'
+          $stderr = Join-Path $env:RUNNER_TEMP 'gh-api-release.err'
+          gh api --include "repos/$repo/releases/tags/$tag" 1> $stdout 2> $stderr
           $code = $LASTEXITCODE
           $ErrorActionPreference = $strict
 
-          if ($code -eq 0) {
-            Write-Host "Release '$tag' already exists. Nothing to build or publish."
-            Get-Content $stdout -ErrorAction SilentlyContinue | Write-Host
-            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=true'
-          }
-          else {
-            Write-Host "No existing release for '$tag' (gh exit code $code). Proceeding with the build."
-            Get-Content $stderr -ErrorAction SilentlyContinue | Write-Host
-            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=false'
+          $status = $null
+          $firstLine = Get-Content $stdout -TotalCount 1 -ErrorAction SilentlyContinue
+          if ($firstLine -and $firstLine -match '^HTTP/\S+\s+(\d{3})') {
+            $status = [int]$Matches[1]
           }
 
-      # The bundled GPL FFmpeg is pinned by hash. A silent rollover of the
-      # gyan.dev build would change the binaries (and the GPL corresponding-
-      # source obligation recorded in FFMPEG_SOURCE_MANIFEST.txt), so a hash
-      # mismatch must abort the release rather than ship something new.
+          if ($code -eq 0 -and $status -eq 200) {
+            # The existence check is conclusive. `exit 0` is explicit because
+            # the runner appends `exit $LASTEXITCODE` to the generated script.
+            $lines = @(Get-Content $stdout -ErrorAction SilentlyContinue)
+            $start = 0
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+              if ($lines[$i] -match '^\s*\{') { $start = $i; break }
+            }
+            $release = $null
+            try {
+              $release = (($lines | Select-Object -Skip $start) -join "`n") | ConvertFrom-Json
+            }
+            catch {
+              Write-Host "Could not parse the release payload; status line was 200."
+            }
+            if ($release -and $release.tag_name -and $release.tag_name -ne $tag) {
+              throw "GitHub returned a release for '$($release.tag_name)' while '$tag' was requested."
+            }
+            if ($release) {
+              Write-Host "Existing release: $($release.tag_name) $($release.html_url)"
+            }
+            Write-Host "Release '$tag' already exists. Nothing to build or publish."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=true'
+            exit 0
+          }
+
+          if ($code -ne 0 -and $status -eq 404) {
+            Write-Host "No existing release for '$tag' (HTTP 404 from the releases API). Proceeding with the build."
+            Add-Content -Path $env:GITHUB_OUTPUT -Value 'exists=false'
+            exit 0
+          }
+
+          Write-Host "Could not determine whether release '$tag' exists (gh exit code $code, HTTP status $(if ($null -ne $status) { $status } else { 'none' }))."
+          Get-Content $stderr -ErrorAction SilentlyContinue | Write-Host
+          Get-Content $stdout -ErrorAction SilentlyContinue | Write-Host
+          throw "Release existence check failed; refusing to build on an unknown state."
+
+      # The bundled GPL FFmpeg is pinned by hash in
+      # packaging\FFMPEG_SOURCE_MANIFEST.txt. A silent rollover of the gyan.dev
+      # build would change the binaries (and the GPL corresponding-source
+      # obligation recorded in that manifest), so the staged pair is verified
+      # against the manifest by packaging\verify_ffmpeg.ps1 before any build.
+      #
+      # The download itself is also pinned: the rolling
+      # https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip URL
+      # now redirects to a newer build, so the versioned upstream archive is
+      # fetched instead and its bytes are authenticated BEFORE extraction. The
+      # archive hash and the executable hashes in the manifest are different
+      # pins: the manifest stays the single authority for the binaries that end
+      # up in the package, and is re-verified by verify_ffmpeg.ps1 below.
       - name: Stage pinned FFmpeg binaries
         if: steps.exists.outputs.exists == 'false'
         shell: pwsh
@@ -101,19 +169,26 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
 
-          $pins = [ordered]@{
-            'ffmpeg.exe'  = 'ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07'
-            'ffprobe.exe' = 'df0199f606faa88e9ad192732a7c3987acfb647663534c297772e17730611a08'
-          }
-          $url = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip'
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          $expected = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
           $work = Join-Path $env:RUNNER_TEMP 'ffmpeg-release'
-          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-release-essentials.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-essentials_build.zip'
 
           Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force $work | Out-Null
 
           Write-Host "Downloading $url"
           Invoke-WebRequest -Uri $url -OutFile $zip -UseBasicParsing
+
+          # Authenticate the archive before any of it reaches the filesystem as
+          # extracted content: a moved tag or re-uploaded asset must fail here,
+          # not silently change the FFmpeg build used for the release.
+          $actualArchive = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actualArchive -ne $expected) {
+            throw "SHA-256 mismatch for the FFmpeg archive: expected $expected, got $actualArchive. Refusing to extract an unverified build."
+          }
+          Write-Host "Verified FFmpeg archive $actualArchive ($((Get-Item $zip).Length) bytes)"
+
           Expand-Archive -Path $zip -DestinationPath $work -Force
 
           $binDir = $env:CLIPPER_FFMPEG_DIR
@@ -130,16 +205,42 @@ jobs:
             Write-Host "Excluded tools/ from git status (checkout-local .git/info/exclude)"
           }
 
-          foreach ($name in $pins.Keys) {
+          # Copy the pair named by the manifest; the next step authenticates
+          # the staged bytes against it.
+          $manifest = Get-Content 'packaging\FFMPEG_SOURCE_MANIFEST.txt' -Raw
+          $names = [regex]::Matches($manifest, '(?m)^[ \t]*((?:ffmpeg|ffprobe)\.exe)[ \t]+SHA-256:') |
+            ForEach-Object { $_.Groups[1].Value } |
+            Select-Object -Unique
+          foreach ($name in $names) {
             $found = Get-ChildItem -Path $work -Recurse -File -Filter $name | Select-Object -First 1
             if (-not $found) { throw "Could not find $name in the downloaded FFmpeg archive." }
-            $actual = (Get-FileHash $found.FullName -Algorithm SHA256).Hash.ToLower()
-            if ($actual -ne $pins[$name]) {
-              throw "SHA-256 mismatch for ${name}: expected $($pins[$name]), got $actual. Refusing to release a changed FFmpeg build."
-            }
             Copy-Item $found.FullName (Join-Path $binDir $name) -Force
-            Write-Host "Verified $name ($actual) -> $binDir"
+            Write-Host "Staged $name -> $binDir"
           }
+          # Successful staging; the next step authenticates these bytes. The
+          # runner appends `exit $LASTEXITCODE`, so finish explicitly.
+          exit 0
+
+      - name: Verify pinned FFmpeg binaries
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Single hash authority: the published manifest. No Python and no
+          # duplicated pins are needed to authenticate the staged pair.
+          & .\packaging\verify_ffmpeg.ps1 -BinDir $env:CLIPPER_FFMPEG_DIR |
+            ForEach-Object { Write-Host "Pinned $($_.Name) $($_.Sha256) at $($_.Path)" }
+          # Only after the bytes are authenticated is the location exported for
+          # the rest of the job. CLIPPER_FFMPEG is what clipper.config's
+          # find_ffmpeg() honours (CLIPPER_FFMPEG_DIR is a packaging-only
+          # convention), so tests and the installed app resolve the staged,
+          # hash-verified FFmpeg instead of whatever the runner happens to have.
+          Add-Content -Path $env:GITHUB_ENV -Value "CLIPPER_FFMPEG=$env:CLIPPER_FFMPEG_DIR"
+          Write-Host "Exported CLIPPER_FFMPEG=$env:CLIPPER_FFMPEG_DIR for later steps"
+          # The runner appends `exit $LASTEXITCODE`; finish the success path
+          # explicitly so a stale code from an earlier native command cannot
+          # fail an otherwise successful verification.
+          exit 0
 
       # build_installer.ps1 hardcodes %USERPROFILE%\tools\nsis\nsis-3.11\
       # makensis.exe, so the zip (which contains a top-level nsis-3.11 folder)
@@ -220,9 +321,16 @@ jobs:
       - name: Unit tests
         if: steps.exists.outputs.exists == 'false'
         shell: pwsh
+        env:
+          # clipper.config.find_ffmpeg() reads CLIPPER_FFMPEG (exported by the
+          # verification step above), so the FFmpeg-backed tests run against the
+          # pinned, hash-verified binaries rather than a runner preinstall.
+          # The E2E test generates its own synthetic clip, so enabling it here
+          # adds real pipeline coverage without any network or extra setup.
+          CLIPPER_E2E: "1"
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "Running pytest"
+          Write-Host "Running pytest (CLIPPER_FFMPEG=$env:CLIPPER_FFMPEG, CLIPPER_E2E=$env:CLIPPER_E2E)"
           .\.venv\Scripts\python.exe -m pytest -q
           if ($LASTEXITCODE -ne 0) { throw "pytest failed ($LASTEXITCODE)" }
 
@@ -325,6 +433,318 @@ jobs:
           $sig = Join-Path $releaseDir "SHA256SUMS-$version.txt.sig"
           if (Test-Path $sig) { Write-Host "Signature present: $sig" }
 
+      # A green build is not a releasable installer. Before anything is
+      # published, the candidate artifacts from the previous step are
+      # exercised on this disposable runner: bytes are authenticated against
+      # the same versioned SHA256SUMS that will be uploaded, the installer is
+      # installed (over a known public release for v0.9.5), the real GUI is
+      # smoke-tested, and everything is uninstalled again. Any failure aborts
+      # before `gh release create` runs, so a broken candidate is never
+      # published. Nothing here builds, downloads models, or mutates a
+      # published release.
+      - name: Validate candidate installer (upgrade, smoke, uninstall)
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        timeout-minutes: 45
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $tag = $env:GITHUB_REF_NAME
+          $version = $tag -replace '^v', ''
+          $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'packaging\release'
+          $setup = Join-Path $releaseDir "ClipperSetup-$version.exe"
+          $zip = Join-Path $releaseDir "clipper-$version-windows-x64-native.zip"
+          $versionedSums = Join-Path $releaseDir "SHA256SUMS-$version.txt"
+          $genericSums = Join-Path $releaseDir 'SHA256SUMS.txt'
+          $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Clipper'
+          $installExe = Join-Path $installDir 'Clipper.exe'
+          $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper'
+          $primaryKey = 'HKCU:\Software\Clipper'
+          $appPathsKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe'
+
+          # An annotated tag makes GITHUB_SHA the tag object rather than the
+          # commit the payload was built from, so BUILD_INFO is compared with
+          # the real source commit reported by git.
+          $head = (& git -C $env:GITHUB_WORKSPACE rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $head) {
+            throw "Could not read the source commit with git rev-parse HEAD ($LASTEXITCODE)."
+          }
+          Write-Host "Validating Clipper $version built from $head"
+          if ($env:GITHUB_SHA -and $env:GITHUB_SHA -ne $head) {
+            Write-Host "GITHUB_SHA ($env:GITHUB_SHA) differs from HEAD ($head); expected for an annotated tag."
+          }
+
+          # --- Artifact checksums -------------------------------------------
+          # Exact parser for the published format: one "<64 lowercase hex>
+          # <two spaces><name>" line per artifact, no duplicates. This is what
+          # build_installer.ps1 writes and what the updater consumes.
+          function Read-ChecksumMap([string]$Path) {
+            if (-not (Test-Path $Path)) { throw "Checksum file missing: $Path" }
+            $map = @{}
+            foreach ($line in (Get-Content $Path)) {
+              if (-not $line) { continue }
+              if ($line -notmatch '^([0-9a-f]{64})  ([^\\/]+)$') {
+                throw "Unparseable checksum line in ${Path}: '$line'"
+              }
+              $digest = $Matches[1]
+              $name = $Matches[2]
+              if ($map.ContainsKey($name)) { throw "Duplicate checksum entry for $name in $Path" }
+              $map[$name] = $digest
+            }
+            return $map
+          }
+
+          $sums = Read-ChecksumMap $versionedSums
+          foreach ($artifact in @($setup, $zip)) {
+            $name = Split-Path $artifact -Leaf
+            if (-not $sums.ContainsKey($name)) {
+              throw "SHA256SUMS-$version.txt has no entry for $name."
+            }
+            if (-not (Test-Path $artifact)) { throw "Release artifact missing: $artifact" }
+            $actual = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $sums[$name]) {
+              throw "SHA-256 mismatch for ${name}: SHA256SUMS-$version.txt reports $($sums[$name]), the file is $actual."
+            }
+            Write-Host "Checksum OK: $name $actual"
+          }
+          # Both checksum files are uploaded and must describe exactly the same
+          # artifacts; build_installer.ps1 writes them from one line list.
+          if ((Get-Content $versionedSums -Raw) -ne (Get-Content $genericSums -Raw)) {
+            throw 'SHA256SUMS.txt and SHA256SUMS-<version>.txt differ; the published checksum files must agree.'
+          }
+          Write-Host "Checksum files agree: $versionedSums == $genericSums"
+
+          # --- Process helpers ----------------------------------------------
+          function Wait-ForExit([System.Diagnostics.Process]$Process, [int]$TimeoutSeconds, [string]$What) {
+            if (-not $Process.WaitForExit($TimeoutSeconds * 1000)) {
+              try { $Process.Kill() } catch { }
+              throw "$What did not finish within $TimeoutSeconds seconds."
+            }
+          }
+
+          # BUILD_INFO.txt is written on Windows, so its lines end in CRLF and a
+          # .NET multiline `$` anchor does NOT match in front of the "\r"
+          # ("^Clipper 0.9.4$" against "Clipper 0.9.4`r`n" fails). Get-Content
+          # without -Raw strips line endings, so whole-line equality is both
+          # exact and immune to the line ending.
+          function Test-BuildInfoLine([string]$Path, [string]$Expected) {
+            if (-not (Test-Path $Path)) { return $false }
+            foreach ($line in (Get-Content -Path $Path)) {
+              if ($line.TrimEnd() -ceq $Expected) { return $true }
+            }
+            return $false
+          }
+
+          function Invoke-SilentInstaller([string]$Path, [string]$Label) {
+            Write-Host "Running $Label silently: $Path /S"
+            $proc = Start-Process -FilePath $Path -ArgumentList '/S' -PassThru
+            Wait-ForExit $proc 900 $Label
+            if ($proc.ExitCode -ne 0) { throw "$Label exited with code $($proc.ExitCode)." }
+            Write-Host "$Label exit code 0"
+          }
+
+          function Assert-InstalledVersion([string]$Expected, [string]$Label, [string]$ExpectedCommit = '') {
+            if (-not (Test-Path $installExe)) { throw "$Label did not create $installExe." }
+            $info = (Get-Item $installExe).VersionInfo
+            if ($info.FileVersion -ne $Expected -or $info.ProductVersion -ne $Expected) {
+              throw "$Label reports FileVersion '$($info.FileVersion)' / ProductVersion '$($info.ProductVersion)', expected $Expected."
+            }
+            if (-not (Test-Path $uninstallKey)) { throw "$Label did not write the uninstall registry entry." }
+            $entry = Get-ItemProperty $uninstallKey
+            if ($entry.DisplayVersion -ne $Expected) {
+              throw "$Label DisplayVersion is '$($entry.DisplayVersion)', expected $Expected."
+            }
+            if ($entry.InstallLocation -ne $installDir) {
+              throw "$Label InstallLocation is '$($entry.InstallLocation)', expected $installDir."
+            }
+            if (-not (Test-Path $primaryKey)) { throw "$Label did not write the Software\Clipper registry entry." }
+            $primary = Get-ItemProperty $primaryKey
+            if ($primary.Version -ne $Expected) {
+              throw "$Label Software\Clipper Version is '$($primary.Version)', expected $Expected."
+            }
+            if (-not (Test-Path $appPathsKey)) { throw "$Label did not write the App Paths entry." }
+            $buildInfo = Join-Path $installDir 'BUILD_INFO.txt'
+            if (-not (Test-Path $buildInfo)) { throw "$Label did not install BUILD_INFO.txt." }
+            if (-not (Test-BuildInfoLine $buildInfo "Clipper $Expected")) {
+              throw "$Label BUILD_INFO.txt does not report Clipper $Expected."
+            }
+            # Only the candidate is built from this run's commit; a previously
+            # published release reports its own commit and is checked by version.
+            if ($ExpectedCommit) {
+              if (-not (Test-BuildInfoLine $buildInfo "Commit: $ExpectedCommit")) {
+                throw "$Label BUILD_INFO.txt commit does not match $ExpectedCommit."
+              }
+            }
+            Write-Host "$Label verified: Clipper $Expected, install dir $installDir"
+          }
+
+          # Diagnostic runs resolve FFmpeg via CLIPPER_FFMPEG first, so the job
+          # environment would mask a packaging bug (missing/stale bin\ffmpeg.exe
+          # inside Clipper.exe). Clear it only around the smoke test to prove the
+          # bundled lookup works, and restore it afterwards for the source tests.
+          function Invoke-SmokeTest([string]$Exe, [string]$WorkingDirectory, [string]$Label) {
+            # Offscreen so the hosted runner needs no display; the app's
+            # diagnostic mode used by --smoke-test also skips update checks and
+            # never downloads models, so this touches no payload.
+            $env:QT_QPA_PLATFORM = 'offscreen'
+            $savedFfmpeg = $env:CLIPPER_FFMPEG
+            $savedFfmpegPath = $env:FFMPEG_PATH
+            $savedFfmpegDir = $env:CLIPPER_FFMPEG_DIR
+            try {
+              Remove-Item Env:\CLIPPER_FFMPEG -ErrorAction SilentlyContinue
+              Remove-Item Env:\FFMPEG_PATH -ErrorAction SilentlyContinue
+              Remove-Item Env:\CLIPPER_FFMPEG_DIR -ErrorAction SilentlyContinue
+              Write-Host "Smoke testing ${Label} with CLIPPER_FFMPEG cleared: $Exe --smoke-test (QT_QPA_PLATFORM=offscreen)"
+              $proc = Start-Process -FilePath $Exe -ArgumentList '--smoke-test' -WorkingDirectory $WorkingDirectory -PassThru
+              Wait-ForExit $proc 300 "smoke test ($Label)"
+              if ($proc.ExitCode -ne 0) { throw "$Label --smoke-test exited with code $($proc.ExitCode)." }
+              Write-Host "$Label --smoke-test exit code 0"
+            }
+            finally {
+              if ($null -ne $savedFfmpeg) { $env:CLIPPER_FFMPEG = $savedFfmpeg }
+              if ($null -ne $savedFfmpegPath) { $env:FFMPEG_PATH = $savedFfmpegPath }
+              if ($null -ne $savedFfmpegDir) { $env:CLIPPER_FFMPEG_DIR = $savedFfmpegDir }
+            }
+          }
+
+          # --- Optional previous release ------------------------------------
+          # v0.9.5 is the first tag that runs this validation; it upgrades over
+          # the published v0.9.4 installer, whose bytes are pinned below and
+          # authenticated before execution. Later tags validate a fresh install
+          # instead of hardcoding a predecessor: the older releases predate
+          # SHA256SUMS-<version>.txt, so a "verified previous release" cannot be
+          # derived reliably for every future tag. The fresh path still covers
+          # install, payload metadata, smoke and uninstall.
+          $predecessors = @{
+            '0.9.5' = @{
+              Tag = 'v0.9.4'
+              Version = '0.9.4'
+              Sha256 = '6bd1d8c9ab0f5e3ab9113c48f7bf19477d1d7bb8c5f0ad9d157a2720eb85fce1'
+            }
+          }
+          $previous = $null
+          if ($predecessors.ContainsKey($version)) { $previous = $predecessors[$version] }
+
+          if ($null -ne $previous) {
+            $oldVersion = $previous.Version
+            $oldSetup = Join-Path $env:RUNNER_TEMP "ClipperSetup-$oldVersion.exe"
+            $oldUrl = "https://github.com/hatermedia/clipper/releases/download/$($previous.Tag)/ClipperSetup-$oldVersion.exe"
+            Write-Host "Downloading the previous public release: $oldUrl"
+            # curl rather than Invoke-WebRequest: faster for a ~400 MB file and
+            # it does not attach the Mark-of-the-Web that can block execution.
+            & curl.exe -fsSL -o $oldSetup $oldUrl
+            if ($LASTEXITCODE -ne 0) { throw "curl failed to download $oldUrl (exit code $LASTEXITCODE)." }
+            $oldHash = (Get-FileHash $oldSetup -Algorithm SHA256).Hash.ToLower()
+            if ($oldHash -ne $previous.Sha256) {
+              throw "SHA-256 mismatch for the previous installer: expected $($previous.Sha256), got $oldHash. Refusing to execute it."
+            }
+            Write-Host "Verified previous installer $oldVersion ($oldHash)"
+            Invoke-SilentInstaller $oldSetup "previous installer $oldVersion"
+            Assert-InstalledVersion $oldVersion "previous installer $oldVersion"
+          }
+          else {
+            # This runner must be disposable and pristine. Deleting a leftover
+            # install would silently hide a real upgrade failure, so refuse.
+            Write-Host "No pinned predecessor for $version; validating a fresh install on this clean runner."
+            if (Test-Path $installDir) {
+              throw "Expected a clean runner, but $installDir already exists. Refusing to delete it; validate on a fresh runner."
+            }
+            if (Test-Path $uninstallKey) {
+              throw "Expected a clean runner, but Clipper already has an uninstall registry entry. Refusing to continue."
+            }
+          }
+
+          # --- Candidate install --------------------------------------------
+          Invoke-SilentInstaller $setup "candidate installer $version"
+          Assert-InstalledVersion $version "candidate installer $version" $head
+          Invoke-SmokeTest $installExe $installDir "installed candidate"
+
+          # --- Portable zip -------------------------------------------------
+          $portableRoot = Join-Path $env:RUNNER_TEMP "clipper-portable-$version"
+          try {
+            if (Test-Path $portableRoot) { Remove-Item -Recurse -Force $portableRoot }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            Write-Host "Extracting $zip to $portableRoot"
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $portableRoot)
+            $portableExe = Join-Path $portableRoot 'Clipper.exe'
+            if (-not (Test-Path $portableExe)) { throw 'Portable zip does not contain Clipper.exe at its root.' }
+            $portableInfo = (Get-Item $portableExe).VersionInfo
+            if ($portableInfo.FileVersion -ne $version -or $portableInfo.ProductVersion -ne $version) {
+              throw "Portable Clipper.exe reports FileVersion '$($portableInfo.FileVersion)' / ProductVersion '$($portableInfo.ProductVersion)', expected $version."
+            }
+            $portableBuild = Join-Path $portableRoot 'BUILD_INFO.txt'
+            if (-not (Test-Path $portableBuild)) { throw 'Portable zip does not contain BUILD_INFO.txt.' }
+            if (-not (Test-BuildInfoLine $portableBuild "Clipper $version")) {
+              throw "Portable BUILD_INFO.txt does not report Clipper $version."
+            }
+            if (-not (Test-BuildInfoLine $portableBuild "Commit: $head")) {
+              throw "Portable BUILD_INFO.txt commit does not match $head."
+            }
+            Invoke-SmokeTest $portableExe $portableRoot 'portable build'
+          }
+          finally {
+            Remove-Item -Recurse -Force $portableRoot -ErrorAction SilentlyContinue
+          }
+
+          # --- Uninstall ----------------------------------------------------
+          # NSIS uninstallers copy themselves into %TEMP% and relaunch, so the
+          # process started here can exit 0 before removal finishes. Removal is
+          # therefore verified with a bounded poll over the files and registry
+          # keys rather than trusting a single exit code. A genuine refusal
+          # (ownership check, stuck process) leaves state behind and fails.
+          $uninstaller = Join-Path $installDir 'Uninstall.exe'
+          if (-not (Test-Path $uninstaller)) { throw "Uninstaller missing: $uninstaller" }
+          Write-Host "Running $uninstaller /S"
+          $proc = Start-Process -FilePath $uninstaller -ArgumentList '/S' -PassThru
+          # The launcher copies itself to %TEMP% and can be replaced/exit while a
+          # child continues, so a timeout here is not automatically fatal: the
+          # bounded state poll below is the actual authority. Surface the cause
+          # explicitly instead of letting a raw .NET exception decide.
+          try {
+            if (-not $proc.WaitForExit(120000)) {
+              Write-Host "Uninstaller launcher did not exit within 120s; verifying removal state instead."
+            }
+            else {
+              Write-Host "Uninstaller launcher exit code: $($proc.ExitCode)"
+            }
+          }
+          catch {
+            Write-Host "Could not read the uninstaller launcher exit state ($($_.Exception.Message)); verifying removal state instead."
+          }
+          finally {
+            try { $proc.Dispose() } catch { }
+          }
+
+          $deadline = (Get-Date).AddSeconds(300)
+          do {
+            Start-Sleep -Milliseconds 500
+            $leftover = @()
+            if (Test-Path $installExe) { $leftover += 'Clipper.exe' }
+            if (Test-Path $uninstaller) { $leftover += 'Uninstall.exe' }
+            if (Test-Path (Join-Path $installDir '_internal')) { $leftover += '_internal' }
+            if (Test-Path $installDir) { $leftover += 'install directory' }
+            if (Test-Path $uninstallKey) { $leftover += 'uninstall registry key' }
+            if (Test-Path $primaryKey) { $leftover += 'Software\Clipper registry key' }
+            if (Test-Path $appPathsKey) { $leftover += 'App Paths registry entry' }
+          } while ($leftover.Count -gt 0 -and (Get-Date) -lt $deadline)
+
+          if ($leftover.Count -gt 0) {
+            Get-Process -Name 'Au_*', 'Uninstall' -ErrorAction SilentlyContinue |
+              ForEach-Object { Write-Host "Still running: $($_.ProcessName) pid $($_.Id) $($_.Path)" }
+            if (Test-Path $installDir) {
+              Get-ChildItem $installDir -Recurse -Force -ErrorAction SilentlyContinue |
+                Select-Object -First 20 |
+                ForEach-Object { Write-Host "Left behind: $($_.FullName)" }
+            }
+            throw "Uninstall of Clipper $version did not remove: $($leftover -join ', ')."
+          }
+          Write-Host "Uninstall verified: files and registry entries removed"
+
+          Write-Host "Candidate Clipper $version passed checksums, install, smoke and uninstall checks."
+          # The runner appends `exit $LASTEXITCODE`; finish the success path
+          # explicitly so a stale code from curl/git cannot fail the step.
+          exit 0
+
       - name: Publish release
         if: steps.exists.outputs.exists == 'false'
         shell: pwsh
@@ -356,7 +776,14 @@ jobs:
           $ghArgs = @(
             'release', 'create', $tag,
             '--repo', $env:GITHUB_REPOSITORY,
-            '--title', "Clipper $tag"
+            '--title', "Clipper $tag",
+            # The tag already exists (pushed through the mirror) and this run was
+            # triggered by it, so refuse to publish against a missing/renamed
+            # tag rather than letting gh create a new one from the default
+            # branch. `--latest` marks this release as the current one
+            # explicitly instead of relying on gh's timestamp heuristic.
+            '--verify-tag',
+            '--latest'
           )
           # Prefer docs\RELEASE_NOTES_<version>.md as specified; the repository's
           # existing notes are named with the tag (RELEASE_NOTES_vX.Y.Z.md), so

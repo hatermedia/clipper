@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -40,6 +41,7 @@ from .ai import (
     chat,
     configure_runtime,
     model_available,
+    model_cache_identity,
     runtime_name,
     stop_runtime,
     unload_model,
@@ -61,6 +63,7 @@ FRAME_WIDTH = 640
 WINDOW_OVERLAP = 0.66
 ProgressFn = Callable[[float, str], None]
 MAX_SEGMENT_SECONDS = 120.0
+GAMEPLAY_MAX_SECONDS = 30.0
 SOCIAL_MAX_SECONDS = 45.0
 ASSET_DIR = Path(__file__).resolve().parent.parent / "assets"
 BUNDLED_WHISPER = ASSET_DIR / "models" / "base.en"
@@ -283,12 +286,24 @@ def _cache_dir() -> Path:
     return path
 
 
-def _cache_key(video: Path, tag: str, model: str) -> Path:
+def _cache_key(
+    video: Path,
+    tag: str,
+    model: str,
+    runtime: str | None = None,
+) -> Path:
     try:
         mtime = video.stat().st_mtime
     except OSError:
         mtime = 0
-    raw = f"{video.resolve()}|{mtime}|{tag}|{model}|{PROMPT_VERSION}|{SIGNAL_VERSION}"
+    # The cache must follow the backend that actually answers, not just the
+    # display name: two ``server:`` routes sharing a model name, or the bundled
+    # runtime vs an Ollama pull of the same id, are different reviewers.
+    identity = model_cache_identity(model, runtime=runtime)
+    raw = (
+        f"{video.resolve()}|{mtime}|{tag}|{identity}|"
+        f"{PROMPT_VERSION}|{SIGNAL_VERSION}"
+    )
     return _cache_dir() / (hashlib.sha256(raw.encode()).hexdigest()[:24] + ".json")
 
 
@@ -367,6 +382,11 @@ def _window_size(duration: float) -> float:
         return 15.0
     if duration <= 600:
         return 20.0
+    # The window spans a thirtieth of a long source, so with WINDOW_OVERLAP the
+    # scheduler still produces continuous, overlapping coverage (about 45
+    # windows) across the whole timeline instead of sampling hours out of it.
+    # The emitted clip is trimmed later around the verified event, so the input
+    # window does not need to equal the 30-second output cap.
     return max(30.0, duration / 30.0)
 
 
@@ -554,8 +574,14 @@ def _review_window(
     model: str,
     bins: FFmpegBinaries,
     game: str,
+    runtime: str | None = None,
 ) -> dict[str, Any]:
-    key = _cache_key(video, f"window:{window.start:.2f}-{window.end:.2f}:{game.lower()}", model)
+    key = _cache_key(
+        video,
+        f"window:{window.start:.2f}-{window.end:.2f}:{game.lower()}",
+        model,
+        runtime,
+    )
     if key.is_file():
         try:
             return json.loads(key.read_text(encoding="utf-8"))
@@ -684,10 +710,15 @@ def _clip_evidence(
         }
         for line in cue_lines[:6]
     ]
-    hud = [
-        {"time": round(line.time, 3), "text": _short_text(line.text, 180)}
-        for line in hud_hits[:8]
-    ]
+    hud = []
+    for line in hud_hits[:8]:
+        try:
+            when = float(line.time)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(when):
+            continue
+        hud.append({"time": round(when, 3), "text": _short_text(line.text, 180)})
     signal_data: dict[str, Any] = {}
     if signal is not None:
         signal_data = {
@@ -721,6 +752,67 @@ def _clip_evidence(
         ),
         "signal": signal_data,
     }
+
+
+def _select_review_windows(
+    windows: list[tuple[float, float]], limit: int
+) -> list[tuple[float, float]]:
+    """Keep at most ``limit`` windows, spread across the whole recording."""
+
+    if limit <= 0 or len(windows) <= limit:
+        return windows
+    if limit == 1:
+        return [windows[len(windows) // 2]]
+    stride = (len(windows) - 1) / (limit - 1)
+    picked = {round(index * stride) for index in range(limit)}
+    return [windows[index] for index in sorted(picked)]
+
+
+def _evidence_times(
+    hud_hits: list[HudLine], low: float, high: float
+) -> list[float]:
+    """Verified HUD timestamps, repaired for malformed or out-of-range OCR."""
+
+    times: list[float] = []
+    for line in hud_hits:
+        try:
+            value = float(line.time)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(value):
+            continue
+        times.append(min(high, max(low, value)))
+    return times
+
+
+def _clip_span(
+    times: list[float],
+    fallback: float,
+    limit: float,
+    low: float,
+    high: float,
+) -> tuple[float, float, float]:
+    """Pick a span of at most ``limit`` seconds that keeps the evidence.
+
+    Verified HUD timestamps win over an arbitrary window centre so a late
+    round banner or kill is never trimmed off the end of a long candidate.
+    Returns ``(start, end, peak)`` inside ``[low, high]``.
+    """
+
+    if times:
+        first, last = min(times), max(times)
+    else:
+        first = last = min(high, max(low, fallback))
+    # When the evidence spans more than the budget, keep the payoff (the last
+    # timestamp) rather than the first hint.
+    center = last if last - first >= limit else (first + last) / 2.0
+    width = min(limit, max(0.0, high - low))
+    if width <= 0.0:
+        return low, high, min(high, max(low, center))
+    start = max(low, min(center - width / 2.0, high - width))
+    end = min(high, start + width)
+    peak = min(end, max(start, center))
+    return start, end, peak
 
 
 def _segments_from_windows(
@@ -925,14 +1017,26 @@ def _segments_from_windows(
         if not social_kind:
             start = max(cluster[0].start, best.start - 5.0)
             end = min(cluster[-1].end, best.end + 5.0)
-        if not social_kind and end - start > 30.0:
-            end = min(cluster[-1].end, start + 30.0)
+            if end - start > GAMEPLAY_MAX_SECONDS:
+                # Long non-social candidate: center the 30-second cap on the
+                # verified HUD event (or the window's best evidence) instead of
+                # truncating the tail and losing a late banner or kill.
+                start, end, peak = _clip_span(
+                    _evidence_times(hud_hits, cluster[0].start, cluster[-1].end),
+                    peak,
+                    GAMEPLAY_MAX_SECONDS,
+                    cluster[0].start,
+                    cluster[-1].end,
+                )
         if end - start > MAX_SEGMENT_SECONDS:
             middle = (best.start + best.end) / 2
             start = max(cluster[0].start, middle - MAX_SEGMENT_SECONDS / 2)
             end = min(cluster[-1].end, start + MAX_SEGMENT_SECONDS)
         if end <= start:
             continue
+        # The peak is a thumbnail/export anchor; it must land inside the final
+        # span even after trimming (and even if a HUD read was malformed).
+        peak = min(end, max(start, peak))
         summary = str(best.visual.get("summary") or "").strip()
         if not summary:
             summary = next(
@@ -982,7 +1086,10 @@ def _segments_from_windows(
             ClipWindow(
                 start=max(0.0, start),
                 end=min(duration, end),
-                peak=min(duration - 0.05, max(0.0, peak)),
+                peak=min(
+                    duration - 0.05,
+                    max(0.0, min(max(0.0, end), max(0.0, peak))),
+                ),
                 score=max(0.05, min(0.99, float(best.visual.get("score", 0.7)))),
                 audio_score=0.0,
                 visual_score=0.0,
@@ -990,7 +1097,7 @@ def _segments_from_windows(
                 evidence=evidence_payload,
             )
         )
-    return _merge(clips)
+    return _merge(clips, settings.merge_gap)
 
 
 def _refine_prompt(
@@ -1071,11 +1178,13 @@ def _refine_clip(
     bins: FFmpegBinaries,
     game: str,
     min_clip: float,
+    runtime: str | None = None,
 ) -> ClipWindow | None:
     key = _cache_key(
         video,
         f"refine:{clip.start:.2f}-{clip.end:.2f}:{game.lower()}",
         model,
+        runtime,
     )
     transcript = _window_transcript(lines, clip.start, clip.end)
     if key.is_file():
@@ -1443,11 +1552,12 @@ def _apply_audio_reading(
     return clip
 
 
-def _merge(clips: list[ClipWindow]) -> list[ClipWindow]:
+def _merge(clips: list[ClipWindow], merge_gap: float = 1.0) -> list[ClipWindow]:
     clips.sort(key=lambda clip: clip.start)
+    gap = max(0.0, float(merge_gap))
     merged: list[ClipWindow] = []
     for clip in clips:
-        if merged and clip.start - merged[-1].end <= 1.0:
+        if merged and clip.start - merged[-1].end <= gap:
             last = merged[-1]
             best = last if last.score >= clip.score else clip
             tags = list(dict.fromkeys([*last.tags, *clip.tags]))[:12]
@@ -1679,8 +1789,15 @@ def direct_clip(
         cursor += step
     windows: list[StoryWindow] = []
     failed_windows = 0
-    count = max(1, len(starts))
-    for index, (start, end) in enumerate(starts):
+    last_window_error = ""
+    reviewed = _select_review_windows(starts, settings.ai_max_candidates)
+    if len(reviewed) < len(starts):
+        warnings.append(
+            f"AI director sampled {len(reviewed)} of {len(starts)} windows "
+            f"(ai_max_candidates={settings.ai_max_candidates})."
+        )
+    count = max(1, len(reviewed))
+    for index, (start, end) in enumerate(reviewed):
         window = StoryWindow(
             start=start,
             end=end,
@@ -1697,10 +1814,16 @@ def direct_clip(
         wait_for_game(f"watching {index + 1}/{count}")
         try:
             window.visual = _review_window(
-                video, window, settings.ai_model, bins, settings.ai_game
+                video,
+                window,
+                settings.ai_model,
+                bins,
+                settings.ai_game,
+                runtime,
             )
-        except (AIError, FFmpegError, OSError):
+        except (AIError, FFmpegError, OSError) as exc:
             failed_windows += 1
+            last_window_error = str(exc).strip()[:160]
             window.visual = {
                 "interesting": False,
                 "score": 0.0,
@@ -1711,8 +1834,15 @@ def direct_clip(
         windows.append(window)
 
     if failed_windows:
+        detail = f" ({last_window_error})" if last_window_error else ""
+        if failed_windows >= count:
+            # Every vision review failed, so we know nothing about this clip.
+            # Report a real error instead of a confident "no highlights".
+            raise AIError(
+                f"AI director could not review any of {count} window(s){detail}"
+            )
         warnings.append(
-            f"AI director skipped {failed_windows} unreadable window(s)."
+            f"AI director skipped {failed_windows} unreadable window(s){detail}."
         )
 
     if progress:
@@ -1733,7 +1863,7 @@ def direct_clip(
     )
     if not clips:
         warnings.append("AI director found no story beats in this clip.")
-    clips = _merge(clips)
+    clips = _merge(clips, settings.merge_gap)
     if (
         clips
         and settings.ai_ears
@@ -1881,6 +2011,7 @@ def direct_clip(
                     bins,
                     settings.ai_game,
                     settings.min_clip,
+                    runtime_name(),
                 )
             except (AIError, FFmpegError, OSError) as exc:
                 failed_refines += 1
@@ -1897,7 +2028,7 @@ def direct_clip(
             warnings.append(
                 f"AI director kept {failed_refines} clip(s) without final review{detail}."
             )
-        clips = _merge(refined)
+        clips = _merge(refined, settings.merge_gap)
         if not (_is_social_game(settings.ai_game) or _banter_friendly_game(settings.ai_game)):
             # In a competitive game, profanity or an angry callout is not a
             # highlight by itself. Keep it only with HUD proof or a trusted

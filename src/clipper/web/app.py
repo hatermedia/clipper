@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,13 @@ from ..config import (
 )
 from ..ffmpeg import ffmpeg_version, make_thumbnail, nvenc_available
 from ..models import AnalysisSummary
-from ..pipeline import analyze_target, export_analysis, scan_inputs
+from ..pipeline import (
+    ExportCancelled,
+    ExportResult,
+    analyze_target,
+    export_analysis,
+    scan_inputs,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 INDEX_FILE = STATIC_DIR / "index.html"
@@ -79,6 +85,15 @@ def allowed_roots() -> list[Path] | None:
     return roots or None
 
 
+def within_allowed_roots(resolved: Path) -> bool:
+    """True when *resolved* is inside CLIPPER_ROOTS (or roots are not set)."""
+
+    roots = allowed_roots()
+    if roots is None:
+        return True
+    return any(resolved == root or resolved.is_relative_to(root) for root in roots)
+
+
 def confine(path: str | Path, label: str = "Path") -> Path:
     """Resolve *path* and refuse it when it is outside CLIPPER_ROOTS."""
 
@@ -86,13 +101,99 @@ def confine(path: str | Path, label: str = "Path") -> Path:
         resolved = Path(path).expanduser().resolve()
     except (OSError, RuntimeError):
         raise HTTPException(400, f"{label} is not a valid path") from None
-    roots = allowed_roots()
-    if roots is None:
+    if within_allowed_roots(resolved):
         return resolved
-    for root in roots:
-        if resolved == root or resolved.is_relative_to(root):
-            return resolved
     raise HTTPException(403, f"{label} is outside the folders this server may use")
+
+
+def configured_output_dir() -> Path | None:
+    """The server's default export folder, when CLIPPER_OUTPUT_DIR is usable.
+
+    The value must resolve inside CLIPPER_ROOTS; a conflicting setting is not
+    advertised anywhere so the API/UI fall back to the normal local default.
+    """
+
+    raw = os.environ.get("CLIPPER_OUTPUT_DIR", "").strip()
+    if not raw:
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve()
+    except (OSError, RuntimeError):
+        return None
+    return resolved if within_allowed_roots(resolved) else None
+
+
+def _confined_input(path: Path) -> Path:
+    """Per-file worker gate: canonical path, or a generic refusal.
+
+    The message deliberately contains no path: pipeline records rejected
+    entries as ``Rejected input: ...`` and the caller strips those entries
+    before exposing the analysis, so a link cannot leak an outside target.
+
+    This re-resolves every candidate immediately before it is opened, which
+    narrows the window between enumeration and use. It is not a claim of
+    atomicity against an attacker who can rewrite the filesystem at will.
+    """
+
+    try:
+        resolved = Path(path).expanduser().resolve()
+    except (OSError, RuntimeError):
+        raise ClipperError("input is not a valid path") from None
+    if not within_allowed_roots(resolved):
+        raise ClipperError("outside the folders this server may use")
+    return resolved
+
+
+def _drop_unconfined(summary: AnalysisSummary) -> int:
+    """Remove analysis entries whose canonical target left CLIPPER_ROOTS.
+
+    Only relevant when roots are configured. The whole entry (path, name,
+    size and error detail) is dropped, so a swapped folder or symlink cannot
+    surface an outside path in the job result.
+    """
+
+    if allowed_roots() is None:
+        return 0
+    kept = []
+    dropped = 0
+    for item in summary.files:
+        try:
+            resolved = Path(item.path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            dropped += 1
+            continue
+        if not within_allowed_roots(resolved):
+            dropped += 1
+            continue
+        kept.append(item)
+    summary.files = kept
+    return dropped
+
+
+def _confined_export_summary(summary: AnalysisSummary) -> tuple[AnalysisSummary, int]:
+    """Copy *summary* with canonical, still-confined sources.
+
+    Stored analyses may outlive a roots change or point at a symlink that now
+    escapes. Entries whose source cannot be re-resolved inside CLIPPER_ROOTS
+    are dropped (same omit semantics as scan) and the worker re-checks the
+    destination again before rendering.
+    """
+
+    if allowed_roots() is None:
+        return summary, 0
+    kept = []
+    dropped = 0
+    for item in summary.files:
+        try:
+            resolved = Path(item.path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            dropped += 1
+            continue
+        if not within_allowed_roots(resolved):
+            dropped += 1
+            continue
+        kept.append(replace(item, path=str(resolved)))
+    return replace(summary, files=kept), dropped
 
 
 @dataclass
@@ -164,6 +265,14 @@ class JobManager:
 
 manager = JobManager()
 
+# The detection stack keeps one process-wide "active" vision/ears server and
+# model (`detect.ai` globals). Two analyses aimed at different OpenAI-compatible
+# server URLs that happen to use the same model ID would otherwise configure the
+# shared globals for each other mid-scan. Web analyses are therefore serialized:
+# exactly one `analyze_target` runs at a time. Cancelling a queued job does not
+# need this lock, and exports/status polls never take it.
+ANALYSIS_LOCK = threading.Lock()
+
 
 class ScanRequest(BaseModel):
     input: str = Field(min_length=1)
@@ -225,7 +334,7 @@ class AnalyzeRequest(ScanRequest):
 
 class ExportRequest(BaseModel):
     analysis_id: str = Field(min_length=1)
-    output: str = Field(default="./trimmed", min_length=1)
+    output: str = Field(default="", max_length=4096)
     reencode: bool = False
     encoder: str = "auto"
     crf: int = Field(20, ge=0, le=51)
@@ -234,9 +343,6 @@ class ExportRequest(BaseModel):
 
 
 def _run_analysis_job(job: Job, request: AnalyzeRequest) -> None:
-    job.status = "running"
-    job.message = "Starting analysis"
-
     def progress(fraction: float, message: str) -> None:
         if job.cancel.is_set():
             raise Cancelled("Cancelled by user")
@@ -244,17 +350,62 @@ def _run_analysis_job(job: Job, request: AnalyzeRequest) -> None:
         job.message = message
 
     try:
-        summary = analyze_target(
-            request.input,
-            request.settings(),
-            recursive=request.recursive,
-            progress=progress,
-        )
+        acquired = False
+        while not acquired:
+            if job.cancel.is_set():
+                raise Cancelled("Cancelled by user")
+            acquired = ANALYSIS_LOCK.acquire(timeout=0.2)
+            if not acquired:
+                # Stay cancellable while another analysis owns the shared model
+                # routing; the client polls /api/jobs and sees this message.
+                job.status = "queued"
+                job.message = "Waiting for another analysis to finish (shared model runtime)"
+        try:
+            if job.cancel.is_set():
+                raise Cancelled("Cancelled by user")
+            try:
+                root = confine(request.input, "Input")
+            except HTTPException as exc:
+                raise ClipperError(str(exc.detail)) from None
+            job.status = "running"
+            job.message = "Starting analysis"
+            summary = analyze_target(
+                root,
+                request.settings(),
+                recursive=request.recursive,
+                progress=progress,
+                validate_input=_confined_input,
+            )
+        finally:
+            ANALYSIS_LOCK.release()
+
+        dropped = _drop_unconfined(summary)
+        if not summary.files:
+            raise ClipperError(
+                "No readable video files remained inside the folders this "
+                "server may use"
+            )
+
         analysis_id = manager.store_analysis(summary)
+        failed = sum(1 for item in summary.files if item.error)
+        total = len(summary.files)
         job.result = {"analysis_id": analysis_id, "summary": summary.to_dict()}
         job.progress = 1.0
+        if failed and failed == total:
+            job.status = "error"
+            job.error = summary.files[0].error or "Every file failed"
+            job.message = f"Analysis failed for all {total} file(s)"
+            return
         job.status = "done"
-        job.message = f"Found {summary.total_clips} clip(s)"
+        if failed:
+            job.message = (
+                f"Found {summary.total_clips} clip(s) in {total - failed}/{total} "
+                f"file(s); {failed} failed"
+            )
+        else:
+            job.message = f"Found {summary.total_clips} clip(s)"
+        if dropped:
+            job.message += f"; {dropped} file(s) outside allowed folders omitted"
     except Cancelled:
         job.status = "cancelled"
         job.message = "Cancelled"
@@ -267,6 +418,7 @@ def _run_analysis_job(job: Job, request: AnalyzeRequest) -> None:
 def _run_export_job(job: Job, request: ExportRequest, summary: AnalysisSummary) -> None:
     job.status = "running"
     job.message = "Starting export"
+    output = request.output.strip() or str(configured_output_dir() or "trimmed")
 
     def progress(fraction: float, message: str) -> None:
         if job.cancel.is_set():
@@ -274,21 +426,59 @@ def _run_export_job(job: Job, request: ExportRequest, summary: AnalysisSummary) 
         job.progress = max(0.0, min(1.0, fraction))
         job.message = message
 
+    def _publish(result: ExportResult, destination: Path) -> dict[str, Any]:
+        return {"export": result.to_dict(), "output": str(destination)}
+
+    destination: Path | None = None
     try:
+        # Re-check the destination when the worker starts: roots may have
+        # changed (or a link may have been swapped) since the request.
+        try:
+            destination = confine(output, "Output folder")
+        except HTTPException as exc:
+            raise ClipperError(str(exc.detail)) from None
+        prepared, dropped = _confined_export_summary(summary)
         result = export_analysis(
-            summary,
-            output_dir=request.output,
+            prepared,
+            output_dir=str(destination),
             reencode=request.reencode,
             encoder=request.encoder,
             crf=request.crf,
             preset=request.preset,
             progress=progress,
             threads=request.threads,
+            cancel=job.cancel.is_set,
         )
-        job.result = {"export": result.to_dict(), "output": str(Path(request.output).resolve())}
+        job.result = _publish(result, destination)
         job.progress = 1.0
-        job.status = "done"
-        job.message = f"Exported {len(result.outputs)} clip(s)"
+        failed = len(result.errors)
+        if failed and not result.outputs:
+            job.status = "error"
+            job.error = result.errors[0]
+            job.message = f"Export failed for all {failed} clip(s)"
+        else:
+            job.status = "done"
+            job.message = f"Exported {len(result.outputs)} clip(s)"
+            if failed:
+                job.message += f"; {failed} failed"
+        if dropped:
+            job.message += f"; {dropped} source file(s) outside allowed folders omitted"
+    except ExportCancelled as exc:
+        # Completed clips are already published; expose them to the client.
+        published = destination
+        if published is None:
+            try:
+                published = Path(output).resolve()
+            except (OSError, RuntimeError):
+                published = Path("trimmed")
+        job.result = _publish(exc.result, published)
+        job.progress = 1.0
+        job.status = "cancelled"
+        job.message = (
+            f"Cancelled after {len(exc.result.outputs)} clip(s)"
+            if exc.result.outputs
+            else "Cancelled"
+        )
     except Cancelled:
         job.status = "cancelled"
         job.message = "Cancelled"
@@ -355,7 +545,7 @@ def health() -> dict[str, Any]:
         bins = find_ffmpeg()
         version = ffmpeg_version(bins)
         nvenc = nvenc_available(bins)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "version": __version__,
             "ffmpeg": version,
@@ -364,13 +554,22 @@ def health() -> dict[str, Any]:
             "ai_default_model": DEFAULT_AI_MODEL,
             "restricted": allowed_roots() is not None,
         }
+        output_default = configured_output_dir()
+        if output_default is not None:
+            # Only the deliberately configured server default is advertised.
+            payload["output_dir"] = str(output_default)
+        return payload
     except Exception as exc:
-        return {
+        payload = {
             "ok": False,
             "version": __version__,
             "error": str(exc),
             "platform": sys.platform,
         }
+        output_default = configured_output_dir()
+        if output_default is not None:
+            payload["output_dir"] = str(output_default)
+        return payload
 
 
 @app.get("/api/browse")
@@ -456,29 +655,71 @@ def browse(path: str = Query(default="")) -> dict[str, Any]:
 
 @app.post("/api/scan")
 def scan(request: ScanRequest) -> dict[str, Any]:
-    confine(request.input, "Input")
+    # Confinement semantics when CLIPPER_ROOTS is set: the root is refused with
+    # 403 when it is outside the roots and ALL enumerated targets must resolve
+    # inside the roots too. Unconfined entries are omitted from the result rather
+    # than exposing their paths (symlinks/directories swapped after the root
+    # check). With no roots configured, standalone behavior is unchanged.
+    root = confine(request.input, "Input")
     try:
-        files = scan_inputs(request.input, recursive=request.recursive)
+        files = scan_inputs(root, recursive=request.recursive)
     except ClipperError as exc:
         raise HTTPException(400, str(exc)) from None
-    return {
-        "input": str(Path(request.input).expanduser().resolve()),
-        "count": len(files),
-        "files": [
-            {"path": str(path), "name": path.name, "size": path.stat().st_size}
-            for path in files
-        ],
+    confined = allowed_roots() is not None
+    entries: list[dict[str, Any]] = []
+    omitted = 0
+    for path in files:
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            omitted += 1
+            continue
+        if not within_allowed_roots(resolved):
+            omitted += 1
+            continue
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            omitted += 1
+            continue
+        entries.append({"path": str(resolved), "name": resolved.name, "size": size})
+    payload: dict[str, Any] = {
+        "input": str(root),
+        "count": len(entries),
+        "files": entries,
     }
+    if confined:
+        payload["omitted"] = omitted
+    output_default = configured_output_dir()
+    if output_default is not None:
+        payload["output_dir"] = str(output_default)
+    return payload
 
 
 @app.post("/api/analyze")
 def analyze(request: AnalyzeRequest) -> dict[str, str]:
-    confine(request.input, "Input")
+    # Root is canonical-confined up front (403 outside roots). Every enumerated
+    # file is checked before the job is authorized so a swapped link cannot be
+    # counted in the exposed scan; the worker additionally re-checks each file
+    # through `validate_input` and results are filtered of unconfined entries.
+    root = confine(request.input, "Input")
     try:
-        found = scan_inputs(request.input, recursive=request.recursive)
+        found = scan_inputs(root, recursive=request.recursive)
     except ClipperError as exc:
         raise HTTPException(400, str(exc)) from None
-    if not found:
+    visible = 0
+    for path in found:
+        try:
+            resolved = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            continue
+        if within_allowed_roots(resolved):
+            visible += 1
+    if not visible:
+        if found:
+            raise HTTPException(
+                403, "No supported video files inside the folders this server may use"
+            )
         raise HTTPException(400, "No supported video files found in that folder")
     try:
         request.settings().validate()
@@ -497,11 +738,23 @@ def export(request: ExportRequest) -> dict[str, str]:
         raise HTTPException(404, "Analysis expired or not found. Run detection again.")
     if request.encoder not in ENCODERS:
         raise HTTPException(400, f"Unknown encoder: {request.encoder}")
-    if not request.output.strip():
-        raise HTTPException(400, "Output folder is required")
     if request.preset not in X264_PRESETS:
         raise HTTPException(400, f"Unknown x264 preset: {request.preset}")
-    confine(request.output, "Output folder")
+    # An omitted output uses the server default (CLIPPER_OUTPUT_DIR) when it is
+    # compatible with CLIPPER_ROOTS; otherwise the historical ./trimmed stays.
+    output = request.output.strip()
+    if not output:
+        default_raw = os.environ.get("CLIPPER_OUTPUT_DIR", "").strip()
+        default_output = configured_output_dir()
+        if default_raw and default_output is None:
+            raise HTTPException(
+                400,
+                "CLIPPER_OUTPUT_DIR is outside the folders this server may use",
+            )
+        output = str(default_output or "trimmed")
+    # Canonicalize the destination now and again when the worker starts.
+    confined_output = confine(output, "Output folder")
+    request = request.model_copy(update={"output": str(confined_output)})
 
     job = manager.create("export")
     _spawn(_run_export_job, job, request, summary)

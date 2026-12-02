@@ -2,12 +2,15 @@ FROM python:3.13-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1 \
-    # The web API may only read and write these folders.
-    CLIPPER_ROOTS=/footage:/out \
-    # The AI director talks to Ollama (or pass an OpenAI-compatible server URL
-    # in the UI). host.docker.internal reaches Ollama on the Docker host.
-    CLIPPER_OLLAMA_URL=http://host.docker.internal:11434
+    PIP_NO_CACHE_DIR=1
+
+# The web API may only read and write these folders.
+ENV CLIPPER_ROOTS="/footage:/out" \
+    CLIPPER_OUTPUT_DIR="/out"
+
+# The AI director talks to Ollama (or pass an OpenAI-compatible server URL
+# in the UI). host.docker.internal reaches Ollama on the Docker host.
+ENV CLIPPER_OLLAMA_URL="http://host.docker.internal:11434"
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg passwd \

@@ -8,6 +8,7 @@ Everything runs locally.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import urllib.error
@@ -241,6 +242,52 @@ def runtime_active(model: str) -> bool:
     return _runtime_key(model) in _RUNTIME_SERVERS
 
 
+def model_cache_identity(
+    model: str,
+    endpoint: str | None = None,
+    runtime: str | None = None,
+) -> str:
+    """Stable identity of the backend that actually answers ``model``.
+
+    Cache entries must not be shared between a bundled llama.cpp model and an
+    ``ollama pull`` of the same name, nor between two ``server:`` routes that
+    happen to expose the same model id. The external endpoint is folded in as a
+    digest so the same route always hits its cache while the URL never appears
+    in a file name or message. A bundled model is identified by its spec, never
+    by the ephemeral port its server happened to bind.
+    """
+
+    name = str(model or "").strip()
+    if name.startswith("server:"):
+        if endpoint is not None:
+            raw = str(endpoint).strip()
+        elif name == _EXTERNAL_MODEL:
+            raw = _EXTERNAL_URL.strip()
+        else:
+            raw = ""
+        if raw:
+            from ..config import normalize_server_url
+
+            try:
+                route = normalize_server_url(raw)
+            except ValueError:
+                route = raw.rstrip("/")
+            digest = hashlib.sha256(route.encode("utf-8")).hexdigest()[:16]
+            return f"server:{name}:{digest}"
+        return f"server:{name}"
+    try:
+        from .llama_runtime import model_spec
+
+        spec = model_spec(name)
+    except Exception:
+        spec = None
+    # "ollama" is an explicit user choice: even a model id that also exists as
+    # a bundled spec is answered by the Ollama daemon in that mode.
+    if spec is not None and spec.engine == "llamacpp" and runtime != "ollama":
+        return f"llamacpp:{spec.id}"
+    return f"ollama:{name.lower()}"
+
+
 def stop_runtime() -> None:
     global _RUNTIME_SERVERS, _RUNTIME_MAIN, _EXTERNAL_URL, _EXTERNAL_MODEL
     _EXTERNAL_URL = ""
@@ -384,13 +431,14 @@ def _cache_dir() -> Path:
 
 
 def _cache_key(video: Path, peak: float, model: str, game: str) -> Path:
-    import hashlib
-
     try:
         mtime = video.stat().st_mtime
     except OSError:
         mtime = 0
-    raw = f"{video.resolve()}|{mtime}|{peak:.2f}|{model}|{game}|{PROMPT_VERSION}"
+    identity = model_cache_identity(model)
+    raw = (
+        f"{video.resolve()}|{mtime}|{peak:.2f}|{identity}|{game}|{PROMPT_VERSION}"
+    )
     return _cache_dir() / (hashlib.sha256(raw.encode()).hexdigest()[:24] + ".json")
 
 

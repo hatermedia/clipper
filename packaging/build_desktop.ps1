@@ -29,6 +29,13 @@ Remove-Item -Recurse -Force $Dist, $Build -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $Release | Out-Null
 New-Item -ItemType Directory -Force $SpecDir | Out-Null
 New-Item -ItemType Directory -Force $Build | Out-Null
+
+# FFmpeg ships under the GPLv3; packaging\FFMPEG_SOURCE_MANIFEST.txt records the
+# corresponding source and pins both bundled executables. Authenticate the pair
+# before the (long) PyInstaller run, then copy exactly those verified files.
+$FfmpegBin = if ($env:CLIPPER_FFMPEG_DIR) { $env:CLIPPER_FFMPEG_DIR } else { Join-Path $env:USERPROFILE "tools\ffmpeg\bin" }
+$FfmpegBinaries = & (Join-Path $PSScriptRoot "verify_ffmpeg.ps1") -BinDir $FfmpegBin
+
 $VersionFile = Join-Path $env:TEMP "clipper-version-info-$PID.txt"
 & $Python (Join-Path $PSScriptRoot "make_version_info.py") --version $Version --output $VersionFile
 if ($LASTEXITCODE -ne 0 -or -not (Test-Path $VersionFile)) {
@@ -64,12 +71,15 @@ $BuildExit = $LASTEXITCODE
 $ErrorActionPreference = "Stop"
 if ($BuildExit -ne 0) { throw "PyInstaller failed with exit code $BuildExit" }
 
-$FfmpegBin = if ($env:CLIPPER_FFMPEG_DIR) { $env:CLIPPER_FFMPEG_DIR } else { Join-Path $env:USERPROFILE "tools\ffmpeg\bin" }
-New-Item -ItemType Directory -Force (Join-Path $Dist "bin") | Out-Null
-foreach ($exe in @("ffmpeg.exe", "ffprobe.exe")) {
-    $source = Join-Path $FfmpegBin $exe
-    if (-not (Test-Path $source)) { throw "Missing $source. Set CLIPPER_FFMPEG_DIR or install FFmpeg." }
-    Copy-Item $source (Join-Path $Dist "bin\$exe") -Force
+# FFmpeg ships under the GPLv3 and packaging\FFMPEG_SOURCE_MANIFEST.txt records
+# its corresponding source plus the exact bundled pair. verify_ffmpeg.ps1
+# resolved and authenticated those files before PyInstaller ran, so only those
+# verified paths are copied into the package.
+$DistBin = Join-Path $Dist "bin"
+New-Item -ItemType Directory -Force $DistBin | Out-Null
+foreach ($binary in $FfmpegBinaries) {
+    Copy-Item $binary.Path (Join-Path $DistBin $binary.Name) -Force
+    Write-Host "Bundled $($binary.Name) ($($binary.Sha256))"
 }
 
 $ReadmeSource = Join-Path $PSScriptRoot "PORTABLE_DESKTOP_README.txt"

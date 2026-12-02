@@ -9,6 +9,7 @@ recordings after they have settled.
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import threading
@@ -22,6 +23,10 @@ from .config import VIDEO_EXTENSIONS
 from .library import app_data_dir
 
 SETTLE_SECONDS = 15.0
+# MAX_SEEN is kept for compatibility with callers that imported the old
+# constant. Seen fingerprints are now persisted in full: trimming them made a
+# restart rediscover unchanged baseline recordings once a folder held more
+# than 5000 files.
 MAX_SEEN = 5000
 MAX_JOBS = 250
 MAX_ATTEMPTS = 3
@@ -31,6 +36,11 @@ RUNNING = "running"
 DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"
+
+JOB_STATUSES = frozenset({QUEUED, RUNNING, DONE, FAILED, CANCELLED})
+# Only completed rows are eligible for the queue-history cap. Active work and
+# failed rows stay because they can still run or be retried.
+HISTORY_STATUSES = frozenset({DONE, CANCELLED})
 
 
 class WorkflowError(RuntimeError):
@@ -55,16 +65,19 @@ def fingerprint(path: str | Path) -> str:
     return f"{stat.st_size}:{stat.st_mtime_ns}"
 
 
-def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write(
+    path: Path, payload: dict[str, Any], *, text: str | None = None
+) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise WorkflowError(f"Could not create the scan queue folder: {exc}") from exc
     temp = path.with_name(path.name + ".tmp")
-    try:
-        text = json.dumps(payload, indent=2, ensure_ascii=False)
-    except (TypeError, ValueError) as exc:
-        raise WorkflowError(f"Could not serialize the scan queue: {exc}") from exc
+    if text is None:
+        try:
+            text = json.dumps(payload, indent=2, ensure_ascii=False)
+        except (TypeError, ValueError) as exc:
+            raise WorkflowError(f"Could not serialize the scan queue: {exc}") from exc
     try:
         temp.write_text(text, encoding="utf-8")
         os.replace(temp, path)
@@ -74,6 +87,77 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
         except OSError:
             pass
         raise WorkflowError(f"Could not write the scan queue: {exc}") from exc
+
+
+def _text_field(
+    payload: dict[str, Any], key: str, *, where: str, default: str = ""
+) -> str:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise WorkflowError(
+            f"{where} has an invalid '{key}' value; expected text, "
+            f"got {type(value).__name__}."
+        )
+    return value
+
+
+def _flag_field(
+    payload: dict[str, Any], key: str, *, where: str, default: bool
+) -> bool:
+    value = payload.get(key)
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        raise WorkflowError(
+            f"{where} has an invalid '{key}' value; expected true or false, "
+            f"got {type(value).__name__}."
+        )
+    return value
+
+
+def _number_field(
+    payload: dict[str, Any],
+    key: str,
+    *,
+    where: str,
+    default: float,
+    minimum: float | None = None,
+    maximum: float | None = None,
+    integer: bool = False,
+) -> int | float:
+    value = payload.get(key)
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise WorkflowError(
+            f"{where} has an invalid '{key}' value; expected a number, "
+            f"got {type(value).__name__}."
+        )
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise WorkflowError(
+            f"{where} has an invalid '{key}' value; expected a number, "
+            f"got {value!r}."
+        ) from exc
+    if not math.isfinite(number):
+        raise WorkflowError(
+            f"{where} has an invalid '{key}' value; the number must be finite."
+        )
+    if integer:
+        if not number.is_integer():
+            raise WorkflowError(
+                f"{where} has an invalid '{key}' value; expected a whole number, "
+                f"got {value!r}."
+            )
+        number = int(number)
+    if minimum is not None:
+        number = max(minimum, number)
+    if maximum is not None:
+        number = min(maximum, number)
+    return number
 
 
 @dataclass
@@ -96,12 +180,17 @@ class WatchFolder:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "WatchFolder":
+    def from_dict(
+        cls, payload: dict[str, Any], *, where: str = "Watch folder"
+    ) -> "WatchFolder":
+        path = _text_field(payload, "path", where=where)
+        if not path:
+            raise WorkflowError(f"{where} is missing its path.")
         return cls(
-            path=str(payload.get("path") or ""),
-            recursive=bool(payload.get("recursive")),
-            enabled=bool(payload.get("enabled", True)),
-            added_at=str(payload.get("added_at") or ""),
+            path=path,
+            recursive=_flag_field(payload, "recursive", where=where, default=False),
+            enabled=_flag_field(payload, "enabled", where=where, default=True),
+            added_at=_text_field(payload, "added_at", where=where),
         )
 
 
@@ -166,25 +255,64 @@ class QueueJob:
         }
 
     @classmethod
-    def from_dict(cls, payload: dict[str, Any]) -> "QueueJob":
-        status = str(payload.get("status") or QUEUED)
-        if status not in {QUEUED, RUNNING, DONE, FAILED, CANCELLED}:
+    def from_dict(
+        cls, payload: dict[str, Any], *, where: str = "Queue job"
+    ) -> "QueueJob":
+        job_id = _text_field(payload, "id", where=where)
+        path = _text_field(payload, "path", where=where)
+        if not job_id or not path:
+            raise WorkflowError(f"{where} is missing its id or path.")
+        where = f"Queue job {job_id!r}"
+        raw_status = payload.get("status")
+        if raw_status is None or raw_status == "":
+            status = QUEUED
+        elif not isinstance(raw_status, str):
+            raise WorkflowError(
+                f"{where} has an invalid 'status' value; expected text, "
+                f"got {type(raw_status).__name__}."
+            )
+        elif raw_status in JOB_STATUSES:
+            status = raw_status
+        else:
+            # Older queues may carry a state this build no longer knows. Keep
+            # the job visible and retryable instead of dropping the record.
             status = FAILED
         return cls(
-            id=str(payload.get("id") or ""),
-            path=str(payload.get("path") or ""),
-            recursive=bool(payload.get("recursive")),
+            id=job_id,
+            path=path,
+            recursive=_flag_field(payload, "recursive", where=where, default=False),
             status=status,
-            created_at=str(payload.get("created_at") or ""),
-            started_at=str(payload.get("started_at") or ""),
-            finished_at=str(payload.get("finished_at") or ""),
-            progress=max(0.0, min(1.0, float(payload.get("progress") or 0.0))),
-            message=str(payload.get("message") or ""),
-            scan_id=str(payload.get("scan_id") or ""),
-            error=str(payload.get("error") or ""),
-            attempts=max(0, int(payload.get("attempts") or 0)),
-            clips=max(0, int(payload.get("clips") or 0)),
-            manual=bool(payload.get("manual")),
+            created_at=_text_field(payload, "created_at", where=where),
+            started_at=_text_field(payload, "started_at", where=where),
+            finished_at=_text_field(payload, "finished_at", where=where),
+            progress=_number_field(
+                payload,
+                "progress",
+                where=where,
+                default=0.0,
+                minimum=0.0,
+                maximum=1.0,
+            ),
+            message=_text_field(payload, "message", where=where),
+            scan_id=_text_field(payload, "scan_id", where=where),
+            error=_text_field(payload, "error", where=where),
+            attempts=_number_field(
+                payload,
+                "attempts",
+                where=where,
+                default=0,
+                minimum=0,
+                integer=True,
+            ),
+            clips=_number_field(
+                payload,
+                "clips",
+                where=where,
+                default=0,
+                minimum=0,
+                integer=True,
+            ),
+            manual=_flag_field(payload, "manual", where=where, default=False),
         )
 
 
@@ -205,6 +333,7 @@ class ScanWorkflow:
         self.paused = False
         self.idle_only = True
         self.last_error = ""
+        self._saved_text: str | None = None
         self._load()
 
     # -------------------------------------------------------------- storage
@@ -212,8 +341,9 @@ class ScanWorkflow:
         if not self.path.is_file():
             return
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            text = self.path.read_text(encoding="utf-8")
+            data = json.loads(text)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
             backup = self.path.with_name(
                 f"{self.path.name}.corrupt-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
             )
@@ -225,33 +355,115 @@ class ScanWorkflow:
             raise WorkflowError(f"Could not read the scan queue: {exc}.{hint}") from exc
         if not isinstance(data, dict):
             raise WorkflowError("The scan queue has an unexpected format.")
-        self.folders = [
-            WatchFolder.from_dict(item)
-            for item in data.get("folders", [])
-            if isinstance(item, dict) and item.get("path")
-        ]
-        self.jobs = [
-            QueueJob.from_dict(item)
-            for item in data.get("jobs", [])
-            if isinstance(item, dict) and item.get("id") and item.get("path")
-        ]
-        seen = data.get("seen")
-        if isinstance(seen, dict):
-            self.seen = {str(key): str(value) for key, value in seen.items()}
-        self.paused = bool(data.get("paused"))
-        self.idle_only = bool(data.get("idle_only", True))
+        schema = data.get("schema", 1)
+        if isinstance(schema, bool) or not isinstance(schema, int) or schema < 1:
+            raise WorkflowError(
+                "The scan queue has an invalid schema version; the original file "
+                "was left untouched."
+            )
+        if schema > 1:
+            raise WorkflowError(
+                f"The scan queue was written by a newer Clipper (schema {schema}); "
+                "update Clipper or move the queue file aside. The original file "
+                "was left untouched."
+            )
+        folders_data = data.get("folders", [])
+        if folders_data is None:
+            folders_data = []
+        if not isinstance(folders_data, list):
+            raise WorkflowError(
+                "The scan queue has an unexpected format; 'folders' must be a list."
+            )
+        jobs_data = data.get("jobs", [])
+        if jobs_data is None:
+            jobs_data = []
+        if not isinstance(jobs_data, list):
+            raise WorkflowError(
+                "The scan queue has an unexpected format; 'jobs' must be a list."
+            )
+        folders: list[WatchFolder] = []
+        for index, item in enumerate(folders_data):
+            if not isinstance(item, dict):
+                raise WorkflowError(
+                    f"The scan queue has an unexpected format; folders[{index}] "
+                    "must be an object."
+                )
+            folder_path = item.get("path")
+            if folder_path is None or folder_path == "":
+                # A folder record without a path cannot be watched; older
+                # builds skipped these, so remain tolerant of them.
+                continue
+            folders.append(
+                WatchFolder.from_dict(item, where=f"Watch folder at folders[{index}]")
+            )
+        jobs: list[QueueJob] = []
+        for index, item in enumerate(jobs_data):
+            if not isinstance(item, dict):
+                raise WorkflowError(
+                    f"The scan queue has an unexpected format; jobs[{index}] "
+                    "must be an object."
+                )
+            job_id = item.get("id")
+            job_path = item.get("path")
+            if job_id is None or job_id == "" or job_path is None or job_path == "":
+                # Older builds skipped records without identity. Keep doing so
+                # rather than failing the whole queue.
+                continue
+            jobs.append(
+                QueueJob.from_dict(item, where=f"Queue job at jobs[{index}]")
+            )
+        seen = data.get("seen", {})
+        if seen is None:
+            seen = {}
+        if not isinstance(seen, dict):
+            raise WorkflowError(
+                "The scan queue has an unexpected format; 'seen' must be an object."
+            )
+        seen_map: dict[str, str] = {}
+        for key, value in seen.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise WorkflowError(
+                    "The scan queue has an unexpected format; every 'seen' entry "
+                    "must map text to text."
+                )
+            seen_map[key] = value
+        self.folders = folders
+        self.jobs = jobs
+        self.seen = seen_map
+        self.paused = _flag_field(data, "paused", where="Scan queue", default=False)
+        self.idle_only = _flag_field(
+            data, "idle_only", where="Scan queue", default=True
+        )
+        self._saved_text = text
+        # Enforce the completed-history cap in memory. This never drops active
+        # or retryable work and does not write the trimmed list until the next
+        # real save.
+        self._trim_jobs()
 
     def save(self) -> None:
         with self._lock:
+            self._trim_jobs()
             payload = {
                 "schema": 1,
                 "paused": bool(self.paused),
                 "idle_only": bool(self.idle_only),
                 "folders": [folder.to_dict() for folder in self.folders],
-                "jobs": [job.to_dict() for job in self.jobs[-MAX_JOBS:]],
-                "seen": dict(list(self.seen.items())[-MAX_SEEN:]),
+                "jobs": [job.to_dict() for job in self.jobs],
+                # Keep every fingerprint. Trimming this map would make a
+                # restart rediscover unchanged baseline recordings once a
+                # watched folder holds more than MAX_SEEN files.
+                "seen": self.seen,
             }
-            _atomic_write(self.path, payload)
+            try:
+                text = json.dumps(payload, indent=2, ensure_ascii=False)
+            except (TypeError, ValueError) as exc:
+                raise WorkflowError(
+                    f"Could not serialize the scan queue: {exc}"
+                ) from exc
+            if text == self._saved_text and self.path.is_file():
+                return
+            _atomic_write(self.path, payload, text=text)
+            self._saved_text = text
 
     def _changed(self) -> None:
         if not self.auto_save:
@@ -267,9 +479,11 @@ class ScanWorkflow:
 
         with self._lock:
             recovered = 0
+            changed = False
             for job in self.jobs:
                 if job.status != RUNNING:
                     continue
+                changed = True
                 job.attempts += 1
                 job.progress = 0.0
                 job.started_at = ""
@@ -281,7 +495,7 @@ class ScanWorkflow:
                     job.status = QUEUED
                     job.message = "Resuming after restart"
                     recovered += 1
-            if recovered or any(job.status == FAILED for job in self.jobs):
+            if changed:
                 self._changed()
             return recovered
 
@@ -359,9 +573,14 @@ class ScanWorkflow:
             self.idle_only = bool(idle_only)
             self._changed()
 
-    def _remember(self, key: str, stamp: str) -> None:
+    def _remember(self, key: str, stamp: str) -> bool:
+        """Record a fingerprint. Return True only when the map actually changed."""
+
+        if key in self.seen and self.seen[key] == stamp:
+            return False
         self.seen.pop(key, None)
         self.seen[key] = stamp
+        return True
 
     def _baseline(self, root: Path, recursive: bool) -> None:
         for file in _walk_videos(root, recursive):
@@ -409,17 +628,19 @@ class ScanWorkflow:
         """Remember files that were just scanned so watch folders skip them."""
 
         marked = 0
+        changed = False
         with self._lock:
             for item in paths:
                 path = Path(item)
                 try:
                     if not path.is_file():
                         continue
-                    self._remember(_norm(path), fingerprint(path))
+                    if self._remember(_norm(path), fingerprint(path)):
+                        changed = True
                     marked += 1
                 except OSError:
                     continue
-            if marked:
+            if changed:
                 self._changed()
         return marked
 
@@ -505,12 +726,25 @@ class ScanWorkflow:
             return added
 
     def _trim_jobs(self) -> None:
+        """Cap only completed history; never evict live or retryable work."""
+
         if len(self.jobs) <= MAX_JOBS:
             return
-        keep = self.jobs[-MAX_JOBS:]
-        finished = [job for job in keep if job.status in {DONE, FAILED, CANCELLED}]
-        active = [job for job in keep if job.active]
-        self.jobs = (finished[: len(keep) - len(active)] + active)[-MAX_JOBS:]
+        pinned = sum(1 for job in self.jobs if job.status not in HISTORY_STATUSES)
+        budget = max(0, MAX_JOBS - pinned)
+        history_indexes = [
+            index
+            for index, job in enumerate(self.jobs)
+            if job.status in HISTORY_STATUSES
+        ]
+        drop = len(history_indexes) - budget
+        if drop <= 0:
+            return
+        # Drop the oldest completed rows; keep newer history in place.
+        drop_indexes = set(history_indexes[:drop])
+        self.jobs = [
+            job for index, job in enumerate(self.jobs) if index not in drop_indexes
+        ]
 
     def next_job(self) -> QueueJob | None:
         with self._lock:

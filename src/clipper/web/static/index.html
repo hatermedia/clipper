@@ -331,6 +331,9 @@
 
         <!-- Results -->
         <div x-show="analysis" x-cloak class="space-y-5 animate-rise">
+          <div x-show="failedFiles()" x-cloak class="rounded-2xl border border-amber-400/20 bg-amber-400/[0.06] px-4 py-3 text-[11px] text-amber-200">
+            <span x-text="failedFiles() + ' file(s) could not be analyzed. Their errors are listed below; valid clips can still be exported.'"></span>
+          </div>
           <div class="glass flex flex-wrap items-center gap-4 rounded-2xl border border-white/[0.07] p-5 shadow-card">
             <div class="flex items-center gap-3">
               <div class="grid h-10 w-10 place-items-center rounded-xl bg-emerald-400/10 ring-1 ring-emerald-400/20">
@@ -368,7 +371,7 @@
             <div class="mt-4 flex flex-col gap-2 sm:flex-row">
               <div class="relative min-w-0 flex-1">
                 <svg class="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>
-                <input x-model="output" type="text" spellcheck="false" placeholder="trimmed"
+                <input x-model="output" @input="outputDirty = true" type="text" spellcheck="false" placeholder="trimmed"
                        class="w-full rounded-xl border border-white/10 bg-black/30 py-2.5 pl-9 pr-3 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-400/50 focus:outline-none" />
               </div>
               <button @click="exportAll()" :disabled="exporting || !analysisId"
@@ -404,6 +407,7 @@
                 </template>
               </ul>
               <p x-show="exportResult?.errors?.length" class="mt-2 text-[11px] text-rose-300" x-text="exportResult?.errors?.length + ' clip(s) failed - check the console/report.'"></p>
+              <p x-show="exportJob?.status === 'cancelled'" class="mt-2 text-[11px] text-amber-300" x-text="'Export cancelled after ' + (exportResult?.outputs?.length || 0) + ' completed clip(s).'"></p>
             </div>
             <p x-show="exportJob?.status === 'error'" x-cloak class="mt-3 rounded-lg border border-rose-400/20 bg-rose-400/[0.06] px-3 py-2 text-xs text-rose-300" x-text="exportJob?.error"></p>
           </div>
@@ -571,6 +575,7 @@
         health: null,
         input: '',
         output: 'trimmed',
+        outputDirty: false,
         reencode: false,
         encoder: 'libx264',
         recursive: false,
@@ -608,9 +613,18 @@
           } catch (err) {
             this.health = { ok: false, error: err.message };
           }
+          // A server-configured default (for example Docker's /out) is an
+          // explicit default only: it never overrides text the user typed.
+          if (!this.outputDirty && this.health?.output_dir) {
+            this.output = this.health.output_dir;
+          }
           if (!this.health.ok) {
             this.notify('FFmpeg is missing. Install it, then restart Clipper.', 'error');
           }
+        },
+
+        failedFiles() {
+          return (this.analysis?.files || []).filter((file) => file.error).length;
         },
 
         async apiGet(url) {
@@ -701,7 +715,10 @@
               recursive: this.recursive,
             });
             this.files = data.files || [];
-            if (this.files.length && (!this.output || this.output === 'trimmed' || this.output === './trimmed')) {
+            if (!this.outputDirty && data.output_dir) {
+              this.output = data.output_dir;
+            }
+            if (!this.outputDirty && this.files.length && (!this.output || this.output === 'trimmed' || this.output === './trimmed')) {
               const sep = /\\/.test(this.input) || /^[A-Za-z]:/.test(this.input) ? '\\' : '/';
               const trimmed = this.input.trim();
               const isFile = /\.(mp4|mkv|mov|avi)$/i.test(trimmed);
@@ -763,11 +780,22 @@
                   this.analysis = data.result.summary;
                   this.analysisId = data.result.analysis_id;
                   this.analyzing = false;
-                  this.notify('Found ' + (this.analysis.summary.clips || 0) + ' clip(s)');
+                  const found = this.analysis.summary.clips || 0;
+                  const failed = this.failedFiles();
+                  if (failed) {
+                    this.notify('Found ' + found + ' clip(s); ' + failed + ' file(s) failed', 'error');
+                  } else {
+                    this.notify('Found ' + found + ' clip(s)');
+                  }
                   return;
                 }
                 if (data.status === 'error') {
                   this.analyzing = false;
+                  // Keep per-file errors visible when the run produced them,
+                  // but do not authorize an export from a failed analysis.
+                  if (data.result && data.result.summary) {
+                    this.analysis = data.result.summary;
+                  }
                   this.notify(data.error || 'Analysis failed', 'error');
                   return;
                 }
@@ -782,18 +810,27 @@
                 if (data.status === 'done') {
                   this.exportResult = data.result.export;
                   this.exporting = false;
-                  this.notify('Exported ' + (this.exportResult.outputs || []).length + ' clip(s)');
+                  const failed = (this.exportResult.errors || []).length;
+                  this.notify('Exported ' + (this.exportResult.outputs || []).length + ' clip(s)' + (failed ? '; ' + failed + ' failed' : ''));
                   return;
                 }
                 if (data.status === 'error') {
                   this.exporting = false;
+                  if (data.result && data.result.export) this.exportResult = data.result.export;
                   this.notify(data.error || 'Export failed', 'error');
                   return;
                 }
                 if (data.status === 'cancelled') {
                   this.exporting = false;
-                  this.exportJob = null;
-                  this.notify('Export cancelled');
+                  if (data.result && data.result.export) {
+                    // Completed clips were already published; keep them visible.
+                    this.exportResult = data.result.export;
+                    this.exportJob = data;
+                    this.notify('Export cancelled - kept ' + (this.exportResult.outputs || []).length + ' completed clip(s)');
+                  } else {
+                    this.exportJob = null;
+                    this.notify('Export cancelled');
+                  }
                   return;
                 }
               }
@@ -813,14 +850,18 @@
           this.exportResult = null;
           this.exportJob = { progress: 0, message: 'Queued' };
           try {
-            const data = await this.apiPost('/api/export', {
+            const body = {
               analysis_id: this.analysisId,
-              output: this.output.trim() || 'trimmed',
               reencode: this.reencode,
               encoder: this.encoder,
               crf: 20,
               preset: 'veryfast',
-            });
+            };
+            const output = this.output.trim();
+            // Omitted output lets a server default (e.g. Docker's /out) apply;
+            // when no default is configured the API falls back to ./trimmed.
+            if (output) body.output = output;
+            const data = await this.apiPost('/api/export', body);
             this.watch(data.job_id, 'export');
           } catch (err) {
             this.exporting = false;

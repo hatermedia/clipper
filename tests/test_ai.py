@@ -124,3 +124,48 @@ def test_external_server_url_is_validated() -> None:
         assert ai.runtime_name() != "server"
     finally:
         ai.stop_runtime()
+
+
+def test_cache_identity_is_stable_per_backend(monkeypatch) -> None:
+    from clipper.detect import ai
+
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "server:local-vision")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:1234/v1")
+    first = ai.model_cache_identity("server:local-vision")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:1234/")
+    assert ai.model_cache_identity("server:local-vision") == first
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:4321")
+    other = ai.model_cache_identity("server:local-vision")
+    assert other != first
+    assert "127.0.0.1" not in first
+    assert "1234" not in first
+
+
+def test_cache_identity_distinguishes_runtimes_for_same_name(monkeypatch) -> None:
+    from clipper.detect import ai
+
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "")
+    bundled = ai.model_cache_identity("lfm3-omni-2b")
+    alias = ai.model_cache_identity("lfm3-omni")
+    ollama_qwen = ai.model_cache_identity("qwen2.5vl:7b")
+    assert bundled == alias == "llamacpp:lfm3-omni-2b"
+    assert ollama_qwen.startswith("ollama:")
+    assert ollama_qwen != bundled
+
+
+def test_cache_key_changes_with_the_backend_identity(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from clipper.detect import ai
+
+    monkeypatch.setattr(ai, "_cache_dir", lambda: tmp_path)
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "server:local-vision")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:1234")
+    first = ai._cache_key(video, 5.0, "server:local-vision", "Valorant")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:4321")
+    other = ai._cache_key(video, 5.0, "server:local-vision", "Valorant")
+    assert first != other
+    assert "1234" not in first.name and "4321" not in other.name

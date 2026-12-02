@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+import math
 import re
 import threading
 import time
@@ -11,7 +12,7 @@ import numpy as np
 from scipy.io import wavfile
 from scipy.signal import resample_poly
 
-from .audio import ScoreTrack
+from .audio import ScoreTrack, _to_mono_float
 
 SIGNAL_VERSION = "signals-v2"
 ASSET_DIR = Path(__file__).resolve().parent.parent / "assets"
@@ -192,67 +193,144 @@ class SignalAnalysis:
         return bool(self.acoustic.times.size or self.jerk.times.size)
 
 
-def _read_wav(path: Path | str) -> tuple[int, np.ndarray]:
+_WAV_BLOCK = 1 << 16  # native sample frames decoded per streaming read
+
+_YAMNET_RATE = 16000
+_YAMNET_CHUNK = _YAMNET_RATE * 60
+_YAMNET_OVERLAP = _YAMNET_RATE
+_YAMNET_STEP = _YAMNET_CHUNK - _YAMNET_OVERLAP
+_YAMNET_MIN = _YAMNET_RATE
+
+
+def _wav_source(path: Path | str) -> tuple[int, np.ndarray]:
+    """Memory-map a PCM WAV so a long VOD stays on disk.
+
+    Only freshly sliced windows are decoded, so a multi-hour file never becomes
+    a whole-file float array. Unsupported layouts raise exactly as before and
+    the caller falls back to "no acoustic evidence".
+    """
+
     sample_rate, data = wavfile.read(str(path), mmap=True)
-    if data.ndim > 1:
-        data = data.mean(axis=1)
-    if data.dtype == np.uint8:
-        samples = (data.astype(np.float32) - 128.0) / 128.0
-    elif data.dtype == np.int16:
-        samples = data.astype(np.float32) / 32768.0
-    elif data.dtype == np.int32:
-        samples = data.astype(np.float32) / 2147483648.0
-    else:
-        samples = data.astype(np.float32, copy=False)
-    return int(sample_rate), samples
+    return int(sample_rate), data
 
 
-def _rms_track(samples: np.ndarray, sample_rate: int, hop: float = 0.05) -> tuple[np.ndarray, np.ndarray]:
-    frame = max(1, int(round(sample_rate * hop)))
-    total = samples.size // frame
-    if total <= 0:
-        return np.array([]), np.array([])
-    blocks = samples[: total * frame].reshape(total, frame)
-    rms = np.sqrt(np.mean(blocks * blocks, axis=1) + 1e-12)
-    db = (20.0 * np.log10(rms + 1e-9)).astype(np.float32)
-    times = (np.arange(total) + 0.5) * hop
-    return times, db
+def _wav_blocks(data: np.ndarray, block: int = _WAV_BLOCK):
+    """Yield mono float32 blocks in file order, one small CPU chunk at a time."""
+
+    total = int(data.shape[0])
+    for start in range(0, total, block):
+        yield _to_mono_float(np.asarray(data[start : start + block]))
 
 
-def _pitch_track(
-    samples: np.ndarray,
-    sample_rate: int,
-    frame: float = 0.04,
-    hop: float = 0.02,
-) -> tuple[np.ndarray, np.ndarray]:
-    size = max(32, int(round(sample_rate * frame)))
-    step = max(1, int(round(sample_rate * hop)))
-    if samples.size < size:
-        return np.array([]), np.array([])
-    count = 1 + (samples.size - size) // step
-    window = np.hanning(size).astype(np.float32)
-    fft_size = 1
-    while fft_size < size * 2:
-        fft_size *= 2
-    low_lag = max(2, int(sample_rate / 600.0))
-    high_lag = min(size - 1, int(sample_rate / 80.0))
-    values = np.zeros(count, dtype=np.float32)
-    for index in range(count):
-        chunk = samples[index * step : index * step + size]
-        chunk = chunk - float(chunk.mean())
-        if float(np.sqrt(np.mean(chunk * chunk))) < 0.004:
-            continue
-        chunk = chunk * window
-        spectrum = np.fft.rfft(chunk, fft_size)
-        corr = np.fft.irfft(spectrum * np.conj(spectrum))[:size]
-        if corr[0] <= 1e-9:
-            continue
-        corr /= corr[0]
-        lag = low_lag + int(np.argmax(corr[low_lag:high_lag]))
-        if corr[lag] >= 0.25:
-            values[index] = sample_rate / lag
-    times = (np.arange(count) * hop) + frame / 2.0
-    return times, values
+class _RmsTracker:
+    """Incremental RMS/dB track that retains at most one partial frame."""
+
+    def __init__(self, sample_rate: int, hop: float = 0.05):
+        self.frame = max(1, int(round(sample_rate * hop)))
+        self.hop = hop
+        self._carry = np.empty(0, dtype=np.float32)
+        self._parts: list[np.ndarray] = []
+        self.count = 0
+
+    def push(self, block: np.ndarray) -> None:
+        if block.size == 0:
+            return
+        buffer = (
+            np.concatenate((self._carry, block)) if self._carry.size else block
+        )
+        usable = (buffer.size // self.frame) * self.frame
+        if usable:
+            frames = buffer[:usable].reshape(-1, self.frame)
+            rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+            self._parts.append((20.0 * np.log10(rms + 1e-9)).astype(np.float32))
+            self.count += usable // self.frame
+        self._carry = buffer[usable:].copy()
+
+    def finish(self) -> tuple[np.ndarray, np.ndarray]:
+        if not self._parts:
+            return np.array([]), np.array([])
+        db = np.concatenate(self._parts)
+        times = (np.arange(self.count) + 0.5) * self.hop
+        return times, db
+
+
+class _PitchTracker:
+    """Incremental autocorrelation pitch track over overlapping frames.
+
+    Frames are still anchored to the global ``index * step`` grid, so a block
+    join in the middle of a frame window changes nothing. FFTs run in small
+    batches to cap peak memory.
+    """
+
+    _BATCH = 64
+
+    def __init__(self, sample_rate: int, frame: float = 0.04, hop: float = 0.02):
+        self.sample_rate = sample_rate
+        self.size = max(32, int(round(sample_rate * frame)))
+        self.step = max(1, int(round(sample_rate * hop)))
+        self.hop = hop
+        self.half_frame = frame / 2.0
+        self._window = np.hanning(self.size).astype(np.float32)
+        fft_size = 1
+        while fft_size < self.size * 2:
+            fft_size *= 2
+        self._fft_size = fft_size
+        self._low_lag = max(2, int(sample_rate / 600.0))
+        self._high_lag = min(self.size - 1, int(sample_rate / 80.0))
+        self._buffer = np.empty(0, dtype=np.float32)
+        self._parts: list[np.ndarray] = []
+        self.count = 0
+
+    def push(self, block: np.ndarray) -> None:
+        if block.size == 0:
+            return
+        self._buffer = (
+            np.concatenate((self._buffer, block)) if self._buffer.size else block
+        )
+        count = 0
+        if self._buffer.size >= self.size:
+            count = 1 + (self._buffer.size - self.size) // self.step
+        if count:
+            frames = np.lib.stride_tricks.sliding_window_view(
+                self._buffer, self.size
+            )[:: self.step][:count]
+            for start in range(0, count, self._BATCH):
+                self._parts.append(
+                    self._frame_values(frames[start : start + self._BATCH])
+                )
+            self.count += count
+            self._buffer = self._buffer[count * self.step :].copy()
+
+    def _frame_values(self, frames: np.ndarray) -> np.ndarray:
+        frames = frames - frames.mean(axis=1, keepdims=True)
+        values = np.zeros(frames.shape[0], dtype=np.float32)
+        energy = np.sqrt(np.mean(frames * frames, axis=1)).astype(np.float64)
+        loud = energy >= 0.004
+        if not np.any(loud):
+            return values
+        windowed = frames[loud] * self._window
+        spectrum = np.fft.rfft(windowed, self._fft_size, axis=1)
+        corr = np.fft.irfft(spectrum * np.conj(spectrum), axis=1)[:, : self.size]
+        valid = corr[:, 0] > 1e-9
+        if not np.any(valid):
+            return values
+        corr = corr / np.where(valid, corr[:, 0], 1.0)[:, None]
+        lags = self._low_lag + np.argmax(
+            corr[:, self._low_lag : self._high_lag], axis=1
+        )
+        strength = corr[np.arange(corr.shape[0]), lags]
+        selected = valid & (strength >= 0.25)
+        found = np.zeros(int(loud.sum()), dtype=np.float32)
+        found[selected] = self.sample_rate / lags[selected]
+        values[loud] = found
+        return values
+
+    def finish(self) -> tuple[np.ndarray, np.ndarray]:
+        if not self._parts:
+            return np.array([]), np.array([])
+        values = np.concatenate(self._parts)
+        times = (np.arange(self.count) * self.hop) + self.half_frame
+        return times, values
 
 
 def _yamnet_session(threads: int = 4):
@@ -323,53 +401,221 @@ def _yamnet_indices() -> dict[str, list[int]] | None:
     return _YAMNET_INDEX
 
 
+class _StreamResampler:
+    """Resample a chunked mono stream to the YAMNet rate.
+
+    ``resample_poly`` runs on overlapping slices and only its settled centre is
+    emitted, so the concatenated result matches resampling the whole file while
+    just a few milliseconds of margin stay resident.
+    """
+
+    def __init__(self, sample_rate: int, target: int = _YAMNET_RATE):
+        divisor = math.gcd(int(sample_rate), int(target))
+        self.up = int(target) // divisor
+        self.down = int(sample_rate) // divisor
+        self.identity = self.up == 1 and self.down == 1
+        self._total = 0
+        self._emitted = 0
+        self._pending = np.empty(0, dtype=np.float32)
+        self._pending_start = 0
+        self._next_start = 0
+        if self.identity:
+            self.margin = 0
+            return
+        half = 10 * max(self.up, self.down)
+        self.margin = ((half // self.down) + 2) * self.down
+
+    def push(self, block: np.ndarray) -> list[np.ndarray]:
+        block = np.asarray(block, dtype=np.float32)
+        if block.size == 0:
+            return []
+        self._total += block.size
+        if self.identity:
+            self._emitted += block.size
+            return [block]
+        self._append(block)
+        available = self._pending_start + self._pending.size
+        end = (
+            (available - self.margin - self._next_start) // self.down * self.down
+            + self._next_start
+        )
+        if end <= self._next_start:
+            return []
+        piece = self._emit(self._next_start, end, final=False)
+        self._next_start = end
+        keep = max(0, self._next_start - self.margin)
+        self._pending = self._pending[keep - self._pending_start :]
+        self._pending_start = keep
+        return [piece]
+
+    def finish(self) -> list[np.ndarray]:
+        if self.identity:
+            return []
+        end = self._pending_start + self._pending.size
+        if end <= self._next_start:
+            return []
+        piece = self._emit(self._next_start, end, final=True)
+        self._next_start = end
+        return [piece]
+
+    def _append(self, block: np.ndarray) -> None:
+        self._pending = (
+            np.concatenate((self._pending, block))
+            if self._pending.size
+            else block
+        )
+
+    def _emit(self, start: int, end: int, *, final: bool) -> np.ndarray:
+        left = start - self.margin if start >= self.margin else 0
+        if final:
+            # Zero padding reproduces ``resample_poly``'s whole-file tail.
+            segment = np.concatenate(
+                (
+                    self._pending[left - self._pending_start :],
+                    np.zeros(self.margin, dtype=np.float32),
+                )
+            )
+        else:
+            stop = end + self.margin
+            segment = self._pending[
+                left - self._pending_start : stop - self._pending_start
+            ]
+        resampled = resample_poly(segment, self.up, self.down)
+        skip = (start - left) // self.down * self.up
+        if final:
+            expected = -(-self._total * self.up // self.down)
+            count = max(0, expected - self._emitted)
+        else:
+            count = (end - start) // self.down * self.up
+        piece = resampled[skip : skip + count].astype(np.float32, copy=False)
+        self._emitted += piece.size
+        return piece
+
+
+class _YamnetStream:
+    """Feed a resampled stream into YAMNet on its fixed 60s/1s chunk grid.
+
+    Only one window (about 61s of float audio) is buffered at a time, and the
+    session is resolved once per analysis instead of once per window.
+    """
+
+    def __init__(self, threads: int = 4):
+        self.session = _yamnet_session(threads)
+        self.indices = _yamnet_indices()
+        self.ready = (
+            self.session is not None
+            and self.indices is not None
+            and any(self.indices.values())
+        )
+        self.active = self.ready
+        self.input_name = self.session.get_inputs()[0].name if self.ready else ""
+        self._buffer = np.empty(0, dtype=np.float32)
+        self._buffer_start = 0
+        self._received = 0
+        self._window = 0
+        self._last_end = 0
+        self._times: list[np.ndarray] = []
+        self._laugh: list[np.ndarray] = []
+        self._cheer: list[np.ndarray] = []
+        self._shout: list[np.ndarray] = []
+
+    def empty(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        blank = np.array([])
+        return blank, blank, blank, blank
+
+    def push(self, piece: np.ndarray) -> None:
+        if not self.active or piece.size == 0:
+            return
+        piece = np.asarray(piece, dtype=np.float32)
+        self._buffer = (
+            np.concatenate((self._buffer, piece))
+            if self._buffer.size
+            else piece
+        )
+        self._received += piece.size
+        self._drain(final=False)
+
+    def finish(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        if not self.active:
+            return self.empty()
+        self._drain(final=True)
+        if not self._times:
+            return self.empty()
+        return tuple(
+            np.concatenate(parts).astype(np.float32)
+            for parts in (self._times, self._laugh, self._cheer, self._shout)
+        )
+
+    def _drain(self, *, final: bool) -> None:
+        while self.active:
+            if final and self._last_end >= self._received:
+                break
+            start = self._window * _YAMNET_STEP
+            if start >= self._received:
+                break
+            stop = start + _YAMNET_CHUNK + _YAMNET_OVERLAP
+            if not final and self._received < stop:
+                break
+            chunk = self._buffer[
+                start - self._buffer_start : stop - self._buffer_start
+            ]
+            self._window += 1
+            self._last_end = start + chunk.size
+            if chunk.size < _YAMNET_MIN:
+                continue
+            self._run(start, np.ascontiguousarray(chunk))
+            if self._last_end >= self._received:
+                break
+        keep = min(self._window * _YAMNET_STEP, self._received)
+        if keep > self._buffer_start:
+            self._buffer = self._buffer[keep - self._buffer_start :]
+            self._buffer_start = keep
+
+    def _run(self, start: int, chunk: np.ndarray) -> None:
+        try:
+            scores = self.session.run(None, {self.input_name: chunk})[0]
+        except Exception:
+            _mark_yamnet_failed()
+            self.active = False
+            self._times.clear()
+            self._laugh.clear()
+            self._cheer.clear()
+            self._shout.clear()
+            return
+        if getattr(scores, "ndim", 0) != 2:
+            return
+        count = scores.shape[0]
+        self._times.append(
+            (start / float(_YAMNET_RATE)) + (np.arange(count) * 0.48) + 0.48
+        )
+        self._laugh.append(self._peak(scores, self.indices["laugh"]))
+        self._cheer.append(self._peak(scores, self.indices["cheer"]))
+        self._shout.append(self._peak(scores, self.indices["shout"]))
+
+    @staticmethod
+    def _peak(scores: np.ndarray, classes: list[int]) -> np.ndarray:
+        if not classes:
+            return np.zeros(scores.shape[0], dtype=np.float32)
+        return scores[:, classes].max(axis=1)
+
+
 def _yamnet_track(
     samples: np.ndarray,
     sample_rate: int,
     threads: int = 4,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    session = _yamnet_session(threads)
-    indices = _yamnet_indices()
-    if session is None or indices is None or not any(indices.values()):
-        empty = np.array([])
-        return empty, empty, empty, empty
-    if sample_rate != 16000:
-        samples = resample_poly(samples, 16000, sample_rate).astype(np.float32)
-        sample_rate = 16000
-    input_name = session.get_inputs()[0].name
-    chunk_samples = 16000 * 60
-    overlap = 16000
-    step = max(1, chunk_samples - overlap)
-    times: list[np.ndarray] = []
-    laughs: list[np.ndarray] = []
-    cheers: list[np.ndarray] = []
-    shouts: list[np.ndarray] = []
-    for start in range(0, max(1, samples.size), step):
-        chunk = samples[start : start + chunk_samples + overlap]
-        if chunk.size < 16000:
-            continue
-        try:
-            scores = session.run(None, {input_name: chunk})[0]
-        except Exception:
-            _mark_yamnet_failed()
-            return np.array([]), np.array([]), np.array([]), np.array([])
-        if scores.ndim != 2:
-            continue
-        count = scores.shape[0]
-        frame_times = (start / 16000.0) + (np.arange(count) * 0.48) + 0.48
-        times.append(frame_times)
-        laughs.append(scores[:, indices["laugh"]].max(axis=1))
-        cheers.append(scores[:, indices["cheer"]].max(axis=1))
-        shouts.append(scores[:, indices["shout"]].max(axis=1))
-        if start + chunk.size >= samples.size:
-            break
-    if not times:
-        empty = np.array([])
-        return empty, empty, empty, empty
-    return tuple(
-        np.concatenate(parts).astype(np.float32)
-        for parts in (times, laughs, cheers, shouts)
-    )
+    stream = _YamnetStream(threads)
+    empty = stream.empty()
+    if not stream.ready or samples.size == 0:
+        return empty
+    resampler = _StreamResampler(sample_rate)
+    for start in range(0, samples.size, _WAV_BLOCK):
+        block = np.asarray(samples[start : start + _WAV_BLOCK], dtype=np.float32)
+        for piece in resampler.push(block):
+            stream.push(piece)
+    for piece in resampler.finish():
+        stream.push(piece)
+    return stream.finish()
 
 
 def analyze_signals(
@@ -381,10 +627,25 @@ def analyze_signals(
     acoustic = AcousticSignals()
     if wav is not None and wav.is_file():
         try:
-            sample_rate, samples = _read_wav(wav)
-            if sample_rate > 0 and samples.size:
-                times, rms = _rms_track(samples, sample_rate)
-                pitch_times, pitch = _pitch_track(samples, sample_rate)
+            sample_rate, data = _wav_source(wav)
+            if sample_rate > 0 and int(data.shape[0]) > 0:
+                rms_tracker = _RmsTracker(sample_rate)
+                pitch_tracker = _PitchTracker(sample_rate)
+                yamnet = _YamnetStream(threads)
+                resampler = _StreamResampler(sample_rate)
+                for block in _wav_blocks(data):
+                    rms_tracker.push(block)
+                    pitch_tracker.push(block)
+                    if not yamnet.active:
+                        continue
+                    for piece in resampler.push(block):
+                        yamnet.push(piece)
+                if yamnet.active:
+                    for piece in resampler.finish():
+                        yamnet.push(piece)
+                y_times, laugh, cheer, shout = yamnet.finish()
+                times, rms = rms_tracker.finish()
+                pitch_times, pitch = pitch_tracker.finish()
                 acoustic = AcousticSignals(
                     times=times,
                     rms_db=rms,
@@ -396,9 +657,6 @@ def analyze_signals(
                 voiced = pitch[pitch > 0]
                 if voiced.size:
                     acoustic.pitch_median = float(np.median(voiced))
-                y_times, laugh, cheer, shout = _yamnet_track(
-                    samples, sample_rate, threads=threads
-                )
                 if y_times.size:
                     acoustic.yamnet = True
                     acoustic.yamnet_times = y_times

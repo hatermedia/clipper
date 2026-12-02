@@ -11,6 +11,7 @@ No third-party update framework, no background service, no admin rights.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import ipaddress
 import json
@@ -20,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,7 +33,10 @@ from typing import Any, Callable
 from . import __version__
 
 GITHUB_REPO = "hatermedia/clipper"
-API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+# Update metadata is only ever read from this fixed origin. Never build an API
+# or download URL from a path stored in update-state.json.
+API_ORIGIN = "https://api.github.com"
+API_LATEST = f"{API_ORIGIN}/repos/{GITHUB_REPO}/releases/latest"
 RELEASES_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 CHECK_INTERVAL_SECONDS = 6 * 60 * 60
 USER_AGENT = f"Clipper/{__version__} (+https://github.com/{GITHUB_REPO})"
@@ -61,6 +66,26 @@ DownloadProgress = Callable[[int, int], None]
 
 class UpdateError(RuntimeError):
     """An update could not be checked, downloaded, or verified."""
+
+
+class UpdateNotVerified(UpdateError):
+    """A cached update could not be re-verified against release metadata.
+
+    Callers that auto-apply a pending update must treat this as "keep the
+    download, ask the user to retry" rather than "the file is bad".
+    """
+
+
+MAX_AUTO_ATTEMPTS = 1
+# Resolved installer path -> official SHA-256 registered in this process by
+# verify_pending_update()/download_installer(). The only authorization source
+# for a release-bound launch; size/mtime and state-file hashes are not.
+_VERIFIED_IN_PROCESS: dict[str, str] = {}
+# Paths that download_installer() wrote/verified in this process. The next
+# save_pending_update() for one of them is a genuinely new explicit download,
+# so it may reset the automatic-attempt budget; hiding the prompt ("Later")
+# saves again later and must not reset it.
+_FRESH_DOWNLOADS: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -210,6 +235,11 @@ def _request(url: str, timeout: float = 10.0) -> urllib.request.Request:
     )
 
 
+_INSTALLER_NAME_RE = re.compile(
+    r"ClipperSetup-([A-Za-z0-9][A-Za-z0-9._-]*)\.exe\Z", re.IGNORECASE
+)
+
+
 def _safe_installer_name(name: str | None, version: str) -> str:
     candidate = str(name or f"ClipperSetup-{version}.exe")
     if (
@@ -218,11 +248,7 @@ def _safe_installer_name(name: str | None, version: str) -> str:
         or any(ord(char) < 32 for char in candidate)
         or any(char in candidate for char in ("/", "\\", ":"))
         or Path(candidate).name != candidate
-        or not re.fullmatch(
-            r"ClipperSetup-[A-Za-z0-9][A-Za-z0-9._-]*\.exe",
-            candidate,
-            re.IGNORECASE,
-        )
+        or not _INSTALLER_NAME_RE.fullmatch(candidate)
     ):
         raise UpdateError(f"Unsafe installer filename: {candidate!r}")
     stem = Path(candidate).stem.upper()
@@ -231,6 +257,40 @@ def _safe_installer_name(name: str | None, version: str) -> str:
     if candidate.endswith((" ", ".")):
         raise UpdateError(f"Invalid Windows installer filename: {candidate!r}")
     return candidate
+
+
+def _installer_name_version(name: str) -> str | None:
+    """Return the version segment of a setup filename, if it is well formed."""
+
+    match = _INSTALLER_NAME_RE.fullmatch(name)
+    if not match:
+        return None
+    try:
+        parse_version(match.group(1))
+    except UpdateError:
+        return None
+    return match.group(1)
+
+
+_VERSION_COMPONENT_RE = re.compile(r"[0-9][0-9A-Za-z._+-]*\Z")
+
+
+def _safe_version_dir(version: str) -> str:
+    """Return *version* only when it is a plain, separator-free release version."""
+
+    value = str(version or "").strip()
+    if value[:1] in {"v", "V"}:
+        value = value[1:]
+    if (
+        not value
+        or value in {".", ".."}
+        or value.endswith((" ", "."))
+        or any(char in value for char in ("/", "\\", ":"))
+        or any(ord(char) < 32 for char in value)
+        or not _VERSION_COMPONENT_RE.fullmatch(value)
+    ):
+        raise UpdateError(f"Unsafe update version: {version!r}")
+    return value
 
 
 def _fetch_json(url: str, timeout: float = 10.0) -> dict[str, Any]:
@@ -267,46 +327,93 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return default
 
 
+_CHECKSUMS_NAME_RE = re.compile(r"sha256sums[^/\\]*\.txt\Z", re.IGNORECASE)
+
+
+def _checksum_asset_rank(name: str, version: str) -> int:
+    """Rank checksum assets: exact versioned name, then the stable name."""
+
+    lowered = name.lower()
+    if lowered == f"sha256sums-{version}.txt".lower():
+        return 0
+    if lowered == "sha256sums.txt":
+        return 1
+    if _CHECKSUMS_NAME_RE.fullmatch(lowered):
+        return 2
+    if "sha256" in lowered or "checksum" in lowered:
+        return 3
+    return -1
+
+
 def _release_from_payload(payload: dict[str, Any]) -> ReleaseInfo:
     tag = str(payload.get("tag_name") or payload.get("name") or "")
     if not tag:
         raise UpdateError("The latest release has no version tag.")
+    version = tag.lstrip("vV")
     assets_value = payload.get("assets")
     assets = (
         [item for item in assets_value if isinstance(item, dict)]
         if isinstance(assets_value, list)
         else []
     )
+    # Prefer the installer whose name matches this tag exactly; older releases
+    # may use another ClipperSetup-*.exe spelling.
     installer = next(
         (
             item
             for item in assets
-            if str(item.get("name", "")).lower().startswith("clippersetup")
-            and str(item.get("name", "")).lower().endswith(".exe")
+            if str(item.get("name", "")).lower() == f"clippersetup-{version}.exe".lower()
         ),
         None,
     )
-    checksums = next(
-        (
-            item
-            for item in assets
-            if (
-                "sha256" in str(item.get("name", "")).lower()
-                or "checksum" in str(item.get("name", "")).lower()
-            )
-            and not str(item.get("name", "")).lower().endswith(".sig")
-        ),
-        None,
-    )
-    signature = None
-    if checksums:
-        wanted = str(checksums.get("name", "")).lower() + ".sig"
-        signature = next(
-            (item for item in assets if str(item.get("name", "")).lower() == wanted),
+    if installer is None:
+        installer = next(
+            (
+                item
+                for item in assets
+                if str(item.get("name", "")).lower().startswith("clippersetup")
+                and str(item.get("name", "")).lower().endswith(".exe")
+            ),
             None,
         )
+    # Pair each checksum file only with its own exact "<name>.sig"; an
+    # unrelated signature is never attached. Preference order:
+    #   1. the exact versioned manifest, if it has its sibling signature,
+    #   2. any ranked manifest (e.g. the generic SHA256SUMS.txt) with its own
+    #      signature -- covers a versioned manifest published without a .sig
+    #      when the generic pair is signed,
+    #   3. the best-ranked manifest even without a signature (the error then
+    #      names the real cause; unsigned builds still accept it).
+    ranked = sorted(
+        (
+            (_checksum_asset_rank(str(item.get("name", "")), version), index, item)
+            for index, item in enumerate(assets)
+        ),
+        key=lambda entry: (entry[0], entry[1]),
+    )
+    candidates: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
+    for rank, _index, item in ranked:
+        name = str(item.get("name", ""))
+        if rank < 0 or name.lower().endswith(".sig"):
+            continue
+        wanted = name.lower() + ".sig"
+        paired = next(
+            (other for other in assets if str(other.get("name", "")).lower() == wanted),
+            None,
+        )
+        candidates.append((rank, item, paired))
+    checksums = None
+    signature = None
+    if candidates:
+        # Best-ranked manifest with its own signature wins; otherwise fall back
+        # to the best-ranked manifest so the real cause is reported.
+        chosen = next((entry for entry in candidates if entry[2] is not None), None)
+        if chosen is None:
+            chosen = candidates[0]
+        checksums = chosen[1]
+        signature = chosen[2]
     installer_name = (
-        _safe_installer_name(str(installer.get("name")), tag.lstrip("vV"))
+        _safe_installer_name(str(installer.get("name")), version)
         if installer
         else None
     )
@@ -381,6 +488,34 @@ def _require_signature(release: "ReleaseInfo", checksums: bytes, timeout: float)
         )
 
 
+def _trusted_checksums_text(release: "ReleaseInfo", timeout: float = 30.0) -> str:
+    """Download release checksums and enforce the configured signature policy."""
+
+    if not release.has_checksums:
+        raise UpdateError(
+            "The release publishes no SHA-256 checksums, so Clipper will not "
+            "auto-install it. Download manually from " + release.page_url
+        )
+    text = _fetch_text(release.checksums_url or "", timeout=timeout)
+    # Release checksum files are ASCII, so these are the exact signed bytes.
+    _require_signature(release, text.encode("utf-8"), timeout)
+    return text
+
+
+def _trusted_installer_checksum(release: "ReleaseInfo", timeout: float = 30.0) -> str:
+    """Return the signed/published SHA-256 for this release's installer."""
+
+    name = _safe_installer_name(release.installer_name, release.version)
+    expected = parse_checksums(_trusted_checksums_text(release, timeout)).get(
+        name.lower()
+    )
+    if not expected:
+        raise UpdateError(
+            f"The release checksums do not list {name}; refusing to install it."
+        )
+    return expected
+
+
 def authenticode_status(path: Path, timeout: float = 60.0) -> tuple[str, str]:
     """Return (status, signer subject) from Windows, or ("Unavailable", "")."""
 
@@ -430,7 +565,9 @@ def _check_authenticode(path: Path) -> None:
 
 
 def fetch_latest(timeout: float = 10.0) -> ReleaseInfo:
-    return _release_from_payload(_fetch_json(API_LATEST, timeout=timeout))
+    release = _release_from_payload(_fetch_json(API_LATEST, timeout=timeout))
+    _require_bound_assets(release)
+    return release
 
 
 def check_for_update(
@@ -455,8 +592,9 @@ def update_cache_dir() -> Path:
 
 
 def cached_installer_path(release: ReleaseInfo) -> Path:
-    name = _safe_installer_name(release.installer_name, release.version)
-    return update_cache_dir() / release.version / name
+    """The exact, validated cache path for a downloaded installer."""
+
+    return _expected_cache_path(release)
 
 
 def load_state() -> dict[str, Any]:
@@ -468,62 +606,712 @@ def load_state() -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+_STATE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _state_transaction():
+    """Serialize read-modify-write cycles on the small update-state file.
+
+    Held only around the final merge/save, never around network or hashing.
+    An unchanged state (early ``return`` in the body) is not rewritten.
+    """
+
+    with _STATE_LOCK:
+        state = load_state()
+        before = json.dumps(state, sort_keys=True)
+        yield state
+        if json.dumps(state, sort_keys=True) != before:
+            save_state(state)
+
+
 def save_state(state: dict[str, Any]) -> None:
     path = _state_file()
+    # A per-writer temp file avoids two processes colliding on ".tmp" before
+    # the atomic replace lands.
+    temp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        temp.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        os.replace(temp, path)
     except OSError:
-        pass
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def clear_pending_update() -> None:
-    state = load_state()
-    if "pending" not in state:
+    with _state_transaction() as state:
+        state.pop("pending", None)
+        state.pop("retry", None)
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+_FILE_ATTRIBUTE_REPARSE_POINT = 0x400
+
+
+def _is_reparse_point(path: Path) -> bool:
+    """True for symlinks, junctions and other Windows reparse points."""
+
+    try:
+        stat = path.lstat()
+    except OSError:
+        return False
+    if getattr(stat, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    return path.is_symlink()
+
+
+def _reject_reparse_between(path: Path, root: Path) -> None:
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise UpdateError("The update cache path is outside its root.") from exc
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if _is_reparse_point(current):
+            raise UpdateError(
+                "The update cache path contains a symbolic link or junction."
+            )
+
+
+def _reject_owned_reparse(root: Path) -> None:
+    """Refuse a linked/junctioned Clipper or updates directory itself.
+
+    ``LOCALAPPDATA`` itself may legitimately be redirected (roaming profiles,
+    moved user data), so only the two app-owned components below it are
+    checked; a reparse point there could redirect the cache to another user's
+    writable folder.
+    """
+
+    normalized = Path(os.path.abspath(str(root)))
+    owned = [normalized]
+    if normalized.name.lower() == "updates":
+        owned.insert(0, normalized.parent)
+    for candidate in owned:
+        if candidate.exists() and _is_reparse_point(candidate):
+            raise UpdateError(
+                "The Clipper update cache directory is a link or junction; "
+                "refusing to use it."
+            )
+
+
+def _cache_root() -> Path:
+    return update_cache_dir()
+
+
+def _expected_cache_path(release: ReleaseInfo) -> Path:
+    """The only location Clipper ever reads or launches a cached installer from.
+
+    Both the version directory and the filename are re-derived from the release
+    record and re-validated, so a tampered state entry cannot point anywhere
+    else even before the file's hash is checked.
+    """
+
+    version = _safe_version_dir(release.version)
+    name = _safe_installer_name(release.installer_name, version)
+    name_version = _installer_name_version(name)
+    if name_version is None or parse_version(name_version) != parse_version(version):
+        raise UpdateError(
+            f"Installer name {name!r} does not belong to Clipper {version}."
+        )
+    root = _cache_root()
+    _reject_owned_reparse(root)
+    expected = root / version / name
+    _reject_reparse_between(expected, root)
+    try:
+        if expected.resolve() != root.resolve() / version / name:
+            raise UpdateError("The update cache path resolves outside its root.")
+    except OSError as exc:
+        raise UpdateError("The update cache path could not be resolved.") from exc
+    return expected
+
+
+def _stored_installer_path(state_path: str, release: ReleaseInfo) -> Path:
+    """Map a stored pending path onto the expected cache path.
+
+    Older state files may store a ``clipper-update-*`` temp path (the download
+    was never moved to the cache). Those are accepted only while they still
+    live inside a unique Clipper download directory; everything else must be
+    the exact expected cache path.
+    """
+
+    expected = _expected_cache_path(release)
+    stored = Path(state_path)
+    if _is_reparse_point(stored):
+        raise UpdateError("The pending installer path is a link or junction.")
+    try:
+        stored_resolved = stored.resolve()
+        expected_resolved = expected.resolve()
+    except OSError as exc:
+        raise UpdateError("The cached installer path could not be resolved.") from exc
+    if stored_resolved == expected_resolved:
+        return expected
+    if (
+        stored_resolved.name.lower() == expected.name.lower()
+        and stored_resolved.parent.name.startswith("clipper-update-")
+        and _path_within(stored_resolved, Path(tempfile.gettempdir()))
+    ):
+        return stored_resolved
+    raise UpdateError("The pending installer is outside the Clipper update cache.")
+
+
+def _file_sha256(path: Path) -> str:
+    try:
+        if _is_reparse_point(path) or not path.is_file():
+            raise UpdateError("The pending installer is not a regular file.")
+        return sha256_file(path).lower()
+    except OSError as exc:
+        raise UpdateError(f"The pending installer could not be read: {exc}") from exc
+
+
+def save_pending_update(
+    release: ReleaseInfo,
+    installer: Path | str,
+    *,
+    verified: bool = False,
+    new_download: bool = False,
+) -> None:
+    """Remember a downloaded installer for the next session.
+
+    ``verified`` states that *installer* was just downloaded and verified by
+    :func:`download_installer`. Even then only the expected cache path (or a
+    Clipper ``clipper-update-*`` temp directory) is accepted. This records state
+    only; it never makes the file trusted, which only
+    :func:`verify_pending_update` / :func:`download_installer` do in-process.
+
+    ``new_download`` resets the automatic-attempt budget. Callers must only
+    pass it for a genuinely new explicit download; saving the same already
+    verified cache file again (e.g. the user hides the "Later" prompt) must not
+    re-arm automatic installation after a failure.
+    """
+
+    try:
+        expected = _expected_cache_path(release)
+        path = _stored_installer_path(str(installer), release)
+        if not path.is_file() or _is_reparse_point(path):
+            return
+        if not verified and path != expected.resolve():
+            raise UpdateError(
+                "Only a download already placed in the Clipper update cache can "
+                "be recorded as pending."
+            )
+        digest = _file_sha256(path)
+    except UpdateError:
+        _update_log(f"pending update not saved: unsafe installer path {installer!r}")
         return
-    state.pop("pending", None)
-    save_state(state)
+    with _state_transaction() as state:
+        previous = state.get("pending")
+        unchanged = (
+            isinstance(previous, dict)
+            and str(previous.get("installer") or "") == str(path)
+            and str(previous.get("sha256") or "").lower() == digest
+        )
+        fresh_key = os.path.normcase(str(Path(path).resolve()))
+        fresh_download = new_download or fresh_key in _FRESH_DOWNLOADS
+        _FRESH_DOWNLOADS.discard(fresh_key)
+        state["pending"] = {
+            "release": release.to_dict(),
+            "installer": str(path),
+            "sha256": digest,
+            "verified_scope": "same-user cache",
+        }
+        if fresh_download or not unchanged:
+            # A genuinely new download starts a fresh automatic-attempt budget.
+            state.pop("retry", None)
+    if fresh_download:
+        _clear_helper_outcome()
 
 
-def save_pending_update(release: ReleaseInfo, installer: Path | str) -> None:
-    path = Path(installer)
-    if not path.is_file():
-        return
-    state = load_state()
-    state["pending"] = {
-        "release": release.to_dict(),
-        "installer": str(path.resolve()),
-        "sha256": sha256_file(path),
-    }
-    save_state(state)
+def _load_pending_record() -> tuple[ReleaseInfo, Path, str] | None:
+    """Offline structural read: path, version and current-file digest."""
 
-
-def load_pending_update() -> tuple[ReleaseInfo, Path] | None:
     state = load_state()
     pending = state.get("pending")
     if not isinstance(pending, dict):
         return None
     try:
-        release = ReleaseInfo.from_dict(dict(pending.get("release") or {}))
-        path = Path(str(pending.get("installer") or ""))
+        release = _validate_cached_release(pending.get("release") or {})
+        stored_path = str(pending.get("installer") or "")
         expected = str(pending.get("sha256") or "").lower()
-    except (TypeError, ValueError, OSError):
+        path = _stored_installer_path(stored_path, release)
+    except (TypeError, ValueError, OSError, UpdateError):
+        _clear_pending_download()
+        return None
+    try:
+        newer = version_is_newer(release.version, __version__)
+    except UpdateError:
+        _clear_pending_download()
+        return None
+    if not newer:
+        _remove_cached_installer(path, release)
         clear_pending_update()
         return None
-    if not version_is_newer(release.version, __version__):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        clear_pending_update()
+    if not re.fullmatch(r"[0-9a-f]{64}", expected or ""):
+        _clear_pending_download()
         return None
-    if not expected or not path.is_file() or not path.parent.is_dir():
-        clear_pending_update()
+    try:
+        digest = _file_sha256(path)
+    except UpdateError:
+        _clear_pending_download()
         return None
-    if sha256_file(path).lower() != expected:
-        clear_pending_update()
+    if digest != expected:
+        _remove_cached_installer(path, release)
+        _clear_pending_download()
+        return None
+    return release, path, digest
+
+
+def _remember_verified(path: Path, digest: str) -> None:
+    """Register a file verified against official release metadata."""
+
+    resolved = Path(path).resolve()
+    _VERIFIED_IN_PROCESS[os.path.normcase(str(resolved))] = digest.lower()
+
+
+def _verified_digest(path: Path) -> str | None:
+    """The trusted SHA-256 registered for *path* in this process, if any."""
+
+    resolved = Path(path).resolve()
+    return _VERIFIED_IN_PROCESS.get(os.path.normcase(str(resolved)))
+
+
+def _verified_in_process(path: Path, current_digest: str | None = None) -> bool:
+    """True only when the current bytes still match a trusted digest.
+
+    Retained size/mtime are not proof, and neither is a digest read from the
+    mutable state file: only a digest registered in this process by
+    :func:`verify_pending_update` / :func:`download_installer` counts. When the
+    caller already hashed the file, *current_digest* avoids a second read.
+    """
+
+    trusted = _verified_digest(path)
+    if not trusted:
+        return False
+    if current_digest is not None:
+        return current_digest.lower() == trusted
+    try:
+        actual = _file_sha256(Path(path))
+    except UpdateError:
+        return False
+    return actual == trusted
+
+
+def load_pending_update(
+    *, require_verification: bool = True
+) -> tuple[ReleaseInfo, Path] | None:
+    """Return a cached pending update, or ``None``.
+
+    This is a local, offline read: it validates the stored path, the file hash
+    and the version, but a state-file hash is not independent proof. By default
+    it therefore returns ``None`` until :func:`verify_pending_update` (or
+    :func:`download_installer`) has established a trusted digest for the
+    current bytes in *this process*; pass ``require_verification=False`` to
+    only inspect the cached record (the GUI should then call
+    :func:`verify_pending_update` on a worker thread before offering an
+    automatic install).
+    """
+
+    loaded = _load_pending_record()
+    if loaded is None:
+        return None
+    release, path, digest = loaded
+    if require_verification and not _verified_in_process(path, digest):
         return None
     return release, path
+
+
+def _remove_cached_installer(path: Path, release: ReleaseInfo) -> None:
+    """Delete a stale installer, but only from the exact expected cache path."""
+
+    try:
+        expected = _expected_cache_path(release)
+    except UpdateError:
+        return
+    try:
+        if path.resolve() != expected.resolve():
+            return
+        Path(path).resolve().unlink(missing_ok=True)
+        parent = expected.parent
+        if parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass
+
+
+def _clear_pending_download() -> None:
+    """Drop pending/retry state after keeping the cached file for a retry."""
+
+    with _state_transaction() as state:
+        state.pop("pending", None)
+        state.pop("retry", None)
+
+
+def _validate_github_asset_url(url: str, tag: str, name: str) -> None:
+    """Require a release asset to be served by GitHub for this repo and tag."""
+
+    _validate_https_url(url)
+    parsed = urllib.parse.urlparse(str(url))
+    host = (parsed.hostname or "").lower()
+    if host == "github.com":
+        prefix = f"/{GITHUB_REPO}/releases/download/{tag}/"
+        path = urllib.parse.unquote(parsed.path)
+        if not path.startswith(prefix) or path[len(prefix) :] != name:
+            raise UpdateError(
+                "GitHub metadata pointed at an unexpected release asset path."
+            )
+        return
+    if host == "api.github.com" or host.endswith(".githubusercontent.com"):
+        return
+    raise UpdateError("Release assets must be served by GitHub.")
+
+
+def _require_bound_assets(release: ReleaseInfo) -> None:
+    tag = release.tag or f"v{release.version}"
+    if release.has_installer:
+        _validate_github_asset_url(
+            release.installer_url or "", tag, release.installer_name or ""
+        )
+    if release.has_checksums:
+        _validate_github_asset_url(
+            release.checksums_url or "", tag, release.checksums_name or ""
+        )
+    if release.has_signature:
+        _validate_github_asset_url(
+            release.signature_url or "", tag, release.signature_name or ""
+        )
+
+
+def fetch_release_by_tag(tag: str, timeout: float = 10.0) -> ReleaseInfo:
+    """Fetch one release from the fixed GitHub API origin by its exact tag.
+
+    Only a plain ``v1.2.3``-style tag is accepted. The URL is always built from
+    :data:`API_ORIGIN`, never from a URL or path stored on disk, so a tampered
+    state file cannot redirect the metadata request.
+    """
+
+    cleaned = str(tag or "").strip()
+    if (
+        not cleaned
+        or not re.fullmatch(r"v?[0-9][0-9A-Za-z._+-]*", cleaned)
+        or cleaned.endswith((" ", "."))
+    ):
+        raise UpdateError(f"Unrecognised release tag: {tag!r}")
+    url = (
+        f"{API_ORIGIN}/repos/{GITHUB_REPO}/releases/tags/"
+        f"{urllib.parse.quote(cleaned, safe='')}"
+    )
+    payload = _fetch_json(url, timeout=timeout)
+    if str(payload.get("tag_name") or "").strip() != cleaned:
+        raise UpdateError("GitHub returned a different release than requested.")
+    if payload.get("draft") or payload.get("prerelease"):
+        raise UpdateError("The pending release is no longer published.")
+    release = _release_from_payload(payload)
+    _require_bound_assets(release)
+    return release
+
+
+def _adopt_verified_installer(
+    release: ReleaseInfo, source: Path, digest: str
+) -> Path:
+    """Copy a verified legacy temp download to the exact cache path."""
+
+    target = _expected_cache_path(release)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        partial = target.with_suffix(target.suffix + ".part")
+        partial.unlink(missing_ok=True)
+        shutil.copy2(source, partial)
+        if sha256_file(partial).lower() != digest:
+            partial.unlink(missing_ok=True)
+            raise UpdateError("The copied installer failed SHA-256 verification.")
+        partial.replace(target)
+    except OSError as exc:
+        raise UpdateNotVerified(
+            "Could not move the cached installer into the update cache."
+        ) from exc
+    return target.resolve()
+
+
+def _rewrite_pending_installer(
+    release: ReleaseInfo, installer: Path, digest: str
+) -> None:
+    with _state_transaction() as state:
+        pending = state.get("pending")
+        if not isinstance(pending, dict):
+            return
+        pending["release"] = release.to_dict()
+        pending["installer"] = str(installer)
+        pending["sha256"] = digest
+        state["pending"] = pending
+
+
+def verify_pending_update(
+    pending: tuple[ReleaseInfo, Path] | None = None, *, timeout: float = 30.0
+) -> tuple[ReleaseInfo, Path]:
+    """Re-verify a cached pending installer against trusted release metadata.
+
+    This is the only entry point allowed to authorize an automatic install. It
+    performs network I/O and must therefore run on a worker thread, never the
+    GUI thread. It looks the release up by tag on the fixed GitHub API origin
+    (never a URL from mutable state), takes the installer name from the trusted
+    metadata, re-downloads the published/signed checksums, and compares their
+    SHA-256 with the cached file. Unsigned releases are accepted only when this
+    build does not enforce a release key, matching :func:`download_installer`.
+
+    On success the installer is registered in-process (the on-disk hash alone
+    is not treated as proof). Transient failures raise
+    :class:`UpdateNotVerified` and leave the download in place for a retry.
+    """
+
+    record = pending if pending is not None else _load_pending_record()
+    if record is None:
+        raise UpdateError("No pending update download was found.")
+    release, path, _current_digest = record
+    try:
+        trusted = fetch_release_by_tag(release.tag or f"v{release.version}", timeout)
+    except UpdateError as exc:
+        raise UpdateNotVerified(str(exc)) from exc
+    except Exception as exc:  # pragma: no cover - defensive
+        raise UpdateNotVerified("Could not re-check the pending update.") from exc
+    if not version_is_newer(trusted.version, __version__):
+        raise UpdateError(
+            f"Clipper {__version__} is already at least {trusted.version}."
+        )
+    if parse_version(trusted.version) != parse_version(release.version):
+        raise UpdateError(
+            f"The pending update is for {release.version}, but GitHub returned "
+            f"{trusted.version}."
+        )
+    if not trusted.has_installer or not trusted.has_checksums:
+        raise UpdateError(
+            "The published release no longer offers a verifiable installer."
+        )
+    expected_path = _expected_cache_path(trusted)
+    try:
+        actual = _file_sha256(Path(path))
+        listed = _trusted_installer_checksum(trusted, timeout)
+    except UpdateError as exc:
+        if isinstance(exc, UpdateNotVerified):
+            raise
+        raise UpdateNotVerified(str(exc)) from exc
+    if actual != listed:
+        raise UpdateError(
+            "The cached installer no longer matches the published SHA-256; "
+            "download it again."
+        )
+    _check_authenticode(Path(path))
+    final = Path(path).resolve()
+    if final != expected_path.resolve():
+        final = _adopt_verified_installer(trusted, final, listed)
+    _rewrite_pending_installer(trusted, final, listed)
+    _remember_verified(final, listed)
+    return trusted, final
+
+
+def verified_installer_digest(installer: Path | str) -> str | None:
+    """Trusted SHA-256 this process registered for *installer*, else ``None``.
+
+    Use after :func:`verify_pending_update` (startup) or a successful
+    :func:`download_installer` (fresh download) on the worker thread, e.g. to
+    show a "verified" label. It is *not* an authorization token: the launch
+    path re-hashes the file itself and never accepts a caller-supplied digest.
+    """
+
+    if not installer:
+        return None
+    try:
+        return _verified_digest(Path(installer))
+    except (OSError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class PendingUpdateStatus:
+    """What the GUI may do with a cached update without a network request."""
+
+    release: ReleaseInfo
+    installer: Path
+    auto_attempts: int
+    automatic_allowed: bool
+    manual_allowed: bool
+    reason: str = ""
+
+
+def _retry_release_key(release: ReleaseInfo) -> str:
+    return f"{release.version}:{release.tag}"
+
+
+def pending_retry_count(release: ReleaseInfo) -> int:
+    """How many times this exact release already failed to auto-install."""
+
+    retry = load_state().get("retry")
+    if not isinstance(retry, dict):
+        return 0
+    if str(retry.get("key") or "") != _retry_release_key(release):
+        return 0
+    return max(0, _safe_int(retry.get("attempts", 0), 0))
+
+
+def _record_auto_attempt(release: ReleaseInfo) -> int:
+    key = _retry_release_key(release)
+    attempts = 1
+    with _state_transaction() as state:
+        retry = state.get("retry")
+        if isinstance(retry, dict) and str(retry.get("key") or "") == key:
+            attempts = max(0, _safe_int(retry.get("attempts", 0), 0)) + 1
+        state["retry"] = {
+            "key": key,
+            "attempts": attempts,
+            "last_attempt": time.time(),
+            "app_pid": os.getpid(),
+            "outcome": "attempting",
+            "detail": "",
+        }
+    return attempts
+
+
+def _record_auto_outcome(release: ReleaseInfo, outcome: str, detail: str = "") -> None:
+    key = _retry_release_key(release)
+    with _state_transaction() as state:
+        retry = state.get("retry")
+        previous = retry if isinstance(retry, dict) else {}
+        attempts = 0
+        if str(previous.get("key") or "") == key:
+            attempts = max(0, _safe_int(previous.get("attempts", 0), 0))
+        state["retry"] = {
+            "key": key,
+            "attempts": max(attempts, 1),
+            "last_attempt": _safe_float(previous.get("last_attempt"), time.time()),
+            "app_pid": previous.get("app_pid"),
+            "outcome": str(outcome)[:80],
+            "detail": str(detail)[:400],
+        }
+
+
+def pending_update_status(release: ReleaseInfo, installer: Path | str) -> PendingUpdateStatus:
+    """Local-only decision helper for the GUI (no network, no hashing twice).
+
+    Folds in the detached helper's durable result, so a failed install is
+    remembered across restarts and the app never closes itself in a retry loop.
+    """
+
+    state = load_state()
+    retry = state.get("retry")
+    key = _retry_release_key(release)
+    attempts = 0
+    outcome = ""
+    detail = ""
+    launched_by = None
+    if isinstance(retry, dict) and str(retry.get("key") or "") == key:
+        attempts = max(0, _safe_int(retry.get("attempts", 0), 0))
+        outcome = str(retry.get("outcome") or "")
+        detail = str(retry.get("detail") or "")
+        launched_by = retry.get("app_pid")
+    result = read_helper_outcome()
+    if result is not None and result.key == key:
+        outcome = result.outcome or outcome
+        detail = result.detail or detail
+        attempts = max(attempts, result.attempt)
+        _record_auto_outcome(release, outcome, detail)
+        _clear_helper_outcome()
+    elif (
+        outcome == "attempting"
+        and launched_by is not None
+        and _safe_int(launched_by, -1) != os.getpid()
+    ):
+        # A previous process handed off to the helper but the helper never
+        # wrote a result (crash, kill, or a start failure): treat it as failed
+        # so the next start offers a manual retry instead of closing again.
+        outcome = "no-result"
+        detail = "The installer helper did not report an outcome."
+        _record_auto_outcome(release, outcome, detail)
+    automatic = attempts < MAX_AUTO_ATTEMPTS and outcome not in {
+        "failed",
+        "installer-failed",
+        "launch-failed",
+        "aborted",
+        "timeout",
+        "no-result",
+        "installed",
+    }
+    reason = ""
+    if not automatic:
+        reason = (
+            "Automatic install did not complete; choose Restart and install "
+            "to try again."
+        )
+        if detail:
+            reason = f"{reason} ({detail})"
+    return PendingUpdateStatus(
+        release=release,
+        installer=Path(installer),
+        auto_attempts=attempts,
+        automatic_allowed=automatic,
+        manual_allowed=Path(installer).is_file(),
+        reason=reason,
+    )
+
+
+def record_update_outcome(
+    release: ReleaseInfo, outcome: str, detail: str = ""
+) -> None:
+    """Record how a helper handoff ended: ``installed``, ``installer-failed``…
+
+    A failed outcome keeps the download and disarms further automatic attempts.
+    :func:`launch_installer` calls this automatically; the GUI may also use it
+    after its own handoff step.
+    """
+
+    _record_auto_outcome(release, outcome, detail)
+
+
+def clear_update_retry(release: ReleaseInfo | None = None) -> None:
+    """Forget automatic-attempt history (after a manual retry or new download)."""
+
+    with _state_transaction() as state:
+        retry = state.get("retry")
+        if not isinstance(retry, dict):
+            return
+        if release is not None and str(retry.get("key") or "") != _retry_release_key(
+            release
+        ):
+            return
+        state.pop("retry", None)
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return default
+    if result != result or result in (float("inf"), float("-inf")):
+        return default
+    return result
+
+
+def _validate_cached_release(value: Any) -> ReleaseInfo:
+    """Parse a cached release record and require GitHub-owned asset URLs.
+
+    The state file is same-user mutable, so a cached record whose asset URLs
+    point anywhere but this repo's release for its own tag is treated as
+    invalid; callers then re-check against the pinned API origin.
+    """
+
+    if not isinstance(value, dict):
+        raise UpdateError("Cached update metadata is not a release record.")
+    release = ReleaseInfo.from_dict(value)
+    _require_bound_assets(release)
+    return release
 
 
 def check_with_cache(
@@ -536,24 +1324,51 @@ def check_with_cache(
 
     Returns ``(release_or_none, from_cache)``. A cached release is re-filtered
     against *current* so a local upgrade still turns the banner off.
+
+    Cached metadata is only trusted when its asset URLs are bound to this
+    repo's release for its own tag; anything else falls back to a fresh check
+    against the pinned API origin. The network call happens outside the state
+    lock; only the final merge is locked and it touches nothing but the check
+    result, so a pending download, retry budget, or a newer release chosen
+    meanwhile is never erased.
     """
 
     state = load_state()
     now = time.time()
-    checked_at = float(state.get("checked_at", 0) or 0)
+    checked_at = _safe_float(state.get("checked_at", 0))
     cached = state.get("release")
     if not force and cached and now - checked_at < max_age:
         try:
-            release = ReleaseInfo.from_dict(cached)
-        except (TypeError, ValueError, OverflowError):
+            release = _validate_cached_release(cached)
+        except (TypeError, ValueError, OverflowError, UpdateError):
             return check_with_cache(current, max_age, force=True, timeout=timeout)
         return (release if version_is_newer(release.version, current) else None), True
 
     latest = fetch_latest(timeout=timeout)
-    state["checked_at"] = now
-    state["current"] = current
-    state["release"] = latest.to_dict()
-    save_state(state)
+    latest_dict = latest.to_dict()
+    with _state_transaction() as fresh:
+        # Another writer (a newer check, the user selecting a release, or a
+        # poisoned cached record) may have landed while we were on the network.
+        # Never clobber it, and never touch "pending"/"retry" here.
+        newer_check = _safe_float(fresh.get("checked_at", 0)) >= now
+        selected = fresh.get("release")
+        selected_is_newer = False
+        if isinstance(selected, dict):
+            try:
+                _validate_cached_release(selected)
+            except UpdateError:
+                selected_is_newer = False
+            else:
+                try:
+                    selected_is_newer = version_is_newer(
+                        str(selected.get("version") or "0"), latest.version
+                    )
+                except UpdateError:
+                    selected_is_newer = False
+        if not newer_check and not selected_is_newer:
+            fresh["checked_at"] = now
+            fresh["current"] = current
+            fresh["release"] = latest_dict
     return (latest if version_is_newer(latest.version, current) else None), False
 
 
@@ -602,15 +1417,10 @@ def download_installer(
             "This release has no Windows installer. Download it from "
             f"{release.page_url}"
         )
-    if not release.has_checksums:
-        raise UpdateError(
-            "The release publishes no SHA-256 checksums, so Clipper will not "
-            "auto-install it. Download manually from " + release.page_url
-        )
+    name = _safe_installer_name(release.installer_name, release.version)
     if release.installer_size > MAX_INSTALLER_BYTES:
         raise UpdateError("The release installer exceeds the download size limit.")
 
-    name = _safe_installer_name(release.installer_name, release.version)
     created_dir: Path | None = None
     if destination is None:
         created_dir = Path(tempfile.mkdtemp(prefix="clipper-update-"))
@@ -634,9 +1444,11 @@ def download_installer(
 
     checksums_text = ""
     try:
-        checksums_text = _fetch_text(release.checksums_url or "", timeout=timeout)
-        # Release checksum files are ASCII, so these are the exact signed bytes.
-        _require_signature(release, checksums_text.encode("utf-8"), timeout)
+        checksums_text = _trusted_checksums_text(release, timeout)
+    except UpdateError:
+        if created_dir is not None:
+            shutil.rmtree(created_dir, ignore_errors=True)
+        raise
     except Exception:
         if created_dir is not None:
             shutil.rmtree(created_dir, ignore_errors=True)
@@ -651,7 +1463,16 @@ def download_installer(
     if target.is_file() and sha256_file(target).lower() == expected:
         # A verified installer from an earlier attempt is already on disk.
         _check_authenticode(target)
+        _remember_verified(target, expected)
+        _FRESH_DOWNLOADS.add(os.path.normcase(str(target.resolve())))
         return target
+
+    try:
+        target.unlink(missing_ok=True)
+    except OSError:
+        if created_dir is not None:
+            shutil.rmtree(created_dir, ignore_errors=True)
+        raise UpdateError("Could not replace the previous cached installer.")
 
     digest = hashlib.sha256()
     downloaded = 0
@@ -716,6 +1537,8 @@ def download_installer(
         except UpdateError:
             target.unlink(missing_ok=True)
             raise
+        _remember_verified(target, expected)
+        _FRESH_DOWNLOADS.add(os.path.normcase(str(target.resolve())))
     except UpdateError:
         cleanup_partial()
         raise
@@ -811,6 +1634,72 @@ def _update_log(message: str) -> None:
         pass
 
 
+def _update_status_path() -> Path:
+    base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "Clipper" / "update-result.json"
+
+
+@dataclass(frozen=True)
+class HelperOutcome:
+    """Durable result written by the detached installer helper."""
+
+    key: str
+    outcome: str
+    detail: str
+    attempt: int
+    written: str
+
+
+def read_helper_outcome() -> HelperOutcome | None:
+    """Read the helper's durable result file; UTF-8 with or without BOM."""
+
+    try:
+        raw = _update_status_path().read_bytes()
+    except OSError:
+        return None
+    if raw.startswith(b"\xef\xbb\xbf"):
+        raw = raw[3:]
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return HelperOutcome(
+        key=str(payload.get("key") or ""),
+        outcome=str(payload.get("outcome") or ""),
+        detail=str(payload.get("detail") or ""),
+        attempt=max(0, _safe_int(payload.get("attempt", 0), 0)),
+        written=str(payload.get("written") or ""),
+    )
+
+
+def _clear_helper_outcome() -> None:
+    try:
+        _update_status_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _write_helper_script(path: Path, lines: list[str]) -> None:
+    """Write a PowerShell 5.1 script as CRLF UTF-8 with a BOM.
+
+    Windows PowerShell 5.1 decodes a BOM-less .ps1 as ANSI, which mangles
+    non-ASCII install paths. Lines are normalised first so a line that already
+    ends in CR cannot become ``\\r\\r\\n`` when joined.
+    """
+
+    normalised: list[str] = []
+    for line in lines:
+        replaced = str(line).replace("\r\n", "\n").replace("\r", "\n")
+        parts = replaced.split("\n")
+        if len(parts) > 1 and parts[-1] == "":
+            parts.pop()
+        normalised.extend(parts)
+    text = "\r\n".join(normalised) + "\r\n"
+    path.write_bytes(text.encode("utf-8-sig"))
+
+
 def _wait_for_helper_marker(
     log_path: Path, offset: int, timeout: float = 6.0
 ) -> bool:
@@ -835,6 +1724,11 @@ def _helper_script(
     *,
     relaunch: bool,
     wait_pid: int | None,
+    status_path: Path | None = None,
+    status_key: str = "",
+    keep_installer: bool = False,
+    attempt: int = 0,
+    expected_sha256: str = "",
 ) -> list[str]:
     installer_dir = installer_path.parent
     if exe.name.lower() == "clipper.exe":
@@ -845,14 +1739,41 @@ def _helper_script(
             / "Programs"
             / "Clipper"
         )
+    status_function: list[str] = []
+    if status_path is not None:
+        status_function = [
+            f"$status = {_ps_quote(str(status_path))}",
+            "function Write-UpdateStatus([string]$outcome, [string]$detail) {",
+            "  $record = [pscustomobject]@{",
+            "    schema = 1",
+            "    key = " + _ps_quote(status_key),
+            "    outcome = $outcome",
+            "    detail = $detail",
+            "    attempt = " + str(int(attempt)),
+            "    written = (Get-Date).ToUniversalTime().ToString('o')",
+            "  }",
+            "  try {",
+            "    $null = New-Item -ItemType Directory -Force -Path "
+            "(Split-Path -Parent $status) -ErrorAction Stop",
+            "    # UTF-8 without BOM keeps the file readable by any parser.",
+            "    [System.IO.File]::WriteAllText($status, "
+            "($record | ConvertTo-Json -Compress), "
+            "(New-Object System.Text.UTF8Encoding($false)))",
+            "  } catch { Write-UpdateLog \"could not record outcome: $_\" }",
+            "}",
+        ]
     lines = [
         "$ErrorActionPreference = 'SilentlyContinue'",
         f"$log = {_ps_quote(str(log_path))}",
         "function Write-UpdateLog([string]$message) { "
         "Add-Content -LiteralPath $log -Value \"$(Get-Date -Format o) $message\" }",
+        *status_function,
         f"$installerDir = {_ps_quote(str(installer_dir))}",
         "$helperDir = Split-Path -Parent $MyInvocation.MyCommand.Path",
         "function Remove-InstallerDir {",
+        "  # A cached download is kept so a failed install can be retried without "
+        "downloading again; only unique temp directories are removed.",
+        "  if ($keepInstaller) { return }",
         "  if ($installerDir -like \"$env:TEMP\\clipper-update-*\") { "
         "Remove-Item -LiteralPath $installerDir -Recurse -Force -ErrorAction SilentlyContinue }",
         "}",
@@ -860,6 +1781,26 @@ def _helper_script(
         "  Remove-Item -LiteralPath $helperDir -Recurse -Force -ErrorAction SilentlyContinue",
         "}",
         "function Remove-TempDirs { Remove-InstallerDir; Remove-HelperDir }",
+        "function Fail-Update([string]$outcome, [string]$detail, [int]$code) {",
+        "  Write-UpdateLog $detail",
+        "  if (Get-Command Write-UpdateStatus -ErrorAction SilentlyContinue) "
+        "{ Write-UpdateStatus $outcome $detail }",
+        "  Remove-TempDirs",
+        "  exit $code",
+        "}",
+        f"$keepInstaller = ${'true' if keep_installer else 'false'}",
+        f"$expectedSha256 = {_ps_quote(str(expected_sha256 or '').lower())}",
+        "function Test-InstallerDigest {",
+        "  if (-not $expectedSha256) { return $true }",
+        "  $stream = [System.IO.File]::OpenRead($installer)",
+        "  try {",
+        "    $sha = [System.Security.Cryptography.SHA256]::Create()",
+        "    try { $actual = ([System.BitConverter]::ToString("
+        "$sha.ComputeHash($stream))).Replace('-', '').ToLowerInvariant() }",
+        "    finally { $sha.Dispose() }",
+        "  } finally { $stream.Dispose() }",
+        "  return $actual -eq $expectedSha256",
+        "}",
         f"$installDir = {_ps_quote(str(install_dir).rstrip(chr(92)))}",
         # Only touch Clipper processes running from this install folder; an
         # unrelated program that happens to be called Clipper.exe is left alone.
@@ -887,39 +1828,39 @@ def _helper_script(
         "  Start-Sleep -Seconds 2",
         "}",
         "if ((Get-ClipperProcess).Count -gt 0) {",
-        "  Write-UpdateLog 'Clipper did not exit; aborting before install'",
-        "  Remove-TempDirs",
-        "  exit 92",
+        "  Fail-Update 'aborted' 'Clipper did not exit; aborting before install' 92",
         "}",
         f"$installer = {_ps_quote(str(installer_path))}",
+        # The app has exited and the wait interval has passed, so re-prove the
+        # bytes match the digest the app verified before starting the installer.
+        "if (-not (Test-InstallerDigest)) {",
+        "  Fail-Update 'integrity-failed' "
+        "'installer changed after verification; refusing to run it' 94",
+        "}",
         "Write-UpdateLog 'running installer'",
         "try {",
         "  $proc = Start-Process -FilePath $installer -ArgumentList '/S' -PassThru -ErrorAction Stop",
         "} catch {",
-        "  Write-UpdateLog \"installer launch failed: $_\"",
-        "  Remove-TempDirs",
-        "  exit 90",
+        "  Fail-Update 'launch-failed' \"installer launch failed: $_\" 90",
         "}",
         "if ($null -eq $proc) {",
-        "  Write-UpdateLog 'installer did not return a process handle'",
-        "  Remove-TempDirs",
-        "  exit 90",
+        "  Fail-Update 'launch-failed' 'installer did not return a process handle' 90",
         "}",
         "$installerTimeoutMs = 900000",
         "if (-not $proc.WaitForExit($installerTimeoutMs)) {",
         "  Write-UpdateLog 'installer timed out; terminating it'",
         "  & \"$env:SystemRoot\\System32\\taskkill.exe\" /F /PID $proc.Id /T | Out-Null",
-        "  Remove-TempDirs",
-        "  exit 93",
+        "  Fail-Update 'timeout' 'installer timed out; terminating it' 93",
         "}",
         "$proc.Refresh()",
         "if ($proc.ExitCode -ne 0) {",
-        "  Write-UpdateLog \"installer failed: $($proc.ExitCode)\"",
-        "  Remove-TempDirs",
-        "  exit 91",
+        "  Fail-Update 'installer-failed' ('installer failed: ' + $proc.ExitCode) 91",
         "}",
         "Write-UpdateLog 'installer finished'",
-        "Remove-InstallerDir",
+        "if (Get-Command Write-UpdateStatus -ErrorAction SilentlyContinue) "
+        "{ Write-UpdateStatus 'installed' '' }",
+        "if ($keepInstaller) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue } "
+        "else { Remove-InstallerDir }",
     ]
     if relaunch:
         lines.extend(
@@ -932,40 +1873,116 @@ def _helper_script(
     return lines
 
 
+def _trusted_installer_location(
+    installer: Path | str, release: ReleaseInfo | None = None
+) -> Path:
+    """Resolve an installer path and prove it lives in Clipper's own cache.
+
+    Rejects symlinks, ``..`` traversal and arbitrary files. With *release*, the
+    path must be exactly the release's cached installer (or a legacy unique
+    ``clipper-update-*`` download directory).
+    """
+
+    path = Path(installer)
+    if _is_reparse_point(path):
+        raise UpdateError("The installer path must not be a symbolic link.")
+    try:
+        resolved = path.resolve()
+    except OSError as exc:
+        raise UpdateError("The installer path could not be resolved.") from exc
+    if not resolved.is_file():
+        raise UpdateError(f"Installer not found: {resolved}")
+    name_version = _installer_name_version(resolved.name)
+    if name_version is None:
+        raise UpdateError("Installer filename is not a ClipperSetup executable.")
+    temp_root = Path(tempfile.gettempdir())
+    legacy_temp = (
+        resolved.parent.name.startswith("clipper-update-")
+        and _path_within(resolved.parent, temp_root)
+    )
+    if release is not None:
+        expected = _expected_cache_path(release)
+        try:
+            if resolved == expected.resolve():
+                return expected
+        except OSError:
+            pass
+        if legacy_temp and resolved.name.lower() == expected.name.lower():
+            return resolved
+        raise UpdateError("Installer path does not match the pending update.")
+    cache_root = _cache_root()
+    if _path_within(resolved, cache_root):
+        _reject_owned_reparse(cache_root)
+        try:
+            _reject_reparse_between(path.absolute(), cache_root)
+            relative = resolved.relative_to(cache_root.resolve())
+        except (OSError, ValueError, UpdateError) as exc:
+            raise UpdateError("Installer path is outside the update cache.") from exc
+        if (
+            len(relative.parts) != 2
+            or parse_version(relative.parts[0]) != parse_version(name_version)
+        ):
+            raise UpdateError("Installer path is not the expected cache layout.")
+        return resolved
+    if legacy_temp:
+        return resolved
+    raise UpdateError("Installer path is outside the update temp/cache directory.")
+
+
+def _record_launch_failure(
+    release: ReleaseInfo | None, outcome: str, message: str
+) -> None:
+    if release is not None:
+        _record_auto_outcome(release, outcome, message)
+
+
 def launch_installer(
     installer: Path | str,
     *,
     relaunch: bool = True,
     wait_pid: int | None = None,
+    release: ReleaseInfo | None = None,
+    automatic: bool = False,
 ) -> Path:
     """Install silently after this process exits, then optionally relaunch.
+
+    Existing callers keep the original behaviour: the path must be a Clipper
+    download inside the update cache or a unique ``clipper-update-*`` temp
+    directory, and no digest is involved. A release-bound call (``release=``)
+    requires that *this process* already verified the file via
+    :func:`verify_pending_update` or :func:`download_installer`; the bytes are
+    re-hashed here, and again by the helper immediately before
+    ``Start-Process``. There is deliberately no parameter to supply a digest.
+    Each handoff is persisted as an attempt before the helper starts, and the
+    helper's durable result disarms further automatic retries.
 
     Returns the helper script path (useful for diagnostics and tests).
     """
 
     if os.name != "nt":
         raise UpdateError("Silent install is only supported on Windows.")
-    installer_path = Path(installer).resolve()
-    if not installer_path.is_file():
-        raise UpdateError(f"Installer not found: {installer_path}")
-    temp_root = Path(tempfile.gettempdir()).resolve()
-    trusted = False
-    try:
-        installer_path.relative_to(temp_root)
-        if installer_path.parent.name.startswith("clipper-update-"):
-            trusted = True
-    except ValueError:
-        pass
-    if not trusted:
-        try:
-            installer_path.relative_to(update_cache_dir().resolve())
-            trusted = True
-        except ValueError as exc:
+    installer_path = _trusted_installer_location(installer, release)
+    trusted_digest = ""
+    if release is not None:
+        remembered = _verified_digest(installer_path)
+        if not remembered:
             raise UpdateError(
-                "Installer path is outside the update temp/cache directory."
-            ) from exc
-    if not trusted:
-        raise UpdateError("Installer path is not a Clipper update download.")
+                "This installer has not been verified against the published "
+                "release in this session; call verify_pending_update() or "
+                "download_installer() first."
+            )
+        if _file_sha256(installer_path) != remembered:
+            raise UpdateError(
+                "The installer changed after verification; refusing to install it."
+            )
+        trusted_digest = remembered
+        if automatic and pending_retry_count(release) >= MAX_AUTO_ATTEMPTS:
+            raise UpdateError(
+                "Automatic install was already attempted; choose Restart and "
+                "install to try again."
+            )
+    elif automatic:
+        raise UpdateError("An automatic install needs its release metadata.")
     exe = installed_exe()
     # A source/pip CLI has no app to relaunch; the installer adds a Start Menu
     # shortcut instead of opening python.exe with no arguments.
@@ -980,7 +1997,26 @@ def launch_installer(
         log_offset = log_path.stat().st_size
     except OSError:
         log_offset = 0
-    _update_log(f"install requested: {installer_path} relaunch={relaunch} wait_pid={wait_pid}")
+    attempt = 0
+    status_path = None
+    status_key = ""
+    if release is not None:
+        attempt = _record_auto_attempt(release)
+        if automatic and pending_retry_count(release) != attempt:
+            _record_launch_failure(
+                release, "launch-failed", "could not persist the install attempt"
+            )
+            raise UpdateError(
+                "Could not record the update attempt; refusing to install in the "
+                "background. Use the manual installer instead."
+            )
+        status_path = _update_status_path()
+        status_key = _retry_release_key(release)
+        _clear_helper_outcome()
+    _update_log(
+        f"install requested: {installer_path} relaunch={relaunch} "
+        f"wait_pid={wait_pid} automatic={automatic} attempt={attempt}"
+    )
 
     lines = _helper_script(
         installer_path,
@@ -988,17 +2024,24 @@ def launch_installer(
         log_path,
         relaunch=relaunch,
         wait_pid=wait_pid,
+        status_path=status_path,
+        status_key=status_key,
+        keep_installer=_path_within(installer_path, _cache_root()),
+        attempt=attempt,
+        expected_sha256=trusted_digest,
     )
 
     try:
         helper_dir = Path(tempfile.mkdtemp(prefix="clipper-helper-"))
     except OSError as exc:
+        _record_launch_failure(release, "launch-failed", str(exc))
         raise UpdateError(f"Could not create the installer helper: {exc}") from exc
     helper = helper_dir / "install.ps1"
     try:
-        helper.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+        _write_helper_script(helper, lines)
     except OSError as exc:
         shutil.rmtree(helper_dir, ignore_errors=True)
+        _record_launch_failure(release, "launch-failed", str(exc))
         raise UpdateError(f"Could not create the installer helper: {exc}") from exc
 
     powershell = (
@@ -1011,6 +2054,8 @@ def launch_installer(
     if not powershell.is_file():
         found = shutil.which("powershell.exe")
         if not found:
+            shutil.rmtree(helper_dir, ignore_errors=True)
+            _record_launch_failure(release, "launch-failed", "PowerShell not found")
             raise UpdateError("Could not find Windows PowerShell.")
         powershell = Path(found)
     command = [
@@ -1027,6 +2072,26 @@ def launch_installer(
     # ShellExecute hands the helper to Explorer, outside this process's job
     # object. A plain Popen child can be killed when the app exits, and an
     # installer cannot replace a running Clipper.exe.
+    try:
+        _spawn_helper(command)
+    except UpdateError as exc:
+        shutil.rmtree(helper_dir, ignore_errors=True)
+        _record_launch_failure(release, "launch-failed", str(exc))
+        raise
+
+    if _wait_for_helper_marker(log_path, log_offset):
+        return helper
+    shutil.rmtree(helper_dir, ignore_errors=True)
+    _update_log("helper did not confirm startup")
+    _record_launch_failure(release, "launch-failed", "helper did not confirm startup")
+    raise UpdateError(
+        "The installer helper did not start. Please retry the update."
+    )
+
+
+def _spawn_helper(command: list[str]) -> None:
+    """Start the detached PowerShell helper (patched out in tests)."""
+
     shell_started = False
     if os.name == "nt":
         try:
@@ -1041,38 +2106,30 @@ def launch_installer(
                 None,
                 0,  # SW_HIDE
             )
-            _update_log(f"ShellExecute result={result} powershell={powershell}")
+            _update_log(f"ShellExecute result={result} powershell={command[0]}")
             shell_started = result > 32
         except Exception as exc:
             _update_log(f"ShellExecute failed: {exc}")
 
-    if not shell_started:
-        creationflags = 0
-        if os.name == "nt":
-            creationflags = (
-                getattr(subprocess, "DETACHED_PROCESS", 0)
-                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-        try:
-            process = subprocess.Popen(
-                command,
-                creationflags=creationflags,
-                close_fds=True,
-            )
-            _update_log(f"Popen helper pid={process.pid}")
-        except OSError as exc:
-            shutil.rmtree(helper_dir, ignore_errors=True)
-            _update_log(f"Popen helper failed: {exc}")
-            raise UpdateError(f"Could not start the installer helper: {exc}") from exc
-
-    if _wait_for_helper_marker(log_path, log_offset):
-        return helper
-    shutil.rmtree(helper_dir, ignore_errors=True)
-    _update_log("helper did not confirm startup")
-    raise UpdateError(
-        "The installer helper did not start. Please retry the update."
-    )
+    if shell_started:
+        return
+    creationflags = 0
+    if os.name == "nt":
+        creationflags = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    try:
+        process = subprocess.Popen(
+            command,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        _update_log(f"Popen helper pid={process.pid}")
+    except OSError as exc:
+        _update_log(f"Popen helper failed: {exc}")
+        raise UpdateError(f"Could not start the installer helper: {exc}") from exc
 
 
 def open_release_page(release: ReleaseInfo | None = None) -> None:

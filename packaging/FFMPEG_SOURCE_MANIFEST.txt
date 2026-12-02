@@ -8,6 +8,12 @@ Built 2026-11-20 by Gyan Doshi, https://www.gyan.dev/ffmpeg/builds/
 Licensed GPLv3 (build uses --enable-gpl --enable-version3).
 ffmpeg.exe SHA-256:
 ED8F66CB877087A96F5BBB40A2944F0E764F2AD8870D5CB647360D912E62BC07
+ffprobe.exe SHA-256:
+DF0199F606FAA88E9AD192732A7C3987ACFB647663534C297772E17730611A08
+
+Both executables above are shipped in the package (bin\ffmpeg.exe and
+bin\ffprobe.exe) and packaging\verify_ffmpeg.ps1 refuses to package anything
+else.
 
 FFmpeg source archive
 ---------------------

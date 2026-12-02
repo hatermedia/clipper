@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from clipper.config import FFmpegNotFound, find_ffmpeg
+from clipper.config import Cancelled, FFmpegBinaries, FFmpegNotFound, find_ffmpeg
 from clipper.models import AnalysisSummary, ClipWindow, FileAnalysis, MediaInfo, clip_key
-from clipper.pipeline import export_analysis
+from clipper import ffmpeg as ffmpeg_module
+from clipper.pipeline import ExportCancelled, export_analysis
 from clipper.presets import LOSSLESS, ExportPreset, preset_for
 
 
@@ -147,3 +148,142 @@ def test_preset_labels_are_stable() -> None:
     assert preset_for("shorts").label == "YouTube Shorts"
     assert preset_for("reels").label == "Instagram Reels"
     assert preset_for("tiktok").label == "TikTok"
+
+
+def summary_with_clips(source: Path, count: int) -> AnalysisSummary:
+    clips = []
+    for index in range(count):
+        start = 0.2 + index * 0.7
+        clip = ClipWindow(
+            start=start,
+            end=start + 0.6,
+            peak=start + 0.3,
+            score=0.8,
+            reason="test",
+        )
+        clip.id = clip_key(str(source), clip.start, clip.end)
+        clips.append(clip)
+    return AnalysisSummary(
+        files=[
+            FileAnalysis(
+                path=str(source),
+                name=source.name,
+                info=MediaInfo(path=str(source), duration=3.0, has_audio=True),
+                clips=clips,
+            )
+        ],
+        input_path=str(source.parent),
+        created_at="2026-11-28T12:00:00+00:00",
+    )
+
+
+def test_export_cancel_keeps_completed_clips_and_reports_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper import pipeline
+
+    summary = summary_with_clips(tmp_path / "source.mp4", 3)
+    attempts: list[str] = []
+
+    monkeypatch.setattr(pipeline, "find_ffmpeg", lambda: object())
+    monkeypatch.setattr(pipeline, "configure_cpu_limits", lambda _threads: None)
+    monkeypatch.setattr(pipeline, "nvenc_available", lambda _bins: False)
+    monkeypatch.setattr(pipeline, "plan_reframe", lambda *args, **kwargs: None)
+
+    def fake_render(source, clip, target, **kwargs):
+        attempts.append(str(clip.start))
+        if len(attempts) == 2:
+            raise Cancelled("cancelled by user")
+        Path(target).parent.mkdir(parents=True, exist_ok=True)
+        Path(target).write_bytes(b"completed-clip")
+        return Path(target), False
+
+    monkeypatch.setattr(pipeline, "render_clip", fake_render)
+
+    with pytest.raises(ExportCancelled) as caught:
+        export_analysis(
+            summary,
+            tmp_path / "out",
+            export_preset=LOSSLESS,
+            reframe_mode="none",
+            cancel=lambda: False,
+        )
+
+    result = caught.value.result
+    assert len(attempts) == 2  # the third clip is never started
+    assert result.cancelled is True
+    assert len(result.outputs) == 1
+    assert result.outputs[0].read_bytes() == b"completed-clip"
+    assert len(result.items) == 1
+    assert result.to_dict()["cancelled"] is True
+    assert caught.value is not None
+    assert isinstance(caught.value, Cancelled)
+
+
+def test_export_cancel_before_start_returns_empty_partial_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper import pipeline
+
+    summary = summary_with_clips(tmp_path / "source.mp4", 2)
+    monkeypatch.setattr(pipeline, "find_ffmpeg", lambda: object())
+    monkeypatch.setattr(pipeline, "configure_cpu_limits", lambda _threads: None)
+    monkeypatch.setattr(pipeline, "nvenc_available", lambda _bins: False)
+
+    with pytest.raises(ExportCancelled) as caught:
+        export_analysis(
+            summary,
+            tmp_path / "out",
+            export_preset=LOSSLESS,
+            cancel=lambda: True,
+        )
+
+    assert caught.value.result.cancelled is True
+    assert caught.value.result.outputs == []
+
+
+def test_export_same_destination_keeps_both_outputs_with_collision_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper import pipeline
+
+    summary = summary_with_clips(tmp_path / "source.mp4", 2)
+    counter = {"value": 0}
+
+    monkeypatch.setattr(pipeline, "configure_cpu_limits", lambda _threads: None)
+    monkeypatch.setattr(pipeline, "nvenc_available", lambda _bins: False)
+    # Force both jobs to choose the same destination, as two concurrent jobs can.
+    monkeypatch.setattr(pipeline, "_unique_path", lambda path: path)
+    monkeypatch.setattr(
+        pipeline,
+        "find_ffmpeg",
+        lambda: FFmpegBinaries(Path("ffmpeg"), Path("ffprobe")),
+    )
+
+    def fake_run(cmd, timeout=None, *, cwd=None, cancel=None):
+        payload = f"render-{counter['value']}".encode()
+        counter["value"] += 1
+        Path(cmd[-1]).write_bytes(payload)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ffmpeg_module, "_run", fake_run)
+
+    result = export_analysis(
+        summary,
+        tmp_path / "out",
+        export_preset=LOSSLESS,
+        filename_template="same",
+        reframe_mode="none",
+    )
+
+    assert not result.errors
+    assert [path.name for path in sorted(result.outputs)] == [
+        "same.mp4",
+        "same_2.mp4",
+    ]
+    assert {path.read_bytes() for path in result.outputs} == {
+        b"render-0",
+        b"render-1",
+    }
+    assert all(path.suffix == ".mp4" for path in result.outputs)
+    assert not list((tmp_path / "out").glob(".*.part.*"))

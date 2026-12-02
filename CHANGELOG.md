@@ -4,6 +4,82 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.5] - 2026-12-02
+
+A security and reliability audit of the updater, exports, the local web UI,
+and long-recording handling. No new models.
+
+### Security
+
+- The updater reads release metadata only from the fixed GitHub API origin.
+  URLs or versions stored in the local update state are never used to build an
+  API or download address.
+- Installer names and cache directories taken from release metadata are
+  validated before they are used, and a cached installer must resolve inside
+  the update cache.
+- Only HTTPS GitHub asset URLs are accepted, for the installer and for its
+  checksum file alike. Release metadata that points at a non-GitHub asset host
+  is rejected.
+- When signature verification is enabled, a checksum manifest is paired only
+  with its own signature, so an unrelated `.sig` asset is never attached to it.
+  Unsigned releases still verify against the GitHub SHA-256.
+- An automatic install now requires the download to have been verified in the
+  running process. Restored size and timestamp are no longer enough, and bytes
+  swapped after verification are refused.
+- A failed automatic install is recorded and disarms further automatic
+  attempts, so a broken release cannot be retried on every launch. A new
+  explicit download grants one fresh automatic attempt.
+- The update helper aborts while Clipper is still running, checks the
+  installer exit code, and no longer relaunches the old app after a failed or
+  partial install.
+- Web UI: analysis and export jobs re-resolve every path against
+  `CLIPPER_ROOTS` immediately before opening it and drop entries that now
+  resolve outside, including a folder swapped after it was scanned. Rejected
+  paths are left out of job results. Analysis jobs are serialized so
+  two never share the model runtime, and a queued job stays cancellable.
+- Export output is written to private same-directory temp files and published
+  without replacing an existing file, so concurrent jobs keep both files
+  instead of overwriting each other. Cancelling stops the child process,
+  removes partial output, and is reported as a cancel rather than an encoder
+  failure.
+
+### Changed
+
+- Audio analysis streams and memory-maps PCM WAV input; RMS, pitch,
+  resampling, and YAMNet scoring run over bounded chunks instead of holding an
+  entire multi-hour recording in memory.
+- The scan queue caps only completed history. Running, queued, and retryable
+  failed jobs are never evicted, and seen fingerprints are stored in full so a
+  folder with thousands of files is not rescanned after a restart.
+- A queue job whose result could not be saved to the Library is no longer
+  reported as Done and its files are not marked seen, so a watch folder does
+  not silently drop footage that was never recorded.
+- Opening the Queue window no longer leaves a stale reference behind when it
+  is closed by its Close button or titlebar.
+- A malformed queue file raises a clear error instead of being silently
+  rewritten.
+- A rescan inherits keep/reject, notes, tags, and export history from the
+  newest previous record of each clip, so footage reviewed in separate scans
+  is not lost.
+- Model cache keys follow the actual backend route, so a bundled model and an
+  Ollama model with the same name no longer share a cache.
+- Packaging verifies the bundled FFmpeg pair against the pins in
+  `packaging/FFMPEG_SOURCE_MANIFEST.txt` before the build and copies only the
+  verified files, and the staged Whisper model is pinned by size and SHA-256
+  per file.
+- Setup and uninstall now stop before changing anything if Clipper is still
+  running and could not be closed.
+
+### Fixed
+
+- An AI director failure is recorded as a file error instead of an empty
+  "no clips" success. A genuinely empty result stays a warning, and cancel or
+  out-of-VRAM errors are never swallowed.
+- HUD and story review spread their windows across the recording, so a
+  verified late event is kept inside the shortened cut instead of being missed
+  because the recording is long. Malformed HUD timestamps are repaired instead
+  of reaching clip evidence.
+
 ## [0.9.4] - 2026-11-30
 
 Multi-file scans with Audio ears no longer stop on the second file, and

@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import io
 import json
+import urllib.error
+import urllib.request
+import zipfile
 from dataclasses import replace
 from pathlib import Path
 
@@ -322,3 +327,427 @@ def test_openai_chat_sends_the_server_api_key(tmp_path: Path, monkeypatch) -> No
     )
     openai_chat(server, "hi")
     assert captured["auth"] == "Bearer secret-key"
+
+
+class _StubResponse:
+    """A read()-able urlopen response with headers and an HTTP status."""
+
+    def __init__(
+        self,
+        body: bytes,
+        *,
+        status: int = 200,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        self._body = body
+        self.status = status
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunk, self._body = self._body, b""
+            return chunk
+        chunk, self._body = self._body[:size], self._body[size:]
+        return chunk
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _stub_download(monkeypatch, handler):
+    """Route _download's urlopen through *handler* and silence retry sleeps."""
+
+    def fake_urlopen(request, timeout=0):
+        return handler(request)
+
+    monkeypatch.setattr(llama_runtime.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(llama_runtime.time, "sleep", lambda _seconds: None)
+
+
+def test_download_promotes_a_completed_part_without_network(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"runtime-archive-bytes"
+    target = tmp_path / "llama-cuda.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(payload)
+
+    def fail(_request):
+        raise AssertionError("a validated .part must not hit the network")
+
+    _stub_download(monkeypatch, fail)
+    result = llama_runtime._download(
+        "https://example.test/llama-cuda.zip",
+        target,
+        expected_sha256=_sha(payload).upper(),
+        expected_size=len(payload),
+    )
+    assert result == target
+    assert target.read_bytes() == payload
+    assert not partial.exists()
+
+
+def test_download_promotes_a_completed_part_validated_by_size_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"size-only-runtime"
+    target = tmp_path / "size-only.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(payload)
+
+    def fail(_request):
+        raise AssertionError("a validated .part must not hit the network")
+
+    _stub_download(monkeypatch, fail)
+    result = llama_runtime._download(
+        "https://example.test/size-only.zip",
+        target,
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+    assert not partial.exists()
+
+
+def test_download_rejects_corrupt_complete_part_and_starts_over(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"a" * 32
+    target = tmp_path / "cudart.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(b"b" * 32)  # exact size, wrong bytes
+    requests: list[urllib.request.Request] = []
+
+    def handler(request):
+        requests.append(request)
+        return _StubResponse(b"a" * 32, headers={"Content-Length": "32"})
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/cudart.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result == target
+    assert target.read_bytes() == payload
+    # The stale prefix was discarded before requesting any bytes range.
+    assert "Range" not in requests[0].headers
+
+
+def test_download_discards_oversized_part_and_restarts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"z" * 16
+    target = tmp_path / "oversized.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(b"z" * 64)
+    seen: list[str] = []
+
+    def handler(request):
+        seen.append(request.headers.get("Range", ""))
+        return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/oversized.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+    assert seen == [""]
+
+
+def test_download_resumes_a_short_part_with_a_range_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"0123456789abcdef"
+    target = tmp_path / "resume.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(payload[:6])
+    ranges: list[str] = []
+
+    def handler(request):
+        ranges.append(request.headers.get("Range", ""))
+        start = 0
+        header = request.headers.get("Range")
+        if header:
+            start = int(header.split("=")[1].rstrip("-"))
+        return _StubResponse(
+            payload[start:],
+            status=206 if start else 200,
+            headers={"Content-Length": str(len(payload) - start)},
+        )
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/resume.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+    assert ranges == ["bytes=6-"]
+
+
+def test_download_retries_from_zero_after_http_416_range_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"fresh-download"
+    target = tmp_path / "stale.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(b"x" * 5)
+    ranges: list[str] = []
+
+    def handler(request):
+        ranges.append(request.headers.get("Range", ""))
+        if request.headers.get("Range"):
+            raise urllib.error.HTTPError(
+                request.full_url, 416, "Range Not Satisfiable", {}, io.BytesIO()
+            )
+        return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/stale.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+    assert ranges == ["bytes=5-", ""]
+
+
+def test_download_recovers_from_a_server_that_ignores_the_range(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"whole-file-again"
+    target = tmp_path / "ignore-range.zip"
+    partial = target.with_suffix(target.suffix + ".part")
+    partial.write_bytes(payload[:4])
+
+    def handler(request):
+        # Status 200 even though a range was requested: resend everything.
+        return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/ignore-range.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+
+
+def test_download_keeps_partial_when_cancelled_for_a_later_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"0123456789"
+    target = tmp_path / "cancelled.zip"
+    checks = {"count": 0}
+
+    def cancelled() -> bool:
+        checks["count"] += 1
+        return checks["count"] > 1
+
+    def handler(request):
+        return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
+
+    _stub_download(monkeypatch, handler)
+    with pytest.raises(RuntimeError, match="cancelled"):
+        llama_runtime._download(
+            "https://example.test/cancelled.zip",
+            target,
+            expected_size=len(payload),
+            cancelled=cancelled,
+        )
+    partial = target.with_suffix(target.suffix + ".part")
+    assert partial.is_file() and partial.stat().st_size > 0
+    assert not target.exists()
+
+
+def test_download_retries_a_complete_part_with_a_bad_hash_then_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = b"good-payload"
+    target = tmp_path / "flaky.zip"
+    calls = {"count": 0}
+
+    def handler(request):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return _StubResponse(b"bad-payload!")
+        return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
+
+    _stub_download(monkeypatch, handler)
+    result = llama_runtime._download(
+        "https://example.test/flaky.zip",
+        target,
+        expected_sha256=_sha(payload),
+        expected_size=len(payload),
+    )
+    assert result.read_bytes() == payload
+    assert calls["count"] == 2
+
+
+def _zip_bytes(entries: dict[str, bytes]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as bundle:
+        for name, data in entries.items():
+            bundle.writestr(name, data)
+    return buffer.getvalue()
+
+
+def _prepare_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archives: dict[str, bytes]
+) -> tuple[Path, list[str]]:
+    """Point install_runtime at a fake runtime root and stub RUNTIME_FILES."""
+
+    root = tmp_path / "ai-runtime" / "llama-test"
+    monkeypatch.setattr(llama_runtime, "runtime_ready", lambda: False)
+    monkeypatch.setattr(llama_runtime, "runtime_root", lambda: root)
+    monkeypatch.setattr(
+        llama_runtime, "runtime_server", lambda: root / "llama-server.exe"
+    )
+    monkeypatch.setattr(llama_runtime, "_stage_runtime_dlls", lambda _root: None)
+    fetched: list[str] = []
+
+    files = []
+    for name, payload in archives.items():
+        files.append(
+            llama_runtime.RuntimeFile(
+                name=name,
+                url=f"https://example.test/{name}",
+                sha256=_sha(payload),
+                size=len(payload),
+            )
+        )
+    monkeypatch.setattr(llama_runtime, "RUNTIME_FILES", tuple(files))
+
+    def fake_download(url, target, **kwargs):
+        fetched.append(str(target))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(archives[Path(url).name])
+        return target
+
+    monkeypatch.setattr(llama_runtime, "_download", fake_download)
+    return root, fetched
+
+
+def test_install_runtime_stages_on_the_destination_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archives = {
+        "llama-cuda.zip": _zip_bytes(
+            {
+                "build/llama-server.exe": b"server",
+                "build/ggml.dll": b"ggml",
+            }
+        ),
+        "cudart.zip": _zip_bytes({"cudart/cudart64_12.dll": b"cudart"}),
+    }
+    root, fetched = _prepare_install(tmp_path, monkeypatch, archives)
+    server = llama_runtime.install_runtime()
+
+    assert server == root / "llama-server.exe"
+    assert (root / "llama-server.exe").read_bytes() == b"server"
+    assert (root / "ggml.dll").read_bytes() == b"ggml"
+    assert (root / "cudart64_12.dll").read_bytes() == b"cudart"
+    assert (root / ".ready").read_text(encoding="utf-8") == "ok"
+    # Archives were fetched onto the destination volume, not the system temp.
+    for path in fetched:
+        Path(path).resolve().relative_to(root.parent.resolve())
+    # Our staging directory is gone and the runtime root is intact.
+    assert not any(
+        entry.name.startswith(".llama-test-stage-")
+        for entry in root.parent.iterdir()
+    )
+
+
+def test_install_runtime_keeps_a_runtime_finished_by_a_parallel_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archive = _zip_bytes({"build/llama-server.exe": b"mine"})
+    root, _ = _prepare_install(tmp_path, monkeypatch, {"llama-cuda.zip": archive})
+    root.mkdir(parents=True)
+    monkeypatch.setattr(
+        llama_runtime,
+        "runtime_ready",
+        lambda: (root / ".ready").is_file()
+        and (root / "llama-server.exe").is_file(),
+    )
+
+    def racing_download(url, target, **kwargs):
+        # Simulate a second install finishing while this one downloads.
+        (root / "llama-server.exe").write_bytes(b"theirs")
+        (root / ".ready").write_text("ok", encoding="utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(archive)
+        return target
+
+    monkeypatch.setattr(llama_runtime, "_download", racing_download)
+    server = llama_runtime.install_runtime()
+    assert server == root / "llama-server.exe"
+    assert server.read_bytes() == b"theirs"
+    assert not any(
+        entry.name.startswith(".llama-test-stage-")
+        for entry in root.parent.iterdir()
+    )
+
+
+def test_install_runtime_failure_preserves_the_existing_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, _ = _prepare_install(
+        tmp_path,
+        monkeypatch,
+        {"llama-cuda.zip": _zip_bytes({"bin/llama-server.exe": b"new"})},
+    )
+    # Pretend a working runtime is already installed but its marker was lost.
+    root.mkdir(parents=True)
+    (root / "llama-server.exe").write_bytes(b"old")
+    (root / "keep.dll").write_bytes(b"keep")
+
+    def failing_download(url, target, **kwargs):
+        raise RuntimeError("network down")
+
+    monkeypatch.setattr(llama_runtime, "_download", failing_download)
+    with pytest.raises(RuntimeError, match="network down"):
+        llama_runtime.install_runtime()
+
+    assert (root / "llama-server.exe").read_bytes() == b"old"
+    assert (root / "keep.dll").read_bytes() == b"keep"
+    assert not (root / ".ready").exists()
+
+
+def test_install_runtime_rejects_zip_path_traversal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    evil = _zip_bytes({"../escape.txt": b"nope", "bin/llama-server.exe": b"server"})
+    root, _ = _prepare_install(tmp_path, monkeypatch, {"llama-cuda.zip": evil})
+    with pytest.raises(RuntimeError, match="unsafe path"):
+        llama_runtime.install_runtime()
+    assert not (tmp_path / "ai-runtime" / "escape.txt").exists()
+    assert not (root / ".ready").exists()
+
+
+def test_install_runtime_without_a_server_leaves_no_ready_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    archives = {"llama-cuda.zip": _zip_bytes({"other/file.txt": b"x"})}
+    root, _ = _prepare_install(tmp_path, monkeypatch, archives)
+    with pytest.raises(RuntimeError, match="llama-server.exe"):
+        llama_runtime.install_runtime()
+    assert not (root / ".ready").exists()
+    assert not any(
+        entry.name.startswith(".llama-test-stage-")
+        for entry in root.parent.iterdir()
+    )

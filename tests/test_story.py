@@ -81,7 +81,7 @@ def test_director_reviews_every_window_of_the_full_clip(
     monkeypatch.setattr(story, "window_signal", lambda *args, **kwargs: None)
     monkeypatch.setattr(story, "_segments_from_windows", lambda *args, **kwargs: [])
 
-    def review(_video, window, _model, _bins, _game):
+    def review(_video, window, _model, _bins, _game, _runtime=None):
         reviewed.append((window.start, window.end))
         return {
             "interesting": False,
@@ -901,3 +901,494 @@ def test_refine_placeholders_are_discarded() -> None:
     assert _clean_model_text("one short sentence") == ""
     assert _clean_model_text("The concrete proof or the contradiction.") == ""
     assert _clean_model_text("Real proof from the HUD") == "Real proof from the HUD"
+
+
+def _stub_director(monkeypatch: pytest.MonkeyPatch) -> None:
+    from clipper.gpu import GpuMemory
+
+    monkeypatch.setattr(
+        story,
+        "query_nvidia_memory",
+        lambda: GpuMemory(
+            index=0,
+            name="RTX 4090",
+            uuid="GPU-0",
+            total_mb=24564,
+            used_mb=4096,
+            free_mb=20468,
+        ),
+    )
+    monkeypatch.setattr(story, "configure_runtime", lambda *args, **kwargs: "ollama")
+    monkeypatch.setattr(story, "stop_runtime", lambda: None)
+    monkeypatch.setattr(story, "model_available", lambda _model: True)
+    monkeypatch.setattr(story, "transcribe_audio", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        story,
+        "analyze_signals",
+        lambda *args, **kwargs: types.SimpleNamespace(
+            acoustic=types.SimpleNamespace(yamnet=True)
+        ),
+    )
+    monkeypatch.setattr(story, "tag_transcript", lambda *args, **kwargs: None)
+    monkeypatch.setattr(story, "window_signal", lambda *args, **kwargs: None)
+
+
+def test_total_vision_failure_raises_instead_of_empty_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.detect.ai import AIError
+
+    _stub_director(monkeypatch)
+    monkeypatch.setattr(story, "_segments_from_windows", lambda *args, **kwargs: [])
+
+    def broken(*_args, **_kwargs):
+        raise AIError("Local vision request timed out")
+
+    monkeypatch.setattr(story, "_review_window", broken)
+    with pytest.raises(AIError, match="Local vision request timed out"):
+        story.direct_clip(
+            tmp_path / "clip.mp4",
+            60.0,
+            DetectionSettings(ai=True, ai_mode="director"),
+            None,
+            None,
+            None,
+        )
+
+
+def test_partial_vision_failure_keeps_the_surviving_reviews(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_director(monkeypatch)
+    monkeypatch.setattr(story, "_segments_from_windows", lambda *args, **kwargs: [])
+
+    def review(_video, window, _model, _bins, _game, _runtime=None):
+        if window.start < 20:
+            raise story.FFmpegError("contact sheet failed")
+        return {
+            "interesting": False,
+            "score": 0.0,
+            "kind": "filler",
+            "summary": "",
+            "evidence": "",
+        }
+
+    monkeypatch.setattr(story, "_review_window", review)
+    clips, warnings = story.direct_clip(
+        tmp_path / "clip.mp4",
+        60.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        None,
+        None,
+        None,
+    )
+    assert clips == []
+    assert any(
+        "skipped" in item and "contact sheet failed" in item for item in warnings
+    )
+    assert any("no story beats" in item for item in warnings)
+
+
+def test_valid_filler_reviews_stay_a_genuine_no_highlights_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_director(monkeypatch)
+    monkeypatch.setattr(story, "_segments_from_windows", lambda *args, **kwargs: [])
+    monkeypatch.setattr(
+        story,
+        "_review_window",
+        lambda *_args, **_kwargs: {
+            "interesting": False,
+            "score": 0.0,
+            "kind": "filler",
+            "summary": "",
+            "evidence": "",
+        },
+    )
+    clips, warnings = story.direct_clip(
+        tmp_path / "clip.mp4",
+        60.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        None,
+        None,
+        None,
+    )
+    assert clips == []
+    assert any("no story beats" in item for item in warnings)
+    assert not any("unreadable" in item for item in warnings)
+
+
+def test_vram_error_during_review_stops_the_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.gpu import VramError
+
+    _stub_director(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise VramError("card is full")
+
+    monkeypatch.setattr(story, "_review_window", broken)
+    with pytest.raises(VramError, match="card is full"):
+        story.direct_clip(
+            tmp_path / "clip.mp4",
+            60.0,
+            DetectionSettings(ai=True, ai_mode="director"),
+            None,
+            None,
+            None,
+        )
+
+
+def test_cancellation_during_review_is_never_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.config import Cancelled
+
+    _stub_director(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise Cancelled("cancelled")
+
+    monkeypatch.setattr(story, "_review_window", broken)
+    with pytest.raises(Cancelled):
+        story.direct_clip(
+            tmp_path / "clip.mp4",
+            60.0,
+            DetectionSettings(ai=True, ai_mode="director"),
+            None,
+            None,
+            None,
+        )
+
+
+def test_late_hud_event_survives_the_gameplay_thirty_second_cap() -> None:
+    windows = [
+        make_window(0, 30, "round", 0.8, "Early round banner"),
+        make_window(30, 60, "round", 0.95, "Late round banner"),
+        make_window(60, 90, "round", 0.8, "Next round"),
+    ]
+
+    def reader(_start: float, _end: float) -> HudReading:
+        return HudReading(lines=[HudLine(88.0, "WON")], available=True)
+
+    clips = _segments_from_windows(
+        windows,
+        [],
+        120.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        hud_reader=reader,
+    )
+    assert len(clips) == 1
+    clip = clips[0]
+    assert clip.start <= 88.0 <= clip.end
+    assert clip.duration <= 30.01
+    assert clip.start <= clip.peak <= clip.end
+    assert abs(clip.peak - 88.0) <= 1.0
+
+
+def test_gameplay_peak_is_clamped_inside_the_final_span() -> None:
+    windows = [make_window(100, 130, "clutch", 0.9, "killfeed shows three kills")]
+
+    def reader(_start: float, _end: float) -> HudReading:
+        return HudReading(lines=[HudLine(129.5, "ACE")], available=True)
+
+    clips = _segments_from_windows(
+        windows,
+        [],
+        130.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        hud_reader=reader,
+    )
+    assert len(clips) == 1
+    clip = clips[0]
+    assert 0.0 <= clip.start <= clip.peak <= clip.end <= 130.0
+    assert clip.duration <= 30.01
+
+
+def test_out_of_range_and_malformed_hud_timestamps_are_repaired() -> None:
+    from clipper.detect.story import _evidence_times
+
+    times = _evidence_times(
+        [
+            HudLine(float("nan"), "WON"),
+            HudLine(-40.0, "WON"),
+            HudLine(1e9, "WON"),
+            HudLine("not-a-time", "WON"),  # type: ignore[arg-type]
+        ],
+        0.0,
+        90.0,
+    )
+    assert times == [0.0, 90.0]
+
+    windows = [
+        make_window(0, 30, "round", 0.8, "Round banner"),
+        make_window(30, 60, "round", 0.95, "Round banner"),
+        make_window(60, 90, "round", 0.8, "Round banner"),
+    ]
+
+    def reader(_start: float, _end: float) -> HudReading:
+        return HudReading(
+            lines=[HudLine(float("nan"), "WON"), HudLine(1e9, "WON")],
+            available=True,
+        )
+
+    clips = _segments_from_windows(
+        windows,
+        [],
+        90.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        hud_reader=reader,
+    )
+    assert len(clips) == 1
+    clip = clips[0]
+    assert 0.0 <= clip.start <= clip.peak <= clip.end <= 90.0
+    assert clip.duration <= 30.01
+
+
+def test_review_window_cap_samples_the_whole_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_director(monkeypatch)
+    monkeypatch.setattr(story, "_segments_from_windows", lambda *args, **kwargs: [])
+    reviewed: list[tuple[float, float]] = []
+
+    def review(_video, window, _model, _bins, _game, _runtime=None):
+        reviewed.append((window.start, window.end))
+        return {
+            "interesting": False,
+            "score": 0.0,
+            "kind": "filler",
+            "summary": "",
+            "evidence": "",
+        }
+
+    monkeypatch.setattr(story, "_review_window", review)
+    clips, warnings = story.direct_clip(
+        tmp_path / "clip.mp4",
+        1200.0,
+        DetectionSettings(ai=True, ai_mode="director", ai_max_candidates=5),
+        None,
+        None,
+        None,
+    )
+    assert clips == []
+    assert len(reviewed) == 5
+    assert reviewed[0][0] == pytest.approx(0.0)
+    assert reviewed[-1][1] == pytest.approx(1200.0)
+    assert any("ai_max_candidates" in item for item in warnings)
+
+
+def test_review_window_selection_is_stable_and_keeps_defaults() -> None:
+    windows = [(float(index), float(index + 15)) for index in range(0, 90)]
+    assert story._select_review_windows(windows, 0) == windows
+    assert story._select_review_windows(windows, len(windows) + 1) == windows
+    picked = story._select_review_windows(windows, 3)
+    assert len(picked) == 3
+    assert picked[0] == windows[0]
+    assert picked[-1] == windows[-1]
+    assert story._select_review_windows(windows, 1) == [windows[len(windows) // 2]]
+
+
+def test_merge_gap_setting_joins_nearby_gameplay_clips() -> None:
+    windows = [
+        make_window(
+            0, 15, "clutch", 0.9, "first fight", "killfeed shows three kills"
+        ),
+        make_window(
+            25, 40, "clutch", 0.9, "second fight", "killfeed shows three kills"
+        ),
+    ]
+    tight = _segments_from_windows(
+        windows,
+        [],
+        60,
+        DetectionSettings(ai=True, ai_mode="director", merge_gap=1.0),
+    )
+    wide = _segments_from_windows(
+        windows,
+        [],
+        60,
+        DetectionSettings(ai=True, ai_mode="director", merge_gap=15.0),
+    )
+    assert len(tight) == 2
+    assert len(wide) == 1
+
+
+def test_cache_key_follows_the_actual_server_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.detect import ai
+
+    monkeypatch.setattr(story, "_cache_dir", lambda: tmp_path)
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "server:local-vision")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:1234")
+
+    first = story._cache_key(video, "refine:0.00-15.00:valorant", "server:local-vision")
+    again = story._cache_key(video, "window:0.00-15.00:valorant", "server:local-vision")
+    repeat = story._cache_key(
+        video, "refine:0.00-15.00:valorant", "server:local-vision"
+    )
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:9999")
+    other = story._cache_key(video, "refine:0.00-15.00:valorant", "server:local-vision")
+
+    assert first == repeat
+    assert first != other
+    assert again != other
+    for key in (first, again, other):
+        assert key.suffix == ".json"
+        assert "127.0.0.1" not in key.name
+        assert "1234" not in key.name
+        assert "9999" not in key.name
+
+
+def test_overlapping_windows_keep_a_late_event_inside_the_cap() -> None:
+    windows = [
+        make_window(0, 15, "round", 0.7, "mid round"),
+        make_window(10, 25, "round", 0.8, "mid round"),
+        make_window(20, 35, "round", 0.95, "round ends late"),
+    ]
+
+    def reader(_start: float, _end: float) -> HudReading:
+        return HudReading(lines=[HudLine(34.0, "WON")], available=True)
+
+    clips = _segments_from_windows(
+        windows,
+        [],
+        35.0,
+        DetectionSettings(ai=True, ai_mode="director"),
+        hud_reader=reader,
+    )
+    assert len(clips) == 1
+    clip = clips[0]
+    assert clip.start <= 34.0 <= clip.end
+    assert clip.duration <= 30.01
+    assert clip.start <= clip.peak <= clip.end
+    assert "WON" in clip.reason
+
+
+def test_total_ffmpeg_failure_also_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.detect.ai import AIError
+
+    _stub_director(monkeypatch)
+
+    def broken(*_args, **_kwargs):
+        raise story.FFmpegError("ffmpeg exited with code 1")
+
+    monkeypatch.setattr(story, "_review_window", broken)
+    with pytest.raises(AIError, match="ffmpeg exited with code 1"):
+        story.direct_clip(
+            tmp_path / "clip.mp4",
+            60.0,
+            DetectionSettings(ai=True, ai_mode="director"),
+            None,
+            None,
+            None,
+        )
+
+
+def test_cache_keys_separate_ollama_from_the_bundled_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from clipper.detect import ai
+
+    monkeypatch.setattr(story, "_cache_dir", lambda: tmp_path)
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"video")
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "")
+
+    bundled = story._cache_key(video, "window:0-15", "lfm3-omni-2b", "llamacpp")
+    ollama = story._cache_key(video, "window:0-15", "lfm3-omni-2b", "ollama")
+    repeat = story._cache_key(video, "window:0-15", "lfm3-omni-2b", "llamacpp")
+    assert bundled == repeat
+    assert bundled != ollama
+
+
+def test_malformed_hud_times_never_reach_the_clip_evidence() -> None:
+    from clipper.detect.story import _clip_evidence
+
+    window = make_window(0, 15, "round", 0.9, "round ends")
+    payload = _clip_evidence(
+        window,
+        "round",
+        [window],
+        [],
+        [],
+        [HudLine(float("nan"), "WON"), HudLine(9.0, "WON")],
+        None,
+        window.signals,
+        DetectionSettings(ai=True, ai_mode="director"),
+    )
+    assert [item["time"] for item in payload["hud"]] == [9.0]
+
+
+def test_two_hour_source_keeps_default_window_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Default ai_max_candidates must not sample away hours of a long source."""
+
+    duration = 7200.0
+    _stub_director(monkeypatch)
+    reviewed: list[tuple[float, float]] = []
+
+    def review(_video, window, _model, _bins, _game, _runtime=None):
+        reviewed.append((window.start, window.end))
+        return {
+            "interesting": True,
+            "score": 0.9,
+            "kind": "round",
+            "summary": "round ends",
+            "evidence": "WON banner is visible",
+        }
+
+    monkeypatch.setattr(story, "_review_window", review)
+
+    def read_hud_window(
+        _video: Path, start: float, end: float, _bins: object
+    ) -> HudReading:
+        # Only the window that actually contains the late banner verifies it.
+        lines = [HudLine(7100.0, "WON")] if start <= 7100.0 <= end else []
+        return HudReading(lines=lines, available=True)
+
+    monkeypatch.setattr(story, "read_hud", read_hud_window)
+    monkeypatch.setattr(story, "_refine_clip", lambda _video, clip, *a, **k: clip)
+
+    settings = DetectionSettings(ai=True, ai_mode="director")
+    assert settings.ai_max_candidates == 60
+    clips, _warnings = story.direct_clip(
+        tmp_path / "clip.mp4",
+        duration,
+        settings,
+        None,
+        None,
+        None,
+    )
+
+    # The previous adaptive window size is preserved for long sources: no
+    # artificial MAX_SEGMENT_SECONDS shrink of the review window.
+    assert story._window_size(duration) == pytest.approx(240.0)
+
+    assert 0 < len(reviewed) <= settings.ai_max_candidates
+    assert reviewed[0][0] == pytest.approx(0.0)
+    assert reviewed[-1][1] == pytest.approx(duration)
+    # Continuous overlapping coverage: the next window starts before the
+    # previous one ends, so no part of the timeline goes unreviewed.
+    for (_, previous_end), (next_start, _) in zip(reviewed, reviewed[1:]):
+        assert next_start < previous_end
+    covered = sum(end - start for start, end in reviewed)
+    assert covered > duration  # overlaps prove no gap, not just endpoints
+    # Every point of the source sits inside at least one reviewed window.
+    for probe in (0.0, 1.0, duration / 4, duration / 2, 7100.0, duration):
+        assert any(start <= probe <= end for start, end in reviewed), probe
+
+    # Late evidence still survives, anchored inside the emitted 30-second cap.
+    assert len(clips) == 1
+    clip = clips[0]
+    assert clip.duration <= 30.01
+    assert clip.start <= 7100.0 <= clip.end
+    assert clip.start <= clip.peak <= clip.end

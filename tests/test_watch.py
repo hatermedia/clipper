@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import time
 from datetime import datetime, timedelta, timezone
@@ -7,9 +8,13 @@ from pathlib import Path
 
 import pytest
 
+import clipper.watch as watch_module
 from clipper.watch import (
+    CANCELLED,
     DONE,
     FAILED,
+    MAX_JOBS,
+    MAX_SEEN,
     QUEUED,
     RUNNING,
     ScanWorkflow,
@@ -222,6 +227,220 @@ def test_corrupt_workflow_is_backed_up(tmp_path: Path) -> None:
     with pytest.raises(WorkflowError):
         ScanWorkflow(path)
     assert list(tmp_path.glob("workflow.json.corrupt-*"))
+
+
+def test_queue_burst_keeps_every_active_job(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.json"
+    workflow = ScanWorkflow(path, auto_save=False)
+    workflow.add_folder(tmp_path, baseline=False)
+    queued_ids = []
+    for index in range(MAX_JOBS + 30):
+        job = workflow.enqueue_path(touch(tmp_path / f"burst-{index}.mp4"))
+        assert job is not None
+        queued_ids.append(job.id)
+
+    assert workflow.pending_count() == MAX_JOBS + 30
+    assert len(workflow.jobs) == MAX_JOBS + 30
+    workflow.save()
+
+    restored = ScanWorkflow(path)
+    assert restored.pending_count() == MAX_JOBS + 30
+    assert {job.id for job in restored.jobs} == set(queued_ids)
+    # Every file was marked seen when it was queued, so a restart must not
+    # rediscover the unchanged recordings.
+    assert restored.discover(settle=0) == []
+
+
+def test_history_cap_keeps_active_retryable_and_recent_completed_jobs(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "workflow.json"
+    workflow = ScanWorkflow(path, auto_save=False)
+    pending = workflow.enqueue_path(touch(tmp_path / "pending.mp4"))
+    running = workflow.enqueue_path(touch(tmp_path / "running.mp4"))
+    workflow.mark_running(running.id)
+    failed = workflow.enqueue_path(touch(tmp_path / "failed.mp4"))
+    workflow.mark_running(failed.id)
+    workflow.fail(failed.id, "ffmpeg failed")
+
+    done_ids = []
+    for index in range(MAX_JOBS + 40):
+        job = workflow.enqueue_path(touch(tmp_path / f"done-{index}.mp4"))
+        workflow.mark_running(job.id)
+        workflow.finish(job.id, scan_id="scan_1", clips=1)
+        done_ids.append(job.id)
+    cancelled = workflow.enqueue_path(touch(tmp_path / "cancelled.mp4"))
+    workflow.cancel(cancelled.id)
+
+    assert len(workflow.jobs) == MAX_JOBS
+    assert workflow.job(pending.id).status == QUEUED
+    assert workflow.job(running.id).status == RUNNING
+    assert workflow.job(failed.id).status == FAILED
+    assert workflow.job(cancelled.id).status == CANCELLED
+    assert workflow.job(done_ids[0]) is None
+    assert workflow.job(done_ids[-1]).status == DONE
+
+    workflow.save()
+    restored = ScanWorkflow(path)
+    assert len(restored.jobs) == MAX_JOBS
+    for job_id in (pending.id, running.id, failed.id, cancelled.id, done_ids[-1]):
+        assert restored.job(job_id) is not None
+    assert restored.job(done_ids[0]) is None
+
+
+def test_large_seen_map_survives_restart_without_rediscovery(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.json"
+    workflow = ScanWorkflow(path, auto_save=False)
+    workflow.add_folder(tmp_path, baseline=False)
+    video = touch(tmp_path / "old-recording.mp4")
+    workflow.mark_seen([video])
+    # The real recording is the oldest seen entry, followed by a baseline that
+    # is larger than MAX_SEEN. The old save-time cap dropped the oldest entries
+    # and rediscovered the recording after a restart.
+    for index in range(MAX_SEEN + 250):
+        workflow.seen[f"C:\\synthetic\\clip-{index}.mp4"] = f"{index}:{index + 1}"
+    workflow.save()
+
+    restored = ScanWorkflow(path)
+    assert len(restored.seen) == MAX_SEEN + 251
+    assert "C:\\synthetic\\clip-0.mp4" in restored.seen
+    assert restored.discover(settle=0) == []
+
+
+def _job_payload(tmp_path: Path) -> dict[str, object]:
+    return {
+        "id": "job_bad",
+        "path": str(tmp_path / "clip.mp4"),
+        "recursive": False,
+        "status": "queued",
+        "created_at": "",
+        "started_at": "",
+        "finished_at": "",
+        "progress": 0.0,
+        "message": "",
+        "scan_id": "",
+        "error": "",
+        "attempts": 0,
+        "clips": 0,
+        "manual": True,
+    }
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("progress", "not-a-number"),
+        ("progress", float("nan")),
+        ("progress", {"bad": 1}),
+        ("attempts", "twice"),
+        ("attempts", 1.5),
+        ("clips", [2]),
+        ("status", 3),
+        ("recursive", "false"),
+        ("manual", "false"),
+        ("created_at", 123),
+        ("id", []),
+        ("path", {"bad": 1}),
+    ],
+)
+def test_malformed_job_fields_raise_and_leave_original_untouched(
+    tmp_path: Path, field: str, value: object
+) -> None:
+    path = tmp_path / "workflow.json"
+    job = _job_payload(tmp_path)
+    job[field] = value
+    path.write_text(
+        json.dumps(
+            {"schema": 1, "folders": [], "jobs": [job], "seen": {}},
+            allow_nan=True,
+        ),
+        encoding="utf-8",
+    )
+    original = path.read_bytes()
+    with pytest.raises(WorkflowError) as excinfo:
+        ScanWorkflow(path)
+    assert field in str(excinfo.value)
+    assert path.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"schema": "1"},
+        {"schema": 99},
+        {"folders": "nope"},
+        {"jobs": {}},
+        {"seen": []},
+        {"paused": "yes"},
+        {"idle_only": 0},
+    ],
+)
+def test_malformed_top_level_fields_raise(
+    tmp_path: Path, payload: dict[str, object]
+) -> None:
+    path = tmp_path / "workflow.json"
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    original = path.read_bytes()
+    with pytest.raises(WorkflowError):
+        ScanWorkflow(path)
+    assert path.read_bytes() == original
+
+
+def test_legacy_job_fields_default_and_unknown_status_recovers(tmp_path: Path) -> None:
+    path = tmp_path / "workflow.json"
+    video = touch(tmp_path / "clip.mp4")
+    path.write_text(
+        json.dumps(
+            {
+                "jobs": [
+                    {"id": "job_legacy", "path": str(video)},
+                    {
+                        "id": "job_unknown",
+                        "path": str(video),
+                        "status": "paused",
+                        "progress": 5,
+                        "attempts": "2",
+                        "clips": 3.0,
+                    },
+                ],
+                "seen": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    workflow = ScanWorkflow(path)
+    legacy = workflow.job("job_legacy")
+    assert legacy.status == QUEUED
+    assert legacy.progress == 0.0
+    assert legacy.attempts == 0
+    assert legacy.clips == 0
+    assert legacy.manual is False
+
+    unknown = workflow.job("job_unknown")
+    assert unknown.status == FAILED
+    assert unknown.progress == 1.0
+    assert unknown.attempts == 2
+    assert unknown.clips == 3
+
+
+def test_save_skips_unchanged_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "workflow.json"
+    workflow = ScanWorkflow(path, auto_save=False)
+    workflow.save()
+
+    writes: list[object] = []
+    original_write = watch_module._atomic_write
+
+    def record(*args: object, **kwargs: object) -> None:
+        writes.append(args)
+        original_write(*args, **kwargs)
+
+    monkeypatch.setattr(watch_module, "_atomic_write", record)
+    workflow.save()
+    assert writes == []
 
 
 def test_idle_helpers_do_not_raise() -> None:

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGING = ROOT / "packaging"
@@ -31,7 +35,7 @@ def test_installer_upgrades_in_place_and_extracts_fast() -> None:
     assert "InstallDirRegKey HKCU \"Software\\Clipper\" \"InstallDir\"" in nsi
     assert "CurrentVersion\\Uninstall\\Clipper\" \"InstallLocation\"" in nsi
     assert "Function .onInit" in nsi
-    assert "StrCpy $INSTDIR $0" in nsi
+    assert "StrCpy $INSTDIR $R7" in nsi
     assert "SetOverwrite on" in nsi
 
 
@@ -47,6 +51,384 @@ def test_installer_closes_running_app_and_removes_settings() -> None:
     assert "Get-CimInstance Win32_Process" in close_script
     assert "CloseMainWindow" in close_script
     assert "/F /PID" in close_script
+
+
+def _function_body(nsi: str, header: str) -> str:
+    start = nsi.index(header)
+    end = nsi.index("\nFunctionEnd", start)
+    return nsi[start:end]
+
+
+def _macro_body(nsi: str, header: str) -> str:
+    start = nsi.index(header)
+    end = nsi.index("\n!macroend", start)
+    return nsi[start:end]
+
+
+def test_installer_aborts_before_destructive_work_when_close_is_unconfirmed() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
+    close_call = section.index("Call CloseClipper")
+    abort = section.index("Abort", close_call)
+    first_delete = section.index('Delete "$INSTDIR\\Clipper.exe"')
+    first_registry_write = section.index('WriteRegStr HKCU "Software\\Clipper" "InstallDir"')
+    assert close_call < abort < first_delete < first_registry_write
+    # The ownership decision must happen before any Delete/RMDir.
+    assert section.index("Call ResolveOldInstall") < abort
+    assert 'StrCmp $CloseResult "0" close_ok' in section
+
+    uninstall = nsi[nsi.index('Section "Uninstall"') : nsi.rindex("SectionEnd")]
+    un_close = uninstall.index("Call un.CloseClipper")
+    un_abort = uninstall.index("Abort", un_close)
+    for token in (
+        'Delete "$DESKTOP\\Clipper.lnk"',
+        'DeleteRegKey HKCU "Software\\Clipper"',
+        'Delete "$INSTDIR\\Clipper.exe"',
+    ):
+        assert un_close < un_abort < uninstall.index(token), token
+
+
+def test_installer_does_not_extract_close_helper_into_live_install() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    # The helper is staged in $PLUGINSDIR so a failed upgrade never overwrites
+    # a live install, and upgrades from releases without the helper still work.
+    assert 'File /oname=$PLUGINSDIR\\close_clipper.ps1' in nsi
+    assert 'File "desktop-dist\\Clipper\\close_clipper.ps1"' not in nsi
+    macro = _macro_body(nsi, "!macro InvokeCloseHelper")
+    assert "$PLUGINSDIR\\close_clipper.ps1" in macro
+    # The target install is explicit because the helper no longer lives beside
+    # the executable when the installer invokes it.
+    assert '-InstallDir "$OldInstallDir"' in macro
+    for header in ("Function CloseClipper", "Function un.CloseClipper"):
+        body = _function_body(nsi, header)
+        assert 'File /oname=$PLUGINSDIR\\close_clipper.ps1' in body
+        # Never depend on the live install still shipping a helper.
+        assert 'IfFileExists "$INSTDIR\\close_clipper.ps1"' not in body
+        assert "InitPluginsDir" in body
+
+
+def test_installer_distinguishes_absent_install_and_repeated_upgrades() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    resolver = _function_body(nsi, "Function ResolveOldInstall")
+    registry = _macro_body(nsi, "!macro FindRegistrableClipperDir")
+    # A stale primary key must not outrank a real Add/Remove Programs entry.
+    uninstall_key = registry.index(
+        '"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clipper" "InstallLocation"'
+    )
+    primary_key = registry.index('"Software\\Clipper" "InstallDir"')
+    assert uninstall_key < primary_key
+    assert 'StrCpy $R7 $R1' in registry
+    assert 'IfFileExists "$R1\\Clipper.exe" 0' in registry
+    # The registry-confirmed folder is reused rather than a /D request.
+    assert 'StrCpy $INSTDIR $R7' in resolver
+    assert 'StrCpy $OwnedInstallDir "1"' in resolver
+    # No old install: the close helper is never invoked and no Abort occurs.
+    close = _function_body(nsi, "Function CloseClipper")
+    none_label = close.index("close_none:")
+    assert "InvokeCloseHelper" not in close[none_label:]
+    assert 'StrCpy $CloseResult "0"' in close[none_label:]
+
+
+def test_installer_does_not_treat_a_bare_clipper_exe_as_ownership() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    resolver = _function_body(nsi, "Function ResolveOldInstall")
+    # The regression was: any folder with a file named Clipper.exe, including a
+    # /D folder with no registry entry, was marked owned. Bare existence is now
+    # only ever combined with registry proof or Clipper-specific markers.
+    assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 resolve_owned' not in resolver
+    registry = _macro_body(nsi, "!macro FindRegistrableClipperDir")
+    assert 'IfFileExists "$R1\\Clipper.exe" 0' in registry
+    markers = _macro_body(nsi, "!macro CountClipperMarkers")
+    for marker in (
+        "_internal\\clipper\\assets\\game_titles.json",
+        "_internal\\clipper\\__init__.py",
+        "COPYING.GPLv3.txt",
+        "FFMPEG_NOTICE.txt",
+        "close_clipper.ps1",
+    ):
+        assert marker in markers, marker
+    # Legacy folders without registry entries need the exe plus >= 2 markers.
+    assert "IntCmp $R9 2 resolve_proven resolve_done resolve_proven" in resolver
+    truncated = resolver[resolver.index("resolve_markers:") :]
+    assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 resolve_done' in truncated
+    # Stray Uninstall.exe / _internal alone never establish ownership.
+    assert 'IfFileExists "$INSTDIR\\Uninstall.exe"' not in resolver
+
+
+def test_uninstall_refuses_bare_homonym_and_copied_uninstaller_folder() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    verify = _function_body(nsi, "Function un.VerifyOwnedInstallDir")
+    # No early "exe exists => owned" acceptance.
+    assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 un_verify_registry' not in verify
+    assert 'StrCpy $0 "1"' in verify
+    registry = verify.index("!insertmacro FindRegistrableClipperDir unverify")
+    owned = verify.index('StrCpy $0 "1"')
+    assert registry < owned
+    # A registry proof must still point at exactly $INSTDIR.
+    assert 'StrCmp $R7 "$INSTDIR" 0 un_verify_done' in verify
+    # Otherwise the folder must show the exe plus several Clipper markers.
+    assert "IntCmp $R9 2 un_verify_ok un_verify_done un_verify_ok" in verify
+    assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 un_verify_done' in verify
+    # A bare Uninstall.exe is not used as proof anywhere in the uninstaller.
+    assert 'IfFileExists "$INSTDIR\\Uninstall.exe"' not in nsi[
+        nsi.index('Section "Uninstall"') : nsi.rindex("SectionEnd")
+    ]
+
+
+def test_installer_reports_abort_in_silent_mode() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    assert nsi.count("IfSilent +2") >= 2
+    assert "MessageBox MB_OK|MB_ICONSTOP" in nsi
+    # Uninstallers copy themselves to temp, so force a usable error level.
+    assert "SetErrorLevel 2" in nsi
+
+
+def test_installer_deletes_only_clipper_owned_payload() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    assert not re.search(r'RMDir\s+/r\s+"\$INSTDIR"\s*$', nsi, re.IGNORECASE | re.MULTILINE)
+    section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
+    cleanup_start = section.index("StrCmp $OwnedInstallDir \"1\" 0 cleanup_done")
+    cleanup_end = section.index("cleanup_done:")
+    assert cleanup_start < section.index('Delete "$INSTDIR\\Clipper.exe"') < cleanup_end
+    for path in ("_internal", "bin", "licenses"):
+        assert f'RMDir /r "$INSTDIR\\{path}"' in section[cleanup_start:cleanup_end]
+    uninstall = nsi[nsi.index('Section "Uninstall"') : nsi.rindex("SectionEnd")]
+    assert "Call un.VerifyOwnedInstallDir" in uninstall
+    assert 'StrCmp $0 "1" un_owned' in uninstall
+
+
+def test_close_helper_requires_exact_executable_path_identity() -> None:
+    script = _read(PACKAGING / "close_clipper.ps1")
+    # The installer stages this script in a temp folder, so the target cannot
+    # be guessed from $PSScriptRoot; the caller must pass it explicitly.
+    assert "[string]$InstallDir" in script
+    assert "$PSBoundParameters.ContainsKey('InstallDir')" in script
+    assert "Join-Path $installFull 'Clipper.exe'" in script
+    assert "exit 2" in script
+    # Only a readable path that exactly matches the expected executable may be
+    # touched. A no-path process is recorded as unknown, never guessed.
+    assert "Get-CimInstance Win32_Process" in script
+    assert "ExecutablePath" in script
+    assert "-ieq $expectedFull" in script
+    assert "$unknown += [pscustomobject]" in script
+    assert "$finalUnknown -gt 0" in script
+    assert "exit 1" in script
+    # A process enumeration failure must not become a false all-clear.
+    assert "QueryFailed" in script
+    assert "process state could not be read" in script
+    assert "$finalUnknown -gt 0" in script
+    # No image-name-only termination, and no PID is killed without re-checking.
+    assert "taskkill /IM" not in script
+    assert "Stop-Process" not in script
+    assert script.count("& $taskkill") == 2
+    for match in re.finditer(r"&\s*\$taskkill", script):
+        assert "Test-SameProcess $entry" in script[max(0, match.start() - 500) : match.start()]
+    # WOW64-safe CIM lookup remains, but the old name-only fallback is gone.
+    assert "Count -eq 1 -and -not $all[0].Path" not in script
+
+
+def test_close_helper_accepts_only_true_absolute_windows_paths() -> None:
+    script = _read(PACKAGING / "close_clipper.ps1")
+    # Path.IsPathRooted also accepts drive-relative "C:foo" and current-drive
+    # "\foo" on PowerShell 5.1, so the helper must use an explicit test.
+    assert "[System.IO.Path]::IsPathRooted($installArg)" not in script
+    assert "function Test-AbsoluteWindowsPath" in script
+    assert "'^[A-Za-z]:[\\\\/]'" in script
+    assert "'^\\\\\\\\[^\\\\/]+[\\\\/][^\\\\/]+'" in script
+    assert "if (-not (Test-AbsoluteWindowsPath $installArg))" in script
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("powershell") is None,
+    reason="Windows PowerShell is required to exercise the helper script",
+)
+@pytest.mark.parametrize(
+    "install_dir",
+    [
+        "C:relative",
+        "\\\\relative",
+        "\\relative",
+        "relative\\path",
+        "..\\escape",
+        "",
+    ],
+)
+def test_close_helper_rejects_non_absolute_windows_paths(
+    tmp_path: Path, install_dir: str
+) -> None:
+    script = tmp_path / "close_clipper.ps1"
+    script.write_bytes((PACKAGING / "close_clipper.ps1").read_bytes())
+    log = tmp_path / "log.txt"
+    if install_dir == "":
+        # An empty property after -InstallDir is a PowerShell binding error.
+        args = ["-InstallDir", ""]
+    else:
+        args = ["-InstallDir", install_dir]
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            *args,
+            "-LogPath",
+            str(log),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(tmp_path),
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert not (tmp_path / "Clipper.exe").exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("powershell") is None,
+    reason="Windows PowerShell is required to exercise the helper script",
+)
+def test_close_helper_accepts_drive_and_unc_forms(tmp_path: Path) -> None:
+    # Valid absolute forms must reach the process check (exit 0, no target).
+    script = tmp_path / "close_clipper.ps1"
+    script.write_bytes((PACKAGING / "close_clipper.ps1").read_bytes())
+    drive = tmp_path / "install"
+    drive.mkdir()
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            "-InstallDir",
+            str(drive),
+            "-LogPath",
+            str(tmp_path / "drive.txt"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(tmp_path),
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_close_helper_unc_acceptance_is_covered_by_parser_logic() -> None:
+    # A real UNC check would touch the network, so assert the accepted pattern
+    # directly and confirm it rejects the drive-relative / current-drive forms.
+    import re as _re
+
+    unc = _re.compile(r"^\\\\[^\\/]+[\\/][^\\/]+")
+    assert unc.match(r"\\server\share\Clipper")
+    assert not unc.match("C:relative")
+    assert not unc.match("\\relative")
+
+
+
+def test_installer_helper_receives_explicit_log_and_install_dir() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    macro = _macro_body(nsi, "!macro InvokeCloseHelper")
+    assert "-InstallDir \"$OldInstallDir\"" in macro
+    assert "-LogPath" in macro
+    assert "CLOSE_LOG" in nsi
+    # Two attempts, then the caller aborts before any file/registry mutation.
+    close = _function_body(nsi, "Function CloseClipper")
+    first = close.index("!insertmacro InvokeCloseHelper")
+    retry = close.index("!insertmacro InvokeCloseHelper", first + 1)
+    assert "Sleep 1500" in close[first:retry]
+    assert 'StrCpy $CloseResult "1"' in close
+    assert "CloseResult" in nsi
+
+
+def test_nsis_structure_and_jump_targets_are_consistent() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    assert nsi.count("\nFunction ") == nsi.count("\nFunctionEnd")
+    assert nsi.count("!macro ") == nsi.count("!macroend")
+    labels = set(re.findall(r"^([A-Za-z_][A-Za-z0-9_.]*):\s*$", nsi, re.MULTILINE))
+    assert labels
+    # Every non-relative StrCmp target must be a defined label.
+    for line in re.findall(r"^\s*StrCmpS?\s+.*$", nsi, re.MULTILINE):
+        tokens = line.split()
+        for target in tokens[3:]:
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", target):
+                assert target in labels, line
+    for target in re.findall(r"^\s*Goto\s+([A-Za-z_][A-Za-z0-9_.]*)\s*$", nsi, re.MULTILINE):
+        assert target in labels
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("powershell") is None,
+    reason="Windows PowerShell is required to validate the helper script",
+)
+def test_close_helper_parses_with_powershell_parser() -> None:
+    script = str(PACKAGING / "close_clipper.ps1")
+    command = (
+        "$errors = $null; "
+        "[System.Management.Automation.Language.Parser]::ParseFile("
+        "$env:CLIPPER_PS1, [ref]$null, [ref]$errors) | Out-Null; "
+        "if ($errors.Count -gt 0) { "
+        "$errors | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    env = dict(os.environ)
+    env["CLIPPER_PS1"] = script
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("powershell") is None,
+    reason="Windows PowerShell is required to exercise the helper script",
+)
+def test_relocated_close_helper_refuses_to_guess_target(tmp_path: Path) -> None:
+    # Running the helper from a temp folder without -InstallDir must fail
+    # closed instead of assuming "temp\Clipper.exe" and reporting success.
+    script = tmp_path / "close_clipper.ps1"
+    script.write_bytes((PACKAGING / "close_clipper.ps1").read_bytes())
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2, proc.stderr
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32" or shutil.which("powershell") is None,
+    reason="Windows PowerShell is required to exercise the helper script",
+)
+def test_close_helper_rejects_relative_install_dir(tmp_path: Path) -> None:
+    # A relative path would silently resolve against the caller's working
+    # directory, so it is rejected rather than guessed.
+    script = tmp_path / "close_clipper.ps1"
+    script.write_bytes((PACKAGING / "close_clipper.ps1").read_bytes())
+    log = tmp_path / "log.txt"
+    proc = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-NonInteractive",
+            "-File",
+            str(script),
+            "-InstallDir",
+            "relative\\path",
+            "-LogPath",
+            str(log),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        cwd=str(tmp_path),
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert "not an absolute drive or UNC path" in log.read_text(encoding="utf-8")
 
 
 def test_installer_bundles_notices_and_ffmpeg_license() -> None:

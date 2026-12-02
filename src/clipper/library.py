@@ -73,6 +73,18 @@ def _int_value(value: Any, default: int = 0) -> int:
         return default
 
 
+def _source_key(path: str) -> str:
+    """A stable comparison key for a source path, like ``clip_key`` uses."""
+
+    text = str(path or "").strip()
+    if not text:
+        return ""
+    try:
+        return os.path.normcase(os.path.abspath(text))
+    except (OSError, TypeError, ValueError):
+        return text.lower()
+
+
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -104,20 +116,6 @@ def ensure_clip_ids(summary: AnalysisSummary) -> None:
     for analysis, clip in _iter_clips(summary):
         if not clip.id:
             clip.id = clip_key(analysis.path, clip.start, clip.end)
-
-
-def _clip_overlays(summary: AnalysisSummary) -> dict[str, dict[str, Any]]:
-    overlays: dict[str, dict[str, Any]] = {}
-    for _analysis, clip in _iter_clips(summary):
-        if not clip.id:
-            continue
-        overlays[clip.id] = {
-            "keep": bool(clip.keep),
-            "note": clip.note,
-            "tags": list(clip.tags),
-            "exports": [dict(item) for item in clip.exports],
-        }
-    return overlays
 
 
 @dataclass(frozen=True)
@@ -201,8 +199,10 @@ class ClipLibrary:
     def save(self, summary: AnalysisSummary) -> AnalysisSummary:
         """Save or update a scan and return it with scan and clip identifiers.
 
-        A brand new scan inherits keep/note/tag/export decisions from the most
-        recent scan of the same source files. That makes a rescan feel like a
+        A brand new scan inherits keep/note/tag/export decisions from the
+        newest previous record of each clip. Clips may come from separate
+        earlier scans of the same folder, so a newer scan of one file does not
+        hide the reviewed history of another. That makes a rescan feel like a
         refresh instead of a reset.
         """
 
@@ -219,27 +219,18 @@ class ClipLibrary:
             summary.updated_at = now
 
             if existing is None:
-                previous = self._latest_raw_for_inputs(summary)
-                if previous is not None:
-                    try:
-                        overlay_source = AnalysisSummary.from_dict(previous)
-                    except Exception:
-                        overlay_source = None
-                    if overlay_source is not None:
-                        overlays = _clip_overlays(overlay_source)
-                        for _analysis, clip in _iter_clips(summary):
-                            overlay = overlays.get(clip.id)
-                            if overlay is None:
-                                continue
-                            clip.keep = bool(overlay["keep"])
-                            if overlay.get("note"):
-                                clip.note = str(overlay.get("note") or "")
-                            if overlay.get("tags"):
-                                clip.tags = list(overlay.get("tags") or [])
-                            if overlay.get("exports"):
-                                clip.exports = [
-                                    dict(item) for item in overlay.get("exports") or []
-                                ]
+                overlays = self._previous_clip_overlays(summary)
+                for _analysis, clip in _iter_clips(summary):
+                    overlay = overlays.get(clip.id) if clip.id else None
+                    if overlay is None:
+                        continue
+                    clip.keep = bool(overlay["keep"])
+                    clip.note = str(overlay.get("note") or "")
+                    clip.tags = list(overlay.get("tags") or [])
+                    if overlay.get("exports"):
+                        clip.exports = [
+                            dict(item) for item in overlay.get("exports") or []
+                        ]
 
             payload = summary.to_dict(include_previews=True)
             scans = [
@@ -261,19 +252,74 @@ class ClipLibrary:
                 return item
         return None
 
-    def _latest_raw_for_inputs(self, summary: AnalysisSummary) -> dict[str, Any] | None:
-        sources = {analysis.path for analysis in summary.files if analysis.path}
-        if not sources:
-            return None
-        for item in self._raw.get("scans", []):
+    def _scans_newest_first(self) -> list[dict[str, Any]]:
+        """Stored scan records ordered by their saved timestamps.
+
+        Older libraries may not be sorted on disk, so order them here instead
+        of relying on the list position. Equal timestamps keep the stored
+        order, which is newest-first for records written by ``save``.
+        """
+
+        scans = [
+            item for item in self._raw.get("scans", []) if isinstance(item, dict)
+        ]
+        return sorted(
+            scans,
+            key=lambda item: (
+                str(item.get("created_at") or ""),
+                str(item.get("updated_at") or ""),
+            ),
+            reverse=True,
+        )
+
+    def _previous_clip_overlays(
+        self, summary: AnalysisSummary
+    ) -> dict[str, dict[str, Any]]:
+        """Decisions from the newest previous record for each scanned clip.
+
+        A rescan can cover footage that was reviewed in separate scans (file A
+        in one, file B in another), so each clip is resolved against the newest
+        stored scan that actually contains it. That keeps one file's newer scan
+        from hiding another file's history, and lets a newer cleared note,
+        changed tags, or rejected clip win over an older decision.
+
+        Clip ids encode the source path and cut boundaries, so records for an
+        unrelated path or for changed geometry can never match. Prior records
+        are read only; they are never rewritten by inheritance.
+        """
+
+        wanted: dict[str, str] = {}
+        for analysis, clip in _iter_clips(summary):
+            source = _source_key(analysis.path)
+            if source and clip.id:
+                wanted[clip.id] = source
+        if not wanted:
+            return {}
+
+        overlays: dict[str, dict[str, Any]] = {}
+        for item in self._scans_newest_first():
             try:
                 old = AnalysisSummary.from_dict(item)
             except Exception:
                 continue
-            old_sources = {analysis.path for analysis in old.files if analysis.path}
-            if sources & old_sources:
-                return item
-        return None
+            # Libraries saved by older versions may not have persisted clip
+            # ids; derive them from the stored source path and cut boundaries.
+            ensure_clip_ids(old)
+            for analysis, clip in _iter_clips(old):
+                if clip.id not in wanted or clip.id in overlays:
+                    continue
+                source = _source_key(analysis.path)
+                if source and wanted[clip.id] != source:
+                    continue
+                overlays[clip.id] = {
+                    "keep": bool(clip.keep),
+                    "note": clip.note,
+                    "tags": list(clip.tags),
+                    "exports": [dict(entry) for entry in clip.exports],
+                }
+            if len(overlays) == len(wanted):
+                break
+        return overlays
 
     # --------------------------------------------------------------- reading
     def scans(self) -> list[ScanInfo]:

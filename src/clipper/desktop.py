@@ -8,9 +8,12 @@ browser or a permanently open command prompt.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +24,7 @@ import traceback
 import urllib.request
 from dataclasses import replace
 from pathlib import Path
+from typing import Callable
 
 # Windows Media Foundation is the native backend and avoids FFmpeg plugin
 # crashes on some NVIDIA-trimmed captures. Must be set before QtMultimedia loads.
@@ -140,8 +144,14 @@ from .library import (
     library_dir,
     preview_dir as library_preview_dir,
 )
-from .models import AnalysisSummary, ClipWindow
-from .pipeline import analyze_target, export_analysis, scan_inputs
+from .models import AnalysisSummary, ClipWindow, FileAnalysis
+from .pipeline import (
+    ExportCancelled,
+    ExportResult,
+    analyze_target,
+    export_analysis,
+    scan_inputs,
+)
 from .presets import DEFAULT_TEMPLATE, preset_choices, preset_for
 from .watch import (
     DONE,
@@ -155,6 +165,7 @@ from .watch import (
 from .update import (
     ReleaseInfo,
     UpdateError,
+    UpdateNotVerified,
     cached_installer_path,
     check_with_cache,
     cleanup_download,
@@ -163,8 +174,11 @@ from .update import (
     launch_installer,
     load_pending_update,
     open_release_page,
+    pending_update_status,
     save_pending_update,
     signature_enforced,
+    verified_installer_digest,
+    verify_pending_update,
 )
 
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
@@ -582,13 +596,16 @@ class ExportWorker(QThread):
         self.preset_id = preset_id
         self.filename_template = filename_template
         self.reframe_mode = reframe_mode
-        self._cancel = False
+        self._cancel = threading.Event()
 
     def cancel(self) -> None:
-        self._cancel = True
+        self._cancel.set()
+
+    def _cancelled(self) -> bool:
+        return self._cancel.is_set() or self.isInterruptionRequested()
 
     def _progress(self, fraction: float, message: str) -> None:
-        if self._cancel:
+        if self._cancelled():
             raise Cancelled("cancelled")
         self.progress.emit(fraction, message)
 
@@ -602,8 +619,14 @@ class ExportWorker(QThread):
                 export_preset=preset_for(self.preset_id),
                 filename_template=self.filename_template,
                 reframe_mode=self.reframe_mode,
+                cancel=self._cancelled,
             )
             self.done.emit(result)
+        except ExportCancelled as exc:
+            # Clips finished before the stop are already published; surface
+            # them through the normal result channel instead of discarding
+            # them as a bare failure.
+            self.done.emit(getattr(exc, "result", ExportResult()))
         except Cancelled:
             self.failed.emit("Cancelled")
         except Exception as exc:
@@ -630,7 +653,7 @@ class UpdateCheckWorker(QThread):
 
 class UpdateDownloadWorker(QThread):
     progress = Signal(int, int)
-    ready = Signal(str)
+    ready = Signal(str, object)
     failed = Signal(str)
 
     def __init__(self, release: ReleaseInfo) -> None:
@@ -644,7 +667,12 @@ class UpdateDownloadWorker(QThread):
                 destination=cached_installer_path(self.release),
                 progress=self._progress,
             )
-            self.ready.emit(str(path))
+            # download_installer registers the official checksum/publisher-
+            # verified bytes in this process, so hand that digest to the GUI:
+            # an immediate "Restart and install" then needs no second network
+            # round trip and no fresh-download retry reset.
+            digest = verified_installer_digest(path) or ""
+            self.ready.emit(str(path), digest)
         except UpdateError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
@@ -654,6 +682,109 @@ class UpdateDownloadWorker(QThread):
         if self.isInterruptionRequested():
             raise UpdateError("Download cancelled.")
         self.progress.emit(done, total)
+
+
+class PendingVerifyWorker(QThread):
+    """Read the cached pending update once, then verify it off the GUI thread.
+
+    ``load_pending_update(require_verification=False)`` hashes the installer
+    (often hundreds of megabytes), so it must never run on the GUI thread:
+    this worker performs the single local read for a startup pass and follows
+    it with one independent verification. Source/portable copies stop after
+    the local read and never touch the network.
+    """
+
+    finished_with = Signal(object)
+
+    def __init__(self, *, generation: int, token: int) -> None:
+        super().__init__()
+        self.generation = generation
+        self.token = token
+
+    def _payload(self, kind: str, **extra) -> dict:
+        payload: dict[str, object] = {
+            "kind": kind,
+            "generation": self.generation,
+            "token": self.token,
+            "release": None,
+            "installer": None,
+            "digest": "",
+            "automatic_allowed": False,
+            "manual_allowed": False,
+            "reason": "",
+            "message": "",
+        }
+        payload.update(extra)
+        return payload
+
+    def run(self) -> None:
+        # One local, offline read per run. A missing or unreadable record is a
+        # harmless "nothing to do" state, not an error banner.
+        try:
+            pending = load_pending_update(require_verification=False)
+        except Exception:
+            pending = None
+        if self.isInterruptionRequested():
+            return
+        if pending is None:
+            self.finished_with.emit(self._payload("none"))
+            return
+        release, installer = pending
+        if not is_installed_build():
+            # Offline-only: this copy cannot replace itself. Emit the local
+            # metadata so the GUI can offer the release page, never a launch.
+            self.finished_with.emit(self._payload("portable", release=release))
+            return
+        try:
+            trusted, canonical = verify_pending_update((release, installer))
+            status = pending_update_status(trusted, canonical)
+        except UpdateNotVerified as exc:
+            # Transient (offline, rate limit, GitHub hiccup): keep the cached
+            # download so the user can retry verification.
+            self.finished_with.emit(
+                self._payload(
+                    "transient",
+                    release=release,
+                    message=str(exc) or "Could not re-check the pending update.",
+                )
+            )
+            return
+        except UpdateError as exc:
+            # Definitive: the cached bytes no longer match the published
+            # checksum, or the release no longer offers this installer.
+            self.finished_with.emit(
+                self._payload(
+                    "definitive",
+                    release=release,
+                    message=str(exc) or "The cached update could not be verified.",
+                )
+            )
+            return
+        except Exception as exc:  # pragma: no cover - defensive
+            self.finished_with.emit(
+                self._payload(
+                    "transient",
+                    release=release,
+                    message=str(exc) or "Could not re-check the pending update.",
+                )
+            )
+            return
+        if self.isInterruptionRequested():
+            return
+        # Emit the canonical trusted tuple and the one status computed here.
+        # A failed private auto attempt is still "verified" with
+        # automatic_allowed=False, never a definitive verification failure.
+        self.finished_with.emit(
+            self._payload(
+                "verified",
+                release=trusted,
+                installer=canonical,
+                digest=verified_installer_digest(canonical) or "",
+                automatic_allowed=bool(status.automatic_allowed),
+                manual_allowed=bool(status.manual_allowed),
+                reason=str(status.reason or ""),
+            )
+        )
 
 
 class OllamaPullWorker(QThread):
@@ -727,7 +858,10 @@ class OllamaPullWorker(QThread):
 class LlamaInstallWorker(QThread):
     """One-click install for the bundled runtime and the Omni ears model."""
 
-    progress = Signal(int, int)
+    # Byte counts, not on-disk MB: the Omni download is well past 7 GB, which
+    # a signed 32-bit percentage accumulator would overflow before the
+    # progress bar clamps it.
+    progress = Signal("qlonglong", "qlonglong")
     status = Signal(str)
     done = Signal(bool, str)
 
@@ -766,7 +900,7 @@ class LlamaInstallWorker(QThread):
     def _progress(self, done: int, total: int) -> None:
         if self._cancel.is_set():
             raise RuntimeError("cancelled")
-        self.progress.emit(done, total)
+        self.progress.emit(int(done), int(total))
 
 
 class ClickablePreview(QLabel):
@@ -1199,6 +1333,155 @@ def _clock(seconds: float) -> str:
     if hours:
         return f"{hours}:{minutes:02d}:{secs:02d}"
     return f"{minutes}:{secs:02d}"
+
+
+_PREVIEW_SLOT = re.compile(r"_clip(\d+)_")
+_PREVIEW_SOURCE_TAG = re.compile(r"_([0-9a-f]{10})_clip\d+_")
+
+
+def _preview_source_tag(path: str) -> str:
+    try:
+        text = str(Path(path).expanduser().resolve())
+    except (OSError, RuntimeError):
+        text = str(path)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()[:10]
+
+
+def _preview_for_clip(analysis: FileAnalysis, index: int) -> str:
+    """Resolve the poster frame that belongs to ``analysis.clips[index]``.
+
+    The pipeline writes one preview per clip in order, using an empty string
+    when that slot's JPEG could not be rendered. Libraries saved by older
+    builds omitted failed slots from the list entirely, so a positional lookup
+    would shift every later poster onto the wrong clip. Those lists are matched
+    by the deterministic ``_clipNN_`` token in the filename, and a mismatched
+    source or slot yields no poster rather than a wrong one.
+    """
+
+    clips = getattr(analysis, "clips", None) or []
+    if index < 0 or index >= len(clips):
+        return ""
+    previews = [
+        str(item or "")
+        for item in (getattr(analysis, "previews", None) or [])
+    ]
+    if not previews:
+        return ""
+    wanted = index + 1  # pipeline numbers thumbnails from one
+    expected_source = _preview_source_tag(str(getattr(analysis, "path", "") or ""))
+
+    def usable(candidate: str) -> bool:
+        if not candidate:
+            return False
+        name = Path(candidate).name
+        tag_match = _PREVIEW_SOURCE_TAG.search(name)
+        if tag_match is not None and tag_match.group(1).lower() != expected_source:
+            return False
+        return Path(candidate).is_file()
+
+    if len(previews) == len(clips):
+        candidate = previews[index]
+        if not candidate:
+            return ""
+        slot_match = _PREVIEW_SLOT.search(Path(candidate).name)
+        if slot_match is not None and int(slot_match.group(1)) != wanted:
+            return ""
+        return candidate if usable(candidate) else ""
+
+    # Legacy list: failed slots were omitted, so trust the clip number in the
+    # deterministic filename instead of shifting by list position.
+    for candidate in previews:
+        if not candidate:
+            continue
+        slot_match = _PREVIEW_SLOT.search(Path(candidate).name)
+        if slot_match is not None and int(slot_match.group(1)) == wanted:
+            return candidate if usable(candidate) else ""
+    return ""
+
+
+def _ollama_loaded_models(timeout: float = 2.0) -> list[str] | None:
+    """Names Ollama reports as resident, or ``None`` when it cannot answer."""
+
+    request = urllib.request.Request(
+        f"{OLLAMA_URL}/api/ps", headers={"Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.load(response)
+    except Exception:
+        return None
+    items = payload.get("models") if isinstance(payload, dict) else None
+    names: list[str] = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("model") or "").strip()
+        if name:
+            names.append(name)
+    return names
+
+
+def _ollama_same_model(left: str, right: str) -> bool:
+    left_text = str(left or "").strip().lower()
+    right_text = str(right or "").strip().lower()
+    if not left_text or not right_text:
+        return False
+    if left_text == right_text:
+        return True
+    left_base, _, left_tag = left_text.partition(":")
+    right_base, _, right_tag = right_text.partition(":")
+    return left_base == right_base and (
+        not left_tag or not right_tag or left_tag == right_tag
+    )
+
+
+def _owns_bundled_runtime() -> bool:
+    """True when this process has a bundled llama.cpp server of its own alive."""
+
+    from .detect.ai import runtime_active
+
+    return any(runtime_active(spec.id) for spec in MODELS)
+
+
+def _release_ai_backend(model: str, still_idle: Callable[[], bool] | None = None) -> None:
+    """Release Clipper's own AI backend when a game starts.
+
+    Chooses by what is actually resident, not by the current UI selection: any
+    active bundled llama.cpp server is stopped, and only the Ollama model(s)
+    Clipper itself was using are unloaded. Unrelated models another app keeps
+    loaded are never evicted, and an external OpenAI-compatible server is left
+    alone because Clipper does not own it.
+
+    ``still_idle`` is re-checked immediately before the destructive step so a
+    scan the user started after the game signal is never cut off mid-flight.
+    """
+
+    model = str(model or "").strip()
+    if _owns_bundled_runtime():
+        if still_idle is not None and not still_idle():
+            return
+        # The bundled runtime is ours. Stop it whatever the selector now says,
+        # so a previous bundled model (or the audio ears model) cannot keep VRAM.
+        stop_runtime()
+        return
+    if not model or model.startswith(SERVER_PREFIX):
+        # Nothing owned and resident, or a server Clipper does not control.
+        return
+    if any(item.id == model for item in MODELS):
+        # A bundled GGUF that is not resident: no Ollama daemon owns that name,
+        # so never ask it to unload a lookalike.
+        return
+    loaded = _ollama_loaded_models()
+    if loaded is None:
+        # No /api/ps answer: unload only the model the user selected.
+        if still_idle is None or still_idle():
+            unload_model(model, timeout=2.0)
+        return
+    for name in loaded:
+        if _ollama_same_model(name, model):
+            if still_idle is None or still_idle():
+                unload_model(name, timeout=2.0)
+            return
 
 
 class HelpLabel(QLabel):
@@ -2138,7 +2421,9 @@ class WorkflowDialog(QDialog):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, initial_input: str | None = None) -> None:
+    def __init__(
+        self, initial_input: str | None = None, *, diagnostic: bool = False
+    ) -> None:
         super().__init__()
         self.setWindowTitle(f"Clipper {__version__}")
         self.setWindowFlag(Qt.FramelessWindowHint, True)
@@ -2147,7 +2432,22 @@ class MainWindow(QMainWindow):
         if VIDEO_ICON.is_file():
             self.setWindowIcon(QIcon(str(VIDEO_ICON)))
 
-        self.qsettings = QSettings("hatermedia", "Clipper")
+        self._diagnostic = bool(diagnostic)
+        self._diagnostic_dir = (
+            Path(tempfile.mkdtemp(prefix="clipper-diagnostic-"))
+            if self._diagnostic
+            else None
+        )
+        # Diagnostics (--smoke-test, --screenshot, --demo-shot) must never
+        # recover, mutate, or persist real queue/library/update/settings state.
+        # They get throwaway in-memory stores, isolated settings, and no
+        # background timers, while a normal launch keeps the durable paths.
+        if self._diagnostic_dir is not None:
+            self.qsettings = QSettings(
+                str(self._diagnostic_dir / "settings.ini"), QSettings.IniFormat
+            )
+        else:
+            self.qsettings = QSettings("hatermedia", "Clipper")
         load_app_fonts()
         self.summary: AnalysisSummary | None = None
         self._live_done = 0
@@ -2157,7 +2457,11 @@ class MainWindow(QMainWindow):
         self.queue_worker: AnalyzeWorker | None = None
         self.export_worker: ExportWorker | None = None
         self._update_shutdown = False
-        self.preview_dir = library_preview_dir()
+        self.preview_dir = (
+            self._diagnostic_dir / "previews"
+            if self._diagnostic_dir is not None
+            else library_preview_dir()
+        )
         try:
             self.preview_dir.mkdir(parents=True, exist_ok=True)
         except OSError:
@@ -2175,21 +2479,31 @@ class MainWindow(QMainWindow):
         self._meta_dirty = False
         self._library_dialog = None
         self._workflow_dialog = None
-        try:
-            self.library = ClipLibrary()
-        except LibraryError as exc:
-            self.library_error = str(exc)
+        if self._diagnostic_dir is not None:
+            # auto_save=False keeps diagnostics entirely in memory: no scan
+            # history is read, recovered, requeued, or written back.
             self.library = ClipLibrary(
-                Path(tempfile.mkdtemp(prefix="clipper-library-")) / "library.json"
+                self._diagnostic_dir / "library" / "library.json"
             )
-        try:
-            self.workflow = ScanWorkflow()
-            self.workflow.recover()
-        except WorkflowError as exc:
-            self.workflow_error = str(exc)
             self.workflow = ScanWorkflow(
-                Path(tempfile.mkdtemp(prefix="clipper-queue-")) / "workflow.json"
+                self._diagnostic_dir / "workflow.json", auto_save=False
             )
+        else:
+            try:
+                self.library = ClipLibrary()
+            except LibraryError as exc:
+                self.library_error = str(exc)
+                self.library = ClipLibrary(
+                    Path(tempfile.mkdtemp(prefix="clipper-library-")) / "library.json"
+                )
+            try:
+                self.workflow = ScanWorkflow()
+                self.workflow.recover()
+            except WorkflowError as exc:
+                self.workflow_error = str(exc)
+                self.workflow = ScanWorkflow(
+                    Path(tempfile.mkdtemp(prefix="clipper-queue-")) / "workflow.json"
+                )
         ai_state = ollama_status(timeout=1.5)
         self.ollama_ok = bool(ai_state.get("ok"))
         self.ollama_present = ollama_executable() is not None
@@ -2238,8 +2552,29 @@ class MainWindow(QMainWindow):
         self._detected_game: str | None = None
         self.update_release: ReleaseInfo | None = None
         self.update_installer: Path | None = None
+        self.update_digest = ""
         self.update_check_worker: UpdateCheckWorker | None = None
         self.update_download_worker: UpdateDownloadWorker | None = None
+        self.pending_verify_worker: PendingVerifyWorker | None = None
+        # Incremented whenever a newer selection or download supersedes an
+        # in-flight worker, so a stale queued signal can never act.
+        self._update_generation = 0
+        self._update_intent = ""
+        self._update_auto_launch = False
+        # Token for the current verification pass; a stale worker payload is
+        # ignored instead of clearing or acting on a newer one.
+        self._update_pending_token = 0
+        # Reason shown for a verified-but-manual update (e.g. a failed private
+        # automatic attempt), so a later click does not lose it.
+        self._update_reason = ""
+        self._closing = False
+        # Set while the background AI-release thread is stopping a bundled
+        # server, so a scan started right after a game closes cannot race the
+        # stop and lose its model server.
+        self._ai_release = threading.Event()
+        # Bumped whenever a scan or export starts, so a game-triggered backend
+        # release queued before it can detect the new job and stand down.
+        self._job_epoch = 0
         self.pull_worker: OllamaPullWorker | None = None
         self.llama_install_worker: LlamaInstallWorker | None = None
         self._pending_model: str | None = None
@@ -2273,17 +2608,21 @@ class MainWindow(QMainWindow):
         if initial_input:
             self.set_input(initial_input, scan=False)
         self._update_status()
-        QTimer.singleShot(800, self._resume_pending_update)
-        QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
         self.game_timer = QTimer(self)
         self.game_timer.timeout.connect(self._poll_game)
-        self.game_timer.start(5000)
         self.workflow_timer = QTimer(self)
         self.workflow_timer.timeout.connect(self._poll_workflow)
-        self.workflow_timer.start(10000)
-        QTimer.singleShot(400, self._poll_game)
-        QTimer.singleShot(1200, self._poll_workflow)
-        QTimer.singleShot(900, self._show_storage_errors)
+        if not self._diagnostic:
+            # Real sessions keep auto-updates, the pending-install resume, and
+            # the watch/game pollers. Diagnostics never schedule an installer
+            # and never start a poller that could discover or mutate a queue.
+            QTimer.singleShot(800, self._resume_pending_update)
+            QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
+            self.game_timer.start(5000)
+            self.workflow_timer.start(10000)
+            QTimer.singleShot(400, self._poll_game)
+            QTimer.singleShot(1200, self._poll_workflow)
+            QTimer.singleShot(900, self._show_storage_errors)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -3231,11 +3570,16 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- workflow
     def open_workflow(self) -> None:
-        dialog = WorkflowDialog(self, self)
+        dialog = WorkflowDialog(self, self.workflow)
         self._workflow_dialog = dialog
-        dialog.exec()
-        self._workflow_dialog = None
-        self._update_queue_button()
+        try:
+            dialog.exec()
+        finally:
+            # The dialog may be closed by its own Close button, the titlebar,
+            # or an escaped exception; never leave a stale reference behind.
+            dialog.timer.stop()
+            self._workflow_dialog = None
+            self._update_queue_button()
 
     def _update_queue_button(self) -> None:
         if not hasattr(self, "queue_btn"):
@@ -3254,7 +3598,7 @@ class MainWindow(QMainWindow):
         )
 
     def _poll_workflow(self) -> None:
-        if not hasattr(self, "workflow_timer"):
+        if self._diagnostic or not hasattr(self, "workflow_timer"):
             return
         excluded: list[Path] = [library_dir()]
         output = self.output_edit.text().strip()
@@ -3337,6 +3681,7 @@ class MainWindow(QMainWindow):
             lambda message, jid=job.id: self._on_queue_failed(jid, message)
         )
         self.queue_worker = worker
+        self._job_epoch += 1
         worker.start()
         self._update_queue_button()
 
@@ -3350,51 +3695,73 @@ class MainWindow(QMainWindow):
             self.workflow.update_progress(job_id, fraction, message)
 
     def _on_queue_done(self, job_id: str, summary: AnalysisSummary) -> None:
+        """Finish a queue job only once its result is durable in the Library.
+
+        A failed Library write leaves the scan unrecorded, so the job must not
+        report Done and the source files must not be marked seen; otherwise a
+        watch folder would silently drop footage that was never saved.
+        """
+
+        failed = [item for item in summary.files if item.error]
+        scan_id = ""
+        saved = ""
+        error = ""
         try:
-            self.library.save(summary)
-            scan_id = summary.scan_id
-            saved = f" {summary.total_clips} clip(s) saved to Library."
-            error = ""
-        except (LibraryError, OSError, TypeError, ValueError) as exc:
-            scan_id = ""
-            saved = ""
-            error = str(exc)
-        try:
-            self.workflow.mark_seen(
-                [
+            try:
+                self.library.save(summary)
+                scan_id = summary.scan_id
+                saved = f" {summary.total_clips} clip(s) saved to Library."
+                error = ""
+            except (LibraryError, OSError, TypeError, ValueError) as exc:
+                scan_id = ""
+                saved = ""
+                error = str(exc).strip() or "Library save failed."
+            if error:
+                message = f"Library save failed: {error}"
+                if failed:
+                    message = f"{message}. {str(failed[0].error or '').strip()}"
+                self.workflow.fail(job_id, message)
+            else:
+                seen = [
                     analysis.path
                     for analysis in summary.files
                     if analysis.path and not analysis.error
                 ]
-            )
-        except WorkflowError:
-            pass
-        failed = [item for item in summary.files if item.error]
-        if failed:
-            # The queue must not treat a GPU failure as a finished recording.
-            reason = str(failed[0].error or "scan failed").strip()
-            self.workflow.fail(job_id, reason)
-        else:
-            self.workflow.finish(
-                job_id, scan_id=scan_id, clips=summary.total_clips
-            )
-        self._queue_job_id = None
-        self.queue_worker = None
-        self._set_running(False)
-        self.progress.setValue(100)
-        job = self.workflow.job(job_id)
-        name = job.name if job is not None else "recording"
-        if failed:
-            self.status.setText(
-                f"Queue: {name} failed. {str(failed[0].error or '').strip()}"
-            )
-        elif error:
-            self.status.setText(f"Queue: {name} finished, but Library save failed: {error}")
-        else:
-            self.status.setText(f"Queue: {name} finished.{saved}")
-            if self.summary is None and scan_id:
-                self._load_library_scan(scan_id, announce=False)
-        self._update_queue_button()
+                if seen:
+                    try:
+                        self.workflow.mark_seen(seen)
+                    except WorkflowError:
+                        pass
+                if failed:
+                    # The queue must not treat a GPU failure as a finished
+                    # recording.
+                    reason = str(failed[0].error or "scan failed").strip()
+                    self.workflow.fail(job_id, reason)
+                else:
+                    self.workflow.finish(
+                        job_id, scan_id=scan_id, clips=summary.total_clips
+                    )
+        finally:
+            self._queue_job_id = None
+            self.queue_worker = None
+            self._set_running(False)
+            self.progress.setValue(100 if not failed and not error else 0)
+            job = self.workflow.job(job_id)
+            name = job.name if job is not None else "recording"
+            if failed:
+                self.status.setText(
+                    f"Queue: {name} failed. {str(failed[0].error or '').strip()}"
+                )
+            elif error:
+                self.status.setText(
+                    f"Queue: {name} failed. Library save failed: {error} "
+                    "Clips stay queued so nothing is marked as seen."
+                )
+            else:
+                self.status.setText(f"Queue: {name} finished.{saved}")
+                if self.summary is None and scan_id:
+                    self._load_library_scan(scan_id, announce=False)
+            self._update_queue_button()
 
     def _on_queue_failed(self, job_id: str, message: str) -> None:
         if message == "Cancelled":
@@ -3600,7 +3967,8 @@ class MainWindow(QMainWindow):
         self._populate_ai_model_combo()
         self._select_ai_model(f"{SERVER_PREFIX}{model}")
         self._previous_ai_model = f"{SERVER_PREFIX}{model}"
-        self._save_settings()
+        if not self._diagnostic:
+            self._save_settings()
         self._update_ai_state()
 
     def _preferred_bundled_model(self):
@@ -3794,11 +4162,11 @@ class MainWindow(QMainWindow):
     def _llama_install_progress(self, done: int, total: int) -> None:
         self.ai_setup_progress.setRange(0, 1000)
         if total > 0:
-            percent = max(0, min(1000, int(done * 1000 / total)))
+            percent = max(0, min(1000, int(done * 1000 // total)))
             self.ai_setup_progress.setValue(percent)
             self.ai_setup_status.setText(
                 f"Downloading local AI: {done / 1e6:.0f} / {total / 1e6:.0f} MB "
-                f"({done * 100 // total}%)"
+                f"({max(0, min(100, int(done * 100 // total)))}%)"
             )
         else:
             self.ai_setup_status.setText(
@@ -3899,6 +4267,8 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- updates
     def check_updates(self, manual: bool = False) -> None:
+        if self._diagnostic or self._update_shutdown:
+            return
         if self.update_check_worker is not None and self.update_check_worker.isRunning():
             return
         self._manual_update_check = manual
@@ -3907,16 +4277,53 @@ class MainWindow(QMainWindow):
             self.update_action.setText("Checking…")
             self.update_action.setEnabled(False)
             self.update_bar.show()
+        generation = self._update_generation
         worker = UpdateCheckWorker(force=manual)
-        worker.found.connect(self._update_found)
-        worker.failed.connect(self._update_check_failed)
+        worker.found.connect(
+            lambda release, gen=generation: self._update_found(release, gen)
+        )
+        worker.failed.connect(
+            lambda message, gen=generation: self._update_check_failed(message, gen)
+        )
         worker.finished.connect(worker.deleteLater)
         self.update_check_worker = worker
         worker.start()
 
-    def _update_found(self, release: object) -> None:
+    def _update_generation_guard(self, generation: int | None) -> bool:
+        """True when a queued update signal belongs to a superseded action."""
+
+        return self._update_shutdown or self._closing or (
+            generation is not None and generation != self._update_generation
+        )
+
+    def _update_is_stale(self, release: ReleaseInfo) -> bool:
+        """True when *release* is not newer than what is already selected.
+
+        A slower check or an older cached record must never replace a newer
+        release the user already picked (or a verified awaiting installer).
+        """
+
+        current = self.update_release
+        if current is None:
+            return False
+        try:
+            from .update import version_is_newer
+
+            return not version_is_newer(release.version, current.version)
+        except Exception:
+            return release.version == current.version
+
+    def _update_found(self, release: object, generation: int | None = None) -> None:
+        if self._update_generation_guard(generation):
+            # A newer selection, download, or shutdown superseded this result.
+            self.update_check_worker = None
+            return
         self.update_check_worker = None
         if release is None:
+            if self.update_installer is not None:
+                # Nothing newer exists, but a downloaded installer is still
+                # actionable: keep its prompt instead of hiding the bar.
+                return
             self.update_bar.hide()
             if self._manual_update_check:
                 show_message(
@@ -3926,9 +4333,14 @@ class MainWindow(QMainWindow):
                 )
             return
         assert isinstance(release, ReleaseInfo)
+        if self._update_is_stale(release):
+            return
         self.update_release = release
         self.update_installer = None
+        self.update_digest = ""
         self._view_release_only = False
+        self._update_auto_launch = False
+        self._update_intent = "download" if release.has_installer else "view"
         if release.has_installer:
             self.update_label.setText(
                 f"Clipper {release.version} is available · you have {__version__}"
@@ -3939,27 +4351,42 @@ class MainWindow(QMainWindow):
                 f"Clipper {release.version} is available · no installer in this release"
             )
             self.update_action.setText("View release")
+        self.update_action.setToolTip("")
         self.update_action.setEnabled(True)
         self.update_bar.show()
 
-    def _update_check_failed(self, message: str) -> None:
+    def _update_check_failed(
+        self, message: str, generation: int | None = None
+    ) -> None:
+        if self._update_generation_guard(generation):
+            self.update_check_worker = None
+            return
         self.update_check_worker = None
-        if self._manual_update_check:
-            self.update_bar.hide()
-            show_message(
-                self,
-                "Update check failed",
-                message,
-                kind="warning",
-                detail="You can also download the latest release from GitHub.",
-            )
+        if not self._manual_update_check:
+            return
+        if self.update_installer is not None:
+            # A downloaded update is still actionable; keep that prompt intact.
+            return
+        self.update_bar.hide()
+        show_message(
+            self,
+            "Update check failed",
+            message,
+            kind="warning",
+            detail="You can also download the latest release from GitHub.",
+        )
 
     def _update_action_clicked(self) -> None:
+        if self._update_shutdown:
+            return
         release = self.update_release
         if self._view_release_only:
             self._view_release_only = False
             if release is not None:
                 open_release_page(release)
+            return
+        if self._update_intent == "reverify":
+            self._start_pending_verification(auto=False)
             return
         if self.update_installer is not None:
             self._install_update()
@@ -3973,15 +4400,26 @@ class MainWindow(QMainWindow):
         self._download_update(release)
 
     def _download_update(self, release: ReleaseInfo) -> None:
+        if self._update_shutdown:
+            return
         if self.update_download_worker is not None and self.update_download_worker.isRunning():
             return
+        self._update_generation += 1
+        generation = self._update_generation
+        self._update_intent = "download"
         self.update_label.setText(f"Downloading Clipper {release.version}…")
         self.update_action.setText("Downloading…")
         self.update_action.setEnabled(False)
         worker = UpdateDownloadWorker(release)
         worker.progress.connect(self._download_progress)
-        worker.ready.connect(self._download_ready)
-        worker.failed.connect(self._download_failed)
+        worker.ready.connect(
+            lambda path, digest, gen=generation: self._download_ready(
+                path, digest, gen
+            )
+        )
+        worker.failed.connect(
+            lambda message, gen=generation: self._download_failed(message, gen)
+        )
         worker.finished.connect(worker.deleteLater)
         self.update_download_worker = worker
         worker.start()
@@ -3998,27 +4436,42 @@ class MainWindow(QMainWindow):
         else:
             self.update_label.setText(f"Downloading {label}… {done / (1024 * 1024):.0f} MB")
 
-    def _download_ready(self, path: str) -> None:
+    def _download_ready(
+        self, path: str, digest: str = "", generation: int | None = None
+    ) -> None:
         self.update_download_worker = None
+        if self._update_generation_guard(generation):
+            return
         release = self.update_release
         self.update_installer = Path(path)
+        self.update_digest = str(digest or "")
+        self._update_auto_launch = False
         self._view_release_only = False
+        self._update_intent = "install"
         version = release.version if release else ""
-        if release is not None:
+        if release is not None and not self._diagnostic:
             try:
-                save_pending_update(release, path)
-            except OSError:
+                # download_installer already recorded this file as a fresh,
+                # checksum/publisher-verified download, so saving it again here
+                # must not pass new_download: that would reset the retry budget
+                # a second time and could re-arm automatic installation.
+                save_pending_update(release, path, verified=True)
+            except (UpdateError, OSError):
                 pass
         self.update_label.setText(
             f"Update ready · Clipper {version} downloaded, "
             + ("signature and SHA-256 verified" if signature_enforced() else "SHA-256 verified")
         )
         self.update_action.setText("Restart and install")
+        self.update_action.setToolTip("")
         self.update_action.setEnabled(True)
         self.update_bar.show()
 
-    def _download_failed(self, message: str) -> None:
+    def _download_failed(self, message: str, generation: int | None = None) -> None:
         self.update_download_worker = None
+        if self._update_generation_guard(generation):
+            return
+        self._update_intent = "download"
         self.update_label.setText("Update download failed")
         self.update_action.setText("Retry")
         self.update_action.setEnabled(True)
@@ -4032,55 +4485,273 @@ class MainWindow(QMainWindow):
         )
 
     def _update_later(self) -> None:
-        release = self.update_release
-        installer = self.update_installer
-        if release is not None and installer is not None:
-            try:
-                save_pending_update(release, installer)
-            except OSError:
-                pass
+        # Both the fresh-download path and the verification path already saved
+        # this artifact as pending with its trusted digest. Hiding the banner
+        # must not re-hash the installer on the GUI thread or reset the retry
+        # budget, so it is a pure UI action.
         self.update_bar.hide()
 
     def _resume_pending_update(self) -> None:
-        pending = load_pending_update()
-        if pending is None:
+        """Start one background pass over a cached update, then apply it.
+
+        All local record reading (which hashes the installer) and all network
+        verification happen inside :class:`PendingVerifyWorker`; the GUI only
+        paints a progress state. A missing record leaves the window untouched.
+        """
+
+        if self._diagnostic or self._update_shutdown or self._closing:
             return
-        release, installer = pending
-        self.update_release = release
-        if not is_installed_build():
-            self.update_installer = None
-            self._view_release_only = True
-            self.update_label.setText(
-                f"Clipper {release.version} is downloaded and ready to install."
+        if (
+            self.update_installer is not None
+            or self._update_intent == "install"
+            or (
+                self.update_download_worker is not None
+                and self.update_download_worker.isRunning()
             )
-            self.update_action.setText("View release")
-            self.update_action.setEnabled(True)
-            self.update_bar.show()
+        ):
+            # A current-session download or selected install wins over a cached
+            # pending record; never override it with a stale startup result.
             return
-        self.update_installer = installer
+        self._start_pending_verification(auto=True)
+
+    def _show_pending_source_notice(self, release: ReleaseInfo) -> None:
         self.update_release = release
-        if self._busy() or self.queue_worker is not None:
-            # Something is already running; let the user pick the moment.
-            self.update_label.setText(
-                f"Clipper {release.version} is downloaded and ready to install."
-            )
-            self.update_action.setText("Restart and install")
-            self.update_action.setEnabled(True)
-            self.update_bar.show()
-            return
-        # A verified update from a previous session: apply it now. Restarting the
-        # app is the user's consent to install a downloaded update.
+        self.update_installer = None
+        self._view_release_only = True
+        self._update_auto_launch = False
+        self._update_intent = "view"
         self.update_label.setText(
-            f"Applying downloaded update - Clipper {release.version}. "
-            "The app will restart."
+            f"Clipper {release.version} is downloaded and ready. This source or "
+            "portable copy cannot replace itself; open the release page."
         )
+        self.update_action.setText("View release")
+        self.update_action.setToolTip("")
+        self.update_action.setEnabled(True)
         self.update_bar.show()
-        self._install_update(auto=True)
+
+    def _start_pending_verification(self, *, auto: bool) -> None:
+        """Start the worker pass; it owns the single local record read."""
+
+        if self._update_shutdown or self._closing:
+            return
+        if (
+            self.pending_verify_worker is not None
+            and self.pending_verify_worker.isRunning()
+        ):
+            return
+        self._update_auto_launch = bool(auto)
+        self._update_intent = "pending"
+        self._update_generation += 1
+        generation = self._update_generation
+        self._update_pending_token += 1
+        token = self._update_pending_token
+        if not auto:
+            # A user-triggered retry deserves visible progress. The automatic
+            # startup check stays silent so a missing record never flashes a
+            # banner over a normal launch.
+            self.update_label.setText("Checking the downloaded update…")
+            self.update_action.setText("Verifying…")
+            self.update_action.setEnabled(False)
+            self.update_action.setToolTip("")
+            self.update_bar.show()
+        worker = PendingVerifyWorker(generation=generation, token=token)
+        worker.finished_with.connect(
+            lambda payload, gen=generation, tok=token: self._pending_verified(
+                payload, gen, tok
+            )
+        )
+        worker.finished.connect(
+            lambda current=worker: self._pending_worker_finished(current)
+        )
+        self.pending_verify_worker = worker
+        worker.start()
+
+    def _pending_worker_finished(self, worker=None) -> None:
+        # The built-in finished signal fires after run() returns, so this is the
+        # one safe place to drop the last reference and let Qt delete the thread.
+        # Never clear a newer worker that replaced this one.
+        if worker is not None and worker is not self.pending_verify_worker:
+            worker.deleteLater()
+            return
+        current = self.pending_verify_worker
+        if current is not None:
+            current.deleteLater()
+            self.pending_verify_worker = None
+
+    def _pending_verified(
+        self, payload: object, generation: int | None = None, token: int | None = None
+    ) -> None:
+        # Never act on a result from a superseded pass, a closing window, or the
+        # worker a newer selection already replaced.
+        if not isinstance(payload, dict):
+            return
+        if self._update_generation_guard(generation):
+            return
+        if token is not None and token != self._update_pending_token:
+            return
+        kind = str(payload.get("kind") or "")
+        message = str(payload.get("message") or "").strip()
+        release = payload.get("release")
+        installer = payload.get("installer")
+        if kind == "none":
+            # No cached update: leave the window exactly as it was.
+            self._update_auto_launch = False
+            self._update_intent = ""
+            self.update_action.setText("")
+            self.update_action.setEnabled(True)
+            self.update_bar.hide()
+            return
+        if not isinstance(release, ReleaseInfo):
+            return
+        if kind == "portable":
+            # Source/portable copies cannot replace themselves. Do not keep the
+            # cached path on the launch field at all; only a release-page view.
+            self._show_pending_source_notice(release)
+            return
+        if kind == "verified":
+            self.update_release = release
+            if isinstance(installer, Path):
+                self.update_installer = installer
+            self.update_digest = str(payload.get("digest") or "")
+            if not self.update_digest:
+                # Cannot launch trusted bytes: keep it manual-only, and let the
+                # next click re-run verification instead of a fake install.
+                self._show_pending_unconfirmed(
+                    release, "The installer could not be confirmed for this session."
+                )
+                return
+            if not bool(payload.get("manual_allowed", True)):
+                self.update_installer = None
+                self._view_release_only = True
+                self._update_auto_launch = False
+                self._update_intent = "view"
+                self.update_label.setText(
+                    f"Clipper {release.version} could not be confirmed. Open the "
+                    "release page to download it again."
+                )
+                self.update_action.setText("View release")
+                self.update_action.setToolTip(message or "")
+                self.update_action.setEnabled(True)
+                self.update_bar.show()
+                return
+            if self._update_auto_launch and bool(payload.get("automatic_allowed")):
+                self._update_auto_launch = False
+                self.update_label.setText(
+                    f"Applying downloaded update - Clipper {release.version}. "
+                    "The app will restart."
+                )
+                self.update_bar.show()
+                self._install_update(auto=True)
+                return
+            # Verified, but automatic is disarmed (busy, a failed helper
+            # attempt, or a user retry). This is a working manual install.
+            self._show_pending_manual(release, str(payload.get("reason") or ""))
+            return
+        if kind == "transient":
+            # Keep the cached download for a retry, but never expose it as a
+            # launchable verified path.
+            self.update_release = release
+            self.update_installer = None
+            self.update_digest = ""
+            self._update_auto_launch = False
+            self._update_intent = "reverify"
+            self.update_label.setText(
+                f"Clipper {release.version} is downloaded, but it could not be "
+                "verified yet. Retry verification or open the release page."
+            )
+            self.update_action.setText("Retry verification")
+            self.update_action.setToolTip(message or "Could not reach GitHub.")
+            self.update_action.setEnabled(True)
+            self.update_bar.show()
+            return
+        # Definitive failure: never expose an untrusted installer path.
+        self.update_installer = None
+        self.update_digest = ""
+        self._update_auto_launch = False
+        self._update_intent = "download"
+        self._view_release_only = False
+        self.update_release = release
+        self.update_label.setText(
+            f"The cached Clipper {release.version} download could not be trusted. "
+            "Download it again or open the release page."
+        )
+        self.update_action.setText(
+            "Download update" if release.has_installer else "View release"
+        )
+        self.update_action.setToolTip(message or "")
+        self.update_action.setEnabled(True)
+        self.update_bar.show()
+
+    def _show_pending_unconfirmed(self, release: ReleaseInfo, reason: str) -> None:
+        self.update_release = release
+        self.update_installer = None
+        self.update_digest = ""
+        self._update_auto_launch = False
+        self._update_intent = "reverify"
+        self.update_label.setText(
+            f"Clipper {release.version} is downloaded, but it is not confirmed yet."
+        )
+        self.update_action.setText("Retry verification")
+        self.update_action.setToolTip(reason)
+        self.update_action.setEnabled(True)
+        self.update_bar.show()
+
+    def _show_pending_manual(self, release: ReleaseInfo, reason: str = "") -> None:
+        self._update_intent = "install"
+        self._update_auto_launch = False
+        self._update_reason = reason
+        self.update_label.setText(
+            f"Clipper {release.version} is downloaded and ready to install."
+        )
+        self.update_action.setText("Restart and install")
+        self.update_action.setToolTip(reason or "")
+        self.update_action.setEnabled(True)
+        self.update_bar.show()
+        if reason:
+            # Persistent, visible reason: no auto-close and no retry loop.
+            self.status.setText(f"Update: {reason}")
+
+    def _can_auto_install(self) -> bool:
+        """Auto-apply only while the app is idle and not shutting down.
+
+        ``QApplication`` has no ``isActiveWindow``; that is a ``QWidget``
+        method, so a foreground check here would throw and silently disable
+        every automatic startup install.
+        """
+
+        if self._diagnostic or self._update_shutdown or self._closing:
+            return False
+        if self._busy():
+            return False
+        if self.queue_worker is not None:
+            return False
+        return True
 
     def _install_update(self, auto: bool = False) -> None:
         release = self.update_release
         installer = self.update_installer
         if release is None or installer is None:
+            return
+        if self._update_shutdown:
+            return
+        if auto and not self._can_auto_install():
+            # Deferred queued actions only ever install a verified installer,
+            # and never while busy, background, or shutting down.
+            self._update_auto_launch = False
+            self._show_pending_manual(release, self._update_reason)
+            return
+        digest = self.update_digest or (verified_installer_digest(installer) or "")
+        if not digest:
+            # No in-process trust record: never launch unverified bytes.
+            self.update_label.setText("This update needs verification first")
+            if is_installed_build():
+                self.update_action.setText("Verify update")
+                self._update_intent = "reverify"
+            else:
+                self.update_action.setText("View release")
+                self._view_release_only = True
+            self.update_action.setEnabled(True)
+            self.update_bar.show()
             return
         if not is_installed_build():
             show_message(
@@ -4091,17 +4762,44 @@ class MainWindow(QMainWindow):
             )
             open_release_page(release)
             return
+        self._update_auto_launch = False
+        self.update_digest = digest
+        if self._busy():
+            if auto:
+                # Never replace the app under an active job.
+                self._show_pending_manual(release, self._update_reason)
+                return
+            if not ask_confirm(
+                self,
+                "Restart and install?",
+                "A job is still running. Clipper will cancel it, quit, and then "
+                "install the update.",
+                confirm="Restart and install",
+                kind="warning",
+            ):
+                self._show_pending_manual(release, self._update_reason)
+                return
         try:
-            launch_installer(installer, wait_pid=os.getpid(), relaunch=True)
+            launch_installer(
+                installer,
+                wait_pid=os.getpid(),
+                relaunch=True,
+                release=release,
+                automatic=bool(auto),
+            )
         except UpdateError as exc:
-            self.update_label.setText("Could not start the installer")
-            self.update_action.setText("Retry install")
+            reason = str(exc).strip() or "Could not start the installer."
+            self.update_label.setText("The update could not be started")
+            self.update_action.setText("Restart and install")
+            self.update_action.setToolTip(reason)
             self.update_action.setEnabled(True)
+            self.update_bar.show()
+            self.status.setText(f"Update: {reason}")
             show_message(
                 self,
                 "Could not start installer",
-                str(exc),
-                kind="critical",
+                reason,
+                kind="warning",
             )
             return
         self.update_label.setText(f"Installing Clipper {release.version}…")
@@ -4573,6 +5271,7 @@ class MainWindow(QMainWindow):
         self.worker.file_done.connect(self._on_file_analyzed)
         self.worker.done.connect(self._on_analyzed)
         self.worker.failed.connect(self._on_failed)
+        self._job_epoch += 1
         self.worker.start()
 
     def _on_progress(self, fraction: float, message: str) -> None:
@@ -4740,10 +5439,9 @@ class MainWindow(QMainWindow):
                 item.setData(0, ROLE_INDEX, index)
                 item.setData(0, ROLE_NAME, analysis.name)
                 item.setData(0, ROLE_CLIP_ID, clip.id)
-                if index < len(analysis.previews):
-                    preview = analysis.previews[index]
-                    if Path(preview).is_file():
-                        item.setData(0, ROLE_PREVIEW, preview)
+                preview = _preview_for_clip(analysis, index)
+                if preview:
+                    item.setData(0, ROLE_PREVIEW, preview)
                 item.setToolTip(0, "Uncheck to reject this clip in the Library and skip Export selected.")
                 item.setToolTip(1, analysis.path)
                 meta = clip.reason
@@ -4867,9 +5565,9 @@ class MainWindow(QMainWindow):
                 continue
             clips = [analysis.clips[i] for i in indices if i < len(analysis.clips)]
             previews = [
-                analysis.previews[i]
+                _preview_for_clip(analysis, i)
                 for i in indices
-                if i < len(analysis.previews)
+                if i < len(analysis.clips)
             ]
             files.append(replace(analysis, clips=clips, previews=previews))
         if not files:
@@ -5185,11 +5883,31 @@ class MainWindow(QMainWindow):
         self.export_worker.progress.connect(self._on_progress)
         self.export_worker.done.connect(self._on_exported)
         self.export_worker.failed.connect(self._on_export_failed)
+        self._job_epoch += 1
         self.export_worker.start()
 
     def _on_exported(self, result) -> None:
         self._set_running(False)
-        self.progress.setValue(100)
+        cancelled = bool(getattr(result, "cancelled", False))
+        completed = len(getattr(result, "outputs", []) or [])
+        if not cancelled:
+            self.progress.setValue(100)
+        else:
+            # A cancelled run has a real completed portion; showing a full bar
+            # would claim an export that never finished.
+            self.progress.setValue(
+                max(
+                    0,
+                    min(
+                        99,
+                        int(
+                            100
+                            * completed
+                            / max(1, int(getattr(result, "clips_total", 0) or 1))
+                        ),
+                    ),
+                )
+            )
         self.last_output_dir = str(Path(self.output_edit.text().strip()).resolve())
         history_error = ""
         if self.library_scan_id and getattr(result, "items", None):
@@ -5208,7 +5926,7 @@ class MainWindow(QMainWindow):
                     clip.exports = clip.exports[-20:]
         if result.errors:
             self.export_status.setText(
-                f"{len(result.outputs)} exported, {len(result.errors)} failed."
+                f"{completed} exported, {len(result.errors)} failed."
                 + (f" Library history failed: {history_error}" if history_error else "")
             )
             detail = "\n".join(result.errors[:8])
@@ -5222,12 +5940,23 @@ class MainWindow(QMainWindow):
                 detail,
                 kind="warning",
             )
+        elif cancelled:
+            extra = f" {result.warnings[0]}" if result.warnings else ""
+            if history_error:
+                extra += f" Library history failed: {history_error}"
+            if completed:
+                self.export_status.setText(
+                    f"Export cancelled after {completed} clip(s). "
+                    f"Finished clips are kept.{extra}"
+                )
+            else:
+                self.export_status.setText(f"Export cancelled before any clip finished.{extra}")
         else:
             extra = f" {result.warnings[0]}" if result.warnings else ""
             if history_error:
                 extra += f" Library history failed: {history_error}"
             self.export_status.setText(
-                f"Exported {len(result.outputs)} clip(s).{extra}"
+                f"Exported {completed} clip(s).{extra}"
             )
         self.open_folder.setEnabled(True)
         self._show_evidence(self._clip_for_id(str(self.tree.currentItem().data(0, ROLE_CLIP_ID) or "")) if self.tree.currentItem() else None)
@@ -5298,6 +6027,8 @@ class MainWindow(QMainWindow):
         )
 
     def _pause_for_game(self) -> str | None:
+        if self._diagnostic:
+            return None
         if not self.game_guard.isChecked():
             return None
         from .gameguard import detect_running_game
@@ -5305,7 +6036,7 @@ class MainWindow(QMainWindow):
         return detect_running_game()
 
     def _poll_game(self) -> None:
-        if not hasattr(self, "game_guard"):
+        if self._diagnostic or not hasattr(self, "game_guard"):
             return
         if not self.game_guard.isChecked():
             self._detected_game = None
@@ -5321,11 +6052,22 @@ class MainWindow(QMainWindow):
         self._detected_game = game
         if not self._busy() and self.vlm_available:
             model = self._current_ai_model()
-            threading.Thread(
-                target=unload_model,
-                args=(model,),
-                daemon=True,
-            ).start()
+            # Only the backend that is actually holding a Clipper model is
+            # touched: any owned bundled runtime is stopped, and only the
+            # selected Ollama model (never another app's) is unloaded.
+            self._ai_release.set()
+            epoch = self._job_epoch
+
+            def release() -> None:
+                try:
+                    _release_ai_backend(
+                        model,
+                        lambda: self._job_epoch == epoch and not self._busy(),
+                    )
+                finally:
+                    self._ai_release.clear()
+
+            threading.Thread(target=release, daemon=True).start()
 
     def eventFilter(self, obj, event):  # noqa: N802
         # Child widgets swallow mouse presses, so the main window never sees a
@@ -5490,6 +6232,26 @@ class MainWindow(QMainWindow):
         return super().nativeEvent(event_type, message)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        # Ask before touching anything. Cancelling workers, reclaiming media, or
+        # writing settings first would make a refused Quit destructive.
+        running = bool(
+            (self.worker and self.worker.isRunning())
+            or (self.queue_worker and self.queue_worker.isRunning())
+            or (self.export_worker and self.export_worker.isRunning())
+        )
+        if running and not self._update_shutdown:
+            if not ask_confirm(
+                self,
+                "Quit Clipper?",
+                "A job is still running. Cancel it and quit?",
+                confirm="Quit",
+                kind="warning",
+            ):
+                event.ignore()
+                return
+        # Past the prompt: from here, queued update signals must not launch or
+        # close anything.
+        self._closing = True
         if getattr(self, "_meta_dirty", False):
             self._save_clip_meta()
         self.preview_player.release_media()
@@ -5507,23 +6269,11 @@ class MainWindow(QMainWindow):
         self.ollama_poll_timer.stop()
         if hasattr(self, "workflow_timer"):
             self.workflow_timer.stop()
+        if hasattr(self, "game_timer"):
+            self.game_timer.stop()
         for dialog in self.findChildren(ClipPreviewDialog):
             dialog.close()
-        running = bool(
-            (self.worker and self.worker.isRunning())
-            or (self.queue_worker and self.queue_worker.isRunning())
-            or (self.export_worker and self.export_worker.isRunning())
-        )
         if running:
-            if not self._update_shutdown and not ask_confirm(
-                self,
-                "Quit Clipper?",
-                "A job is still running. Cancel it and quit?",
-                confirm="Quit",
-                kind="warning",
-            ):
-                event.ignore()
-                return
             self.cancel_current()
             terminate_active_processes()
             for worker in (self.worker, self.queue_worker, self.export_worker):
@@ -5534,16 +6284,33 @@ class MainWindow(QMainWindow):
         if self._queue_job_id:
             self.workflow.requeue(self._queue_job_id)
             self._queue_job_id = None
-        for worker in (self.update_check_worker, self.update_download_worker):
+        self._update_generation += 1
+        pending_worker = self.pending_verify_worker
+        for worker in (
+            self.update_check_worker,
+            self.update_download_worker,
+            pending_worker,
+        ):
             if worker and worker.isRunning():
                 worker.requestInterruption()
                 if not worker.wait(3000):
                     worker.terminate()
                     worker.wait(500)
+        self.update_check_worker = None
+        self.update_download_worker = None
+        self.pending_verify_worker = None
+        if pending_worker is not None:
+            # One local load/hash may be in flight; deleting a running QThread
+            # aborts the process, so only delete after it has actually stopped.
+            if pending_worker.isRunning():
+                pending_worker.terminate()
+                pending_worker.wait(1000)
+            pending_worker.deleteLater()
+        self._update_auto_launch = False
         if self.update_installer is not None and not self._update_shutdown:
             cleanup_download(self.update_installer)
         model = self._current_ai_model()
-        if model:
+        if model and not self._diagnostic:
             try:
                 unload_model(model, timeout=3.0)
             except Exception:
@@ -5555,7 +6322,8 @@ class MainWindow(QMainWindow):
             self.workflow.save()
         except WorkflowError:
             pass
-        self._save_settings()
+        if not self._diagnostic:
+            self._save_settings()
         event.accept()
 
 
@@ -5856,7 +6624,7 @@ def main(argv: list[str] | None = None) -> int:
             kind="warning",
         )
         return 0
-    window = MainWindow(initial_input=args.input)
+    window = MainWindow(initial_input=args.input, diagnostic=not interactive)
     window._instance_lock = instance_lock
     window.show()
 
@@ -5874,7 +6642,23 @@ def main(argv: list[str] | None = None) -> int:
             app.quit()
 
         QTimer.singleShot(900, capture)
+    if not interactive:
+        # A diagnostic instance deliberately skips the instance lock so it can
+        # run next to the interactive app. Its throwaway storage is cleaned up
+        # only after the event loop has finished with the window.
+        app.aboutToQuit.connect(lambda: _cleanup_diagnostic_dir(window))
     return app.exec()
+
+
+def _cleanup_diagnostic_dir(window: "MainWindow") -> None:
+    folder = getattr(window, "_diagnostic_dir", None)
+    if folder is None:
+        return
+    window._diagnostic_dir = None
+    try:
+        shutil.rmtree(folder, ignore_errors=True)
+    except OSError:
+        pass
 
 
 if __name__ == "__main__":

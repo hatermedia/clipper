@@ -143,3 +143,61 @@ def test_audio_reading_is_none_without_the_omni_model(
     assert (
         listen_clip(video, wav, 0.0, 10.0, [], audio=None, bins=bins) is None
     )
+
+
+def _tone_verdict(speech: str, **overrides: object) -> dict[str, object]:
+    verdict: dict[str, object] = {
+        "speech": speech,
+        "tone": "sarcastic",
+        "laughter": False,
+        "shouting": False,
+        "proof": "the tone",
+    }
+    verdict.update(overrides)
+    return verdict
+
+
+def test_two_shared_words_back_a_tone_claim() -> None:
+    chunk = _verdict_to_chunk(
+        _tone_verdict("You fucking idiot"),
+        0.0,
+        5.0,
+        "That's how it works, bro. You fucking idiot!",
+        0.0,
+    )
+    assert chunk.overlap == pytest.approx(1.0)
+    assert chunk.trusted is True
+
+
+def test_one_shared_word_is_not_enough_for_a_tone_claim() -> None:
+    # Three heard words, but Whisper only corroborates "fucking": the old
+    # ratio test passed at 1/3 >= 0.25 even though just one word overlapped.
+    chunk = _verdict_to_chunk(
+        _tone_verdict("fucking stupid moron"),
+        0.0,
+        5.0,
+        "You fucking idiot!",
+        0.0,
+    )
+    assert chunk.overlap == pytest.approx(1 / 3)
+    assert chunk.trusted is False
+    assert chunk.score < 0.2
+
+
+def test_acoustic_fallback_still_trusts_an_unclear_line() -> None:
+    laughter = _verdict_to_chunk(
+        _tone_verdict("fucking stupid moron", laughter=True, tone="playful"),
+        0.0,
+        5.0,
+        "You fucking idiot!",
+        0.30,
+    )
+    shouting = _verdict_to_chunk(
+        _tone_verdict("fucking stupid moron", shouting=True, tone="angry"),
+        0.0,
+        5.0,
+        "You fucking idiot!",
+        0.60,
+    )
+    assert laughter.trusted is True
+    assert shouting.trusted is True
