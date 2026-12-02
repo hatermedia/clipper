@@ -337,13 +337,18 @@ def test_candidate_is_validated_before_publish() -> None:
     assert "clipper-$version-windows-x64-native.zip" in validate
     assert "Get-FileHash" in validate
     assert "SHA-256 mismatch" in validate
-    # v0.9.5 upgrades over the verified public v0.9.4 installer.
+    # v0.9.5 never published; v0.9.6 upgrades over the verified public v0.9.4
+    # installer (existing release untouched), then checks 0.9.6 itself.
     assert (
         "6bd1d8c9ab0f5e3ab9113c48f7bf19477d1d7bb8c5f0ad9d157a2720eb85fce1" in validate
     )
-    assert "'0.9.5' = @{" in validate
+    assert "'0.9.6' = @{" in validate
     assert "Tag = 'v0.9.4'" in validate
     assert "Version = '0.9.4'" in validate
+    # Only the unpublished 0.9.5 key was moved; no other version gets a
+    # predecessor and no old public release is republished.
+    assert "'0.9.5' = @{" not in validate
+    assert "Assert-InstalledVersion $version \"candidate installer $version\" $head" in validate
     # The predecessor is downloaded from the public release at a versioned URL.
     assert "https://github.com/hatermedia/clipper/releases/download/" in validate
     assert "ClipperSetup-$oldVersion.exe" in validate
@@ -400,6 +405,8 @@ def test_validate_step_checks_build_info_with_crlf_text(tmp_path: Path) -> None:
     helper = _extract_powershell_function(validate, "Test-BuildInfoLine")
 
     commit = "0123456789abcdef0123456789abcdef01234567"
+    # The version string here is arbitrary: this exercises line-ending handling,
+    # not any particular release's predecessor mapping.
     lines = [
         "Clipper 0.9.5",
         f"Commit: {commit}",

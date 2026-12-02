@@ -4,10 +4,15 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
-## [0.9.5] - 2026-12-02
+## [0.9.6] - 2026-12-03
 
 A security and reliability audit of the updater, exports, the local web UI,
 and long-recording handling. No new models.
+
+The same changes were prepared as 0.9.5, which was tagged but never
+published: its release build stopped before upload at the payload sanitizer,
+which rejected upstream wheel debug paths. 0.9.6 is the release that carries
+them.
 
 ### Security
 
@@ -79,6 +84,15 @@ and long-recording handling. No new models.
   verified late event is kept inside the shortened cut instead of being missed
   because the recording is long. Malformed HUD timestamps are repaired instead
   of reaching clip evidence.
+
+## [0.9.5] - 2026-12-02
+
+Tagged but never published. The release build stopped before upload in the
+payload sanitizer, which rejected upstream wheel debug paths inside bundled
+native extension modules (`_internal\scipy\*.pyd`, `_internal\tokenizers\*.pyd`,
+`_internal\shapely\*.pyd`, and others). No installer or portable zip was ever
+distributed under this version, and the existing v0.9.5 tag is kept as-is. The
+fixes it prepared ship in 0.9.6.
 
 ## [0.9.4] - 2026-11-30
 

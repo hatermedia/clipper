@@ -51,18 +51,63 @@ GENERIC_USER_PATH_TEXT = re.compile(
 FILE_URL_TEXT = re.compile(r"file:///[A-Za-z]:/", re.IGNORECASE)
 BUILD_ROOT = Path(__file__).resolve().parents[1]
 
+# GitHub-hosted Windows runners use a single standardized public profile. The
+# upstream wheels they build embed that account in debug/source strings inside
+# otherwise unchanged native extensions, so it is not a private machine leak.
+HOSTED_RUNNER_ROOT_RE = re.compile(
+    r"[A-Za-z]:[\\/]Users[\\/]runneradmin", re.IGNORECASE
+)
+# Match the profile account itself, so a bare NUL-terminated profile in a binary
+# is still detected. The trailing lookahead is an account-name word boundary, not
+# a separator requirement: ``...\runneradmin\x00`` must still be found.
+HOSTED_RUNNER_PROFILE_RE = re.compile(
+    rb"[A-Za-z]:[\\/]Users[\\/]runneradmin(?![A-Za-z0-9_.-])", re.IGNORECASE
+)
 
-def _personal_paths() -> tuple[str, ...]:
-    candidates = {str(BUILD_ROOT)}
-    try:
-        candidates.add(str(Path.home()))
-    except RuntimeError:
-        pass
-    profile = os.environ.get("USERPROFILE")
-    if profile:
-        candidates.add(profile)
+# Bytes that legitimately terminate an embedded path string in a native binary.
+_HOSTED_PATH_TERMINATORS = frozenset(b"\x00\r\n\t")
+
+# Strict, complete shapes for the only hosted-runner strings that are known to
+# ship inside verified upstream wheels. Each pattern is anchored at the profile
+# root. ``dirs`` may contain ``..`` (crates such as rustls store
+# ``src/crypto/aws_lc_rs/../ring/quic.rs``); the directory components are then
+# validated so a path cannot be extended or escape its own crate.
+_HOSTED_RUNNER_TOKEN_PATTERNS = {
+    "cargo-source": re.compile(
+        rb"[A-Za-z]:[\\/]Users[\\/]runneradmin"
+        rb"[\\/]\.cargo[\\/]registry[\\/]src[\\/]index\.crates\.io-[0-9a-f]{8,32}"
+        rb"[\\/][A-Za-z0-9_][A-Za-z0-9_.+-]*-\d+(?:\.\d+)+(?:[-+][A-Za-z0-9.+-]+)?"
+        rb"(?P<dirs>(?:[\\/](?:[A-Za-z0-9_+-]+|\.\.))*)[\\/]"
+        rb"(?P<file>[A-Za-z0-9_+-]+(?:\.[A-Za-z0-9_+-]+)*\.(?:rs|c|cc|cpp|cxx|h|hpp))"
+        rb"(?::\d+(?::\d+)?)?"
+        rb"(?:(?![A-Za-z]:[\\/])[A-Za-z0-9_:.])*",
+        re.IGNORECASE,
+    ),
+    "numpy-cython-include": re.compile(
+        rb"[A-Za-z]:[\\/]Users[\\/]runneradmin"
+        rb"[\\/]AppData[\\/]Local[\\/]Temp[\\/]build-env-[A-Za-z0-9_-]+"
+        rb"[\\/]Lib[\\/]site-packages[\\/]numpy[\\/]"
+        rb"__init__\.(?:cython-\d+\.)?pxd"
+        rb"(?::\d+(?::\d+)?)?",
+        re.IGNORECASE,
+    ),
+}
+
+# Only these verified third-party native vendor namespaces may contain the
+# recognized strings above. A path in any other binary or namespace still fails.
+HOSTED_RUNNER_VENDOR_PATTERNS = {
+    "hf_xet": frozenset({"cargo-source"}),
+    "pydantic_core": frozenset({"cargo-source"}),
+    "tokenizers": frozenset({"cargo-source"}),
+    "watchfiles": frozenset({"cargo-source"}),
+    "scipy": frozenset({"numpy-cython-include"}),
+    "shapely": frozenset({"numpy-cython-include"}),
+}
+
+
+def _path_variants(values: tuple[str, ...]) -> tuple[str, ...]:
     expanded: set[str] = set()
-    for value in candidates:
+    for value in values:
         normalized = value.rstrip("\\/")
         if not normalized:
             continue
@@ -72,8 +117,132 @@ def _personal_paths() -> tuple[str, ...]:
     return tuple(sorted(expanded))
 
 
+def _profile_values() -> tuple[str, ...]:
+    values: list[str] = []
+    try:
+        values.append(str(Path.home()))
+    except RuntimeError:
+        pass
+    profile = os.environ.get("USERPROFILE")
+    if profile:
+        values.append(profile)
+    return tuple(values)
+
+
+def _is_hosted_runner_root(value: str) -> bool:
+    return HOSTED_RUNNER_ROOT_RE.fullmatch(value.rstrip("\\/")) is not None
+
+
+def _personal_paths() -> tuple[str, ...]:
+    # BUILD_ROOT is always fatal, even if a build ever ran as the hosted
+    # account. The standardized hosted profile itself is excluded from the
+    # generic profile scan because it is handled by the dedicated vendor check
+    # below, which still fails every occurrence that is not a recognized
+    # upstream build path.
+    values = [str(BUILD_ROOT)]
+    for candidate in _profile_values():
+        if _is_hosted_runner_root(candidate):
+            continue
+        values.append(candidate)
+    return _path_variants(tuple(values))
+
+
 def _personal_path_bytes() -> tuple[bytes, ...]:
     return tuple(value.encode("utf-8", errors="ignore") for value in _personal_paths())
+
+
+def _vendor_namespace(rel: Path) -> str | None:
+    parts = rel.parts
+    if parts and parts[0] == "_internal":
+        parts = parts[1:]
+    if len(parts) < 2:
+        return None
+    return parts[0]
+
+
+def _cargo_token_is_valid(match: re.Match[bytes]) -> bool:
+    """Validate a Cargo source path without allowing extension or escape.
+
+    ``dirs`` may contain single-level ``..`` components (crates such as rustls
+    store ``src/crypto/aws_lc_rs/../ring/quic.rs``), but a normalized path may
+    never climb above the crate root.
+    """
+    dirs = match.group("dirs")
+    depth = 0
+    # Split on both Windows separators: a mixed path such as
+    # ``\src/../../private`` must not be miscounted as a single component.
+    for part in re.split(rb"[\\/]", dirs):
+        if not part or part == b".":
+            continue
+        if part == b"..":
+            depth -= 1
+            if depth < 0:
+                return False
+        else:
+            depth += 1
+    return True
+
+
+def _hosted_token_right_boundary_ok(data: bytes, end: int) -> bool:
+    """Reject a recognized token that continues as a longer path.
+
+    A genuine upstream source string ends at a string terminator or immediately
+    before the next independently validated absolute path. A following ``/`` or
+    ``\\`` means the "recognized" prefix is really part of a longer path (for
+    example ``...\\src\\lib.rs\\..\\..\\private``), so it must not be excused.
+    """
+    following = data[end : end + 1]
+    if not following or following[0] in _HOSTED_PATH_TERMINATORS:
+        return True
+    if (
+        following[0:1].isalpha()
+        and data[end + 1 : end + 2] == b":"
+        and data[end + 2 : end + 3] in (b"\\", b"/")
+    ):
+        return True
+    return False
+
+
+def _hosted_runner_token_is_recognized(
+    data: bytes, start: int, kinds: frozenset[str]
+) -> bool:
+    for kind in kinds:
+        match = _HOSTED_RUNNER_TOKEN_PATTERNS[kind].match(data, start)
+        if match is None:
+            continue
+        token = match.group(0).lower()
+        # A recognized upstream source path never names this project, so a
+        # smuggled project path cannot hide behind one.
+        if b"clipper" in token:
+            continue
+        if kind == "cargo-source" and not _cargo_token_is_valid(match):
+            continue
+        if not _hosted_token_right_boundary_ok(data, match.end()):
+            continue
+        return True
+    return False
+
+
+def _hosted_runner_category(path: Path, dist: Path, data: bytes) -> str | None:
+    """Return a failure category for hosted-runner paths, or None if excused."""
+    rel = path.relative_to(dist)
+    vendor = _vendor_namespace(rel)
+    kinds = (
+        HOSTED_RUNNER_VENDOR_PATTERNS.get(vendor)
+        if vendor is not None and path.suffix.lower() == ".pyd"
+        else None
+    )
+    if not kinds:
+        if vendor is not None and path.suffix.lower() == ".pyd":
+            return "hosted runner profile path in an unverified native module"
+        return "hosted runner profile path in a non-vendor file"
+    for match in HOSTED_RUNNER_PROFILE_RE.finditer(data):
+        if not _hosted_runner_token_is_recognized(data, match.start(), kinds):
+            return (
+                "extra hosted runner path beyond the recognized upstream "
+                "build paths"
+            )
+    return None
 
 
 def _tool_versions() -> dict[str, str]:
@@ -213,6 +382,11 @@ def assert_clean(dist: Path, version: str, commit: str = "") -> None:
         if any(value.lower() in lowered for value in personal):
             errors.append(f"build machine path in {path.relative_to(dist)}")
             continue
+        if HOSTED_RUNNER_PROFILE_RE.search(data):
+            category = _hosted_runner_category(path, dist, data)
+            if category is not None:
+                errors.append(f"{category}: {path.relative_to(dist)}")
+                continue
         text: str | None = None
         if suffix in TEXT_SUFFIXES or path.name in TEXT_NAMES:
             text = data.decode("utf-8", errors="replace")

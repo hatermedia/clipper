@@ -437,9 +437,9 @@ jobs:
       # published, the candidate artifacts from the previous step are
       # exercised on this disposable runner: bytes are authenticated against
       # the same versioned SHA256SUMS that will be uploaded, the installer is
-      # installed (over a known public release for v0.9.5), the real GUI is
-      # smoke-tested, and everything is uninstalled again. Any failure aborts
-      # before `gh release create` runs, so a broken candidate is never
+      # installed (over the known public v0.9.4 release for v0.9.6), the real
+      # GUI is smoke-tested, and everything is uninstalled again. Any failure
+      # aborts before `gh release create` runs, so a broken candidate is never
       # published. Nothing here builds, downloads models, or mutates a
       # published release.
       - name: Validate candidate installer (upgrade, smoke, uninstall)
@@ -507,12 +507,20 @@ jobs:
             }
             Write-Host "Checksum OK: $name $actual"
           }
-          # Both checksum files are uploaded and must describe exactly the same
-          # artifacts; build_installer.ps1 writes them from one line list.
-          if ((Get-Content $versionedSums -Raw) -ne (Get-Content $genericSums -Raw)) {
-            throw 'SHA256SUMS.txt and SHA256SUMS-<version>.txt differ; the published checksum files must agree.'
+          # Both checksum files are uploaded and must describe the same
+          # artifacts. build_installer.ps1 writes them from one line list, but
+          # compare the parsed maps rather than raw bytes: the checked property
+          # is that the published digests agree, not the files' line endings.
+          $genericMap = Read-ChecksumMap $genericSums
+          if ($genericMap.Count -ne $sums.Count) {
+            throw "SHA256SUMS.txt lists $($genericMap.Count) files but SHA256SUMS-$version.txt lists $($sums.Count); the published checksum files must agree."
           }
-          Write-Host "Checksum files agree: $versionedSums == $genericSums"
+          foreach ($name in $sums.Keys) {
+            if (-not $genericMap.ContainsKey($name) -or $genericMap[$name] -ne $sums[$name]) {
+              throw "SHA256SUMS.txt disagrees with SHA256SUMS-$version.txt about $name; the published checksum files must agree."
+            }
+          }
+          Write-Host "Checksum files agree on $($sums.Count) entries"
 
           # --- Process helpers ----------------------------------------------
           function Wait-ForExit([System.Diagnostics.Process]$Process, [int]$TimeoutSeconds, [string]$What) {
@@ -608,7 +616,8 @@ jobs:
           }
 
           # --- Optional previous release ------------------------------------
-          # v0.9.5 is the first tag that runs this validation; it upgrades over
+          # v0.9.5 never published (its packaging failed before upload), so
+          # v0.9.6 is the first tag that runs this validation. It upgrades over
           # the published v0.9.4 installer, whose bytes are pinned below and
           # authenticated before execution. Later tags validate a fresh install
           # instead of hardcoding a predecessor: the older releases predate
@@ -616,7 +625,7 @@ jobs:
           # derived reliably for every future tag. The fresh path still covers
           # install, payload metadata, smoke and uninstall.
           $predecessors = @{
-            '0.9.5' = @{
+            '0.9.6' = @{
               Tag = 'v0.9.4'
               Version = '0.9.4'
               Sha256 = '6bd1d8c9ab0f5e3ab9113c48f7bf19477d1d7bb8c5f0ad9d157a2720eb85fce1'

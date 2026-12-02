@@ -2,6 +2,10 @@
 
 Windows x64 release.
 
+> **Status:** tagged but not published. The release build stopped before upload
+> in the payload sanitizer, so no installer or portable zip exists for 0.9.5.
+> The changes below ship in [`RELEASE_NOTES_v0.9.6.md`](RELEASE_NOTES_v0.9.6.md).
+
 A security and reliability pass over updates, exports, the local web UI, and
 long recordings. No new models.
 

@@ -777,6 +777,444 @@ def test_payload_sanitizer_removes_python_cache_directories(
     assert not sbom.exists()
 
 
+HOSTED_RUNNER_PROFILE = "C:\\Users\\runneradmin"
+HOSTED_CARGO_SOURCE = (
+    HOSTED_RUNNER_PROFILE
+    + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+    + "\\pyo3-0.30.1\\src\\types\\sequence.rs"
+)
+HOSTED_CARGO_SYMBOL = (
+    HOSTED_RUNNER_PROFILE
+    + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+    + "\\hyper-util-0.1.20\\src\\client\\legacy\\pool.rs:492"
+    + "hyper_util::client::legacy::pool"
+)
+HOSTED_NUMPY_INCLUDE = (
+    "C:/Users/runneradmin/AppData/Local/Temp/build-env-9ejn_n2c"
+    "/Lib/site-packages/numpy/__init__.cython-30.pxd"
+)
+
+
+def _binary_with(*chunks: str) -> bytes:
+    payload = bytearray(b"\x00\x01\x02header")
+    for chunk in chunks:
+        payload += chunk.encode("utf-8", errors="replace") + b"\x00"
+    return bytes(payload)
+
+
+def _sanitizer_env(profile: str | None) -> dict[str, str]:
+    env = dict(os.environ)
+    if profile is None:
+        env.pop("USERPROFILE", None)
+    else:
+        env["USERPROFILE"] = profile
+    return env
+
+
+def _run_sanitizer(
+    dist: Path,
+    *,
+    profile: str | None = None,
+    commit: str = "abc123",
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(PACKAGING / "sanitize_payload.py"),
+            "--dist",
+            str(dist),
+            "--version",
+            "0.9.6",
+            "--commit",
+            commit,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=_sanitizer_env(profile),
+    )
+
+
+def _payload(tmp_path: Path) -> tuple[Path, Path]:
+    dist = tmp_path / "dist"
+    internal = dist / "_internal"
+    internal.mkdir(parents=True)
+    (dist / "Clipper.exe").write_bytes(b"exe")
+    return dist, internal
+
+
+def _vendor_pyd(internal: Path, namespace: str, name: str) -> Path:
+    target = internal / namespace / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target
+
+
+def test_hosted_runner_upstream_vendor_build_paths_are_allowed(
+    tmp_path: Path,
+) -> None:
+    # Regression: the hosted release runner's own profile is
+    # C:\Users\runneradmin, and many GitHub-built wheels embed that public
+    # account in Rust/Cython debug strings. Those are unchanged upstream
+    # artifacts, not a private machine leak.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE, HOSTED_CARGO_SYMBOL)
+    )
+    _vendor_pyd(
+        internal, "scipy/special", "_ufuncs.cp313-win_amd64.pyd"
+    ).write_bytes(_binary_with(HOSTED_NUMPY_INCLUDE))
+    _vendor_pyd(internal, "shapely", "_geos.cp313-win_amd64.pyd").write_bytes(
+        _binary_with(HOSTED_NUMPY_INCLUDE.replace("/", "\\"))
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_hosted_runner_vendor_second_profile_path_is_rejected(
+    tmp_path: Path,
+) -> None:
+    # A genuine extra leak in the same binary as an excused upstream string
+    # must still fail: excusal applies per path occurrence, never per file.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(
+        internal, "scipy/special", "_ufuncs.cp313-win_amd64.pyd"
+    ).write_bytes(
+        _binary_with(
+            HOSTED_NUMPY_INCLUDE,
+            "C:/Users/runneradmin/AppData/Local/Temp/build-env-9ejn_n2c"
+            "/Lib/site-packages/scipy/_lib/leak.py",
+        )
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+    assert "_ufuncs" in proc.stderr
+
+
+def test_hosted_runner_vendor_with_real_private_path_is_rejected(
+    tmp_path: Path,
+) -> None:
+    # Excusing the standardized runner profile must never excuse a genuine
+    # build-machine or worktree path in the same native extension.
+    dist, internal = _payload(tmp_path)
+    local_profile = "C:\\Users\\ExampleUser"
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(
+            HOSTED_CARGO_SOURCE,
+            local_profile + "\\clipper\\.venv\\Lib\\site-packages\\x.pyd",
+        )
+    )
+    proc = _run_sanitizer(dist, profile=local_profile)
+    assert proc.returncode != 0
+    assert "build machine path" in proc.stderr
+    assert "hf_xet.pyd" in proc.stderr
+
+
+def test_hosted_runner_path_in_unverified_native_module_is_rejected(
+    tmp_path: Path,
+) -> None:
+    # Only known third-party vendor namespaces qualify; a path in Clipper's own
+    # or any other binary still fails even when the string looks upstream.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "clipper", "helper.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "unverified native module" in proc.stderr
+
+
+def test_hosted_runner_vendor_kind_scope_is_enforced(tmp_path: Path) -> None:
+    # A Cargo-only vendor must not silently accept a NumPy build-env path and
+    # vice versa; each namespace allows exactly its verified upstream shape.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "tokenizers", "tokenizers.pyd").write_bytes(
+        _binary_with(HOSTED_NUMPY_INCLUDE)
+    )
+    _vendor_pyd(internal, "scipy", "_lib.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "tokenizers.pyd" in proc.stderr
+    assert "_lib.pyd" in proc.stderr
+
+
+def test_hosted_runner_metadata_files_stay_strict(tmp_path: Path) -> None:
+    # Plaintext metadata is never excused, including the DELVEWHEEL file that
+    # records the wheel builder's environment.
+    dist, internal = _payload(tmp_path)
+    delv = internal / "scipy-1.18.1.dist-info"
+    delv.mkdir(parents=True)
+    (delv / "DELVEWHEEL").write_text(
+        "the wheel was built in "
+        + "C:/Users/runneradmin/AppData/Local/Temp/cibw-run-dm9fi0k5"
+        "/cp313-win_amd64/build/venv\n",
+        encoding="utf-8",
+    )
+    (internal / "numpy").mkdir()
+    (internal / "numpy" / "__config__.py").write_text(
+        '{"path": r"' + HOSTED_RUNNER_PROFILE + '\\Scripts\\python.exe"}\n',
+        encoding="utf-8",
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "non-vendor file" in proc.stderr
+    assert "_internal\\numpy\\__config__.py" in proc.stderr
+    assert "DELVEWHEEL" in proc.stderr
+
+
+def test_cargo_source_path_escaping_its_crate_is_rejected(
+    tmp_path: Path,
+) -> None:
+    # Recognized Cargo source paths must stay inside their own crate so the
+    # allowlist cannot be used to smuggle an arbitrary directory traversal.
+    dist, internal = _payload(tmp_path)
+    escaping = (
+        HOSTED_RUNNER_PROFILE
+        + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+        + "\\libc-0.2.0\\..\\..\\vendor\\leak.rs"
+    )
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(escaping)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+
+
+def test_build_root_is_never_excused_for_vendor_binaries(
+    tmp_path: Path,
+) -> None:
+    # Even while running as the hosted account, the repository build root is
+    # always fatal in every file, including excused vendor namespaces.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE, str(ROOT) + "\\src\\clipper\\app.py")
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "build machine path" in proc.stderr
+
+
+def test_recognized_upstream_prefix_cannot_be_extended_into_a_path(
+    tmp_path: Path,
+) -> None:
+    # Regression: a recognized prefix used to be excused with ``.match`` and no
+    # right boundary, so a longer path appended to it slipped through.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE + "\\private\\secret.rs")
+    )
+    _vendor_pyd(internal, "shapely", "_geos.cp313-win_amd64.pyd").write_bytes(
+        _binary_with(HOSTED_NUMPY_INCLUDE + "/private/leak.py")
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+    assert "hf_xet.pyd" in proc.stderr
+    assert "_geos.cp313-win_amd64.pyd" in proc.stderr
+
+
+def test_cargo_source_cannot_escape_its_crate_with_dotdot(
+    tmp_path: Path,
+) -> None:
+    # ``..`` is legitimate inside a crate (rustls -> ring), so the guard is
+    # depth-based: a path that climbs above the crate root must be rejected.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE + "\\..\\..\\private\\secret.rs")
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+
+
+def test_real_cargo_dotdot_relative_source_is_allowed(tmp_path: Path) -> None:
+    # Verified format: rustls embeds ``src/crypto/aws_lc_rs/../ring/quic.rs``.
+    dist, internal = _payload(tmp_path)
+    relative = (
+        HOSTED_RUNNER_PROFILE
+        + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+        + "\\rustls-0.23.46\\src\\crypto\\aws_lc_rs\\..\\ring\\quic.rs"
+    )
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(relative)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize("suffix", ["\\", "/", "\\x", "/x"])
+def test_recognized_upstream_prefix_followed_by_separator_is_rejected(
+    tmp_path: Path, suffix: str
+) -> None:
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "watchfiles", "_rust_notify.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE + suffix)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("dirs", "allowed"),
+    [
+        (r"\src/../../private", False),
+        (r"\src/crypto\aws_lc_rs/../ring", True),
+    ],
+)
+def test_cargo_crate_depth_handles_mixed_separators(
+    tmp_path: Path, dirs: str, allowed: bool
+) -> None:
+    # Regression: splitting on only one separator made ``\src/../../private``
+    # look like a single component and hid the crate escape. Both separators
+    # must be split so escaping is rejected and the real in-crate form allowed.
+    dist, internal = _payload(tmp_path)
+    base = (
+        HOSTED_RUNNER_PROFILE
+        + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+        + "\\pyo3-0.30.1"
+    )
+    leaf = "\\quic.rs" if allowed else "\\secret.rs"
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(base + dirs + leaf)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    if allowed:
+        assert proc.returncode == 0, proc.stderr
+    else:
+        assert proc.returncode != 0
+        assert "extra hosted runner path" in proc.stderr
+
+
+def test_adjacent_upstream_paths_in_one_string_are_allowed(
+    tmp_path: Path,
+) -> None:
+    # Real Rust debug strings interleave two paths: ``<path>:492<symbol><next>``.
+    # The boundary must allow a following drive-qualified path, which is itself
+    # validated, while still rejecting an arbitrary suffix.
+    dist, internal = _payload(tmp_path)
+    second = (
+        HOSTED_RUNNER_PROFILE
+        + "\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f"
+        + "\\hyper-util-0.1.20\\src\\client\\legacy\\pool.rs"
+    )
+    interleaved = (
+        HOSTED_CARGO_SOURCE
+        + ":492hyper_util::client::legacy::pool"
+        + second
+    )
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(interleaved)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_bare_hosted_profile_in_binary_is_still_detected(tmp_path: Path) -> None:
+    # Regression: the profile regex required a following separator, so a bare
+    # NUL-terminated profile in a binary was no longer reported at all.
+    dist, internal = _payload(tmp_path)
+    (internal / "clipper").mkdir()
+    (internal / "clipper" / "helper.pyd").write_bytes(
+        b"\x00\x01" + HOSTED_RUNNER_PROFILE.encode() + b"\x00"
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "helper.pyd" in proc.stderr
+    assert "unverified native module" in proc.stderr
+
+
+def test_bare_hosted_profile_in_known_vendor_is_rejected(tmp_path: Path) -> None:
+    # A bare profile string is not one of the recognized upstream path shapes,
+    # so even a verified vendor binary must fail on it.
+    dist, internal = _payload(tmp_path)
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(HOSTED_CARGO_SOURCE, HOSTED_RUNNER_PROFILE)
+    )
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode != 0
+    assert "extra hosted runner path" in proc.stderr
+
+
+def test_hosted_profile_account_word_boundary_is_not_overmatched(
+    tmp_path: Path,
+) -> None:
+    # A different account that merely starts with the same word must not be
+    # treated as the standardized hosted profile. It is a genuine user path, so
+    # with that account as the build profile it is reported as a build-machine
+    # path rather than excused by the vendor rule.
+    dist, internal = _payload(tmp_path)
+    other_profile = "C:\\Users\\runneradmin2"
+    _vendor_pyd(internal, "hf_xet", "hf_xet.pyd").write_bytes(
+        _binary_with(other_profile + "\\clipper\\leak.pyd")
+    )
+    proc = _run_sanitizer(dist, profile=other_profile)
+    assert proc.returncode != 0
+    assert "build machine path" in proc.stderr
+    assert "hf_xet.pyd" in proc.stderr
+
+
+def _installed_site_packages() -> Path | None:
+    candidate = Path(sys.executable).resolve().parents[1] / "Lib" / "site-packages"
+    return candidate if candidate.is_dir() else None
+
+
+@pytest.mark.parametrize(
+    ("relative", "namespace"),
+    [
+        ("hf_xet/hf_xet.pyd", "hf_xet"),
+        ("watchfiles/_rust_notify.pyd", "watchfiles"),
+        ("scipy/special/_ufuncs.cp313-win_amd64.pyd", "scipy/special"),
+        ("shapely/_geos.cp313-win_amd64.pyd", "shapely"),
+    ],
+)
+def test_unchanged_upstream_wheels_pass_the_payload_check(
+    tmp_path: Path, relative: str, namespace: str
+) -> None:
+    # Use the real installed wheel bytes (no PyInstaller/NSIS) to confirm the
+    # scoped policy accepts genuine hosted-built artifacts.
+    site = _installed_site_packages()
+    if site is None:
+        pytest.skip("no local site-packages")
+    source = site / relative
+    if not source.is_file():
+        pytest.skip(f"wheel not installed: {relative}")
+    if b"runneradmin" not in source.read_bytes().lower():
+        pytest.skip(f"no hosted runner profile in: {relative}")
+    dist, internal = _payload(tmp_path)
+    target = _vendor_pyd(internal, namespace, source.name)
+    shutil.copyfile(source, target)
+    proc = _run_sanitizer(dist, profile=HOSTED_RUNNER_PROFILE)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_real_upstream_wheel_with_added_private_path_is_rejected(
+    tmp_path: Path,
+) -> None:
+    # Same real wheel bytes, plus one genuine build-machine path appended: the
+    # excused upstream occurrences must not mask the added leak.
+    site = _installed_site_packages()
+    if site is None:
+        pytest.skip("no local site-packages")
+    source = site / "shapely" / "_geos.cp313-win_amd64.pyd"
+    if not source.is_file():
+        pytest.skip("shapely wheel not installed")
+    data = source.read_bytes()
+    if b"runneradmin" not in data.lower():
+        pytest.skip("no hosted runner profile in shapely wheel")
+    dist, internal = _payload(tmp_path)
+    local_profile = "C:\\Users\\ExampleUser"
+    leak = local_profile.encode() + b"\\clipper\\packaging\\desktop-dist"
+    _vendor_pyd(internal, "shapely", source.name).write_bytes(data + b"\x00" + leak)
+    proc = _run_sanitizer(dist, profile=local_profile)
+    assert proc.returncode != 0
+    assert "build machine path" in proc.stderr
+    assert "_geos" in proc.stderr
+
+
 def test_version_resource_generator_uses_requested_version(tmp_path: Path) -> None:
     output = tmp_path / "version.txt"
     proc = subprocess.run(
