@@ -1006,12 +1006,32 @@ def test_previous_release_download_fails_closed_on_stubbed_gh(tmp_path: Path) ->
         encoding="utf-8",
     )
 
+    record = tmp_path / "args.txt"
+
     def run(
-        shim: str, expected_body: bytes | None
-    ) -> tuple[subprocess.CompletedProcess[str], str]:
-        (bin_dir / "gh.bat").write_text(shim, encoding="ascii")
-        output = tmp_path / "out.txt"
-        output.unlink(missing_ok=True)
+        exit_code: int, expected_body: bytes | None
+    ) -> subprocess.CompletedProcess[str]:
+        record.unlink(missing_ok=True)
+        if os.name == "nt":
+            # A .bat shim is only executable on Windows.
+            (bin_dir / "gh.bat").write_text(
+                "@echo off\n"
+                'if defined STUB_RECORD echo %* > "%STUB_RECORD%"\n'
+                f"exit /b {exit_code}\n",
+                encoding="ascii",
+            )
+        else:
+            # On POSIX the shim must be an executable script with a shebang,
+            # otherwise PowerShell resolves the real gh instead.
+            shim = bin_dir / "gh"
+            shim.write_text(
+                "#!/bin/sh\n"
+                'if [ -n "$STUB_RECORD" ]; then '
+                "printf '%s\\n' \"$*\" > \"$STUB_RECORD\"; fi\n"
+                f"exit {exit_code}\n",
+                encoding="ascii",
+            )
+            shim.chmod(0o755)
         if expected_body is not None:
             (runner_temp / "ClipperSetup-0.9.4.exe").write_bytes(expected_body)
         else:
@@ -1023,9 +1043,12 @@ def test_previous_release_download_fails_closed_on_stubbed_gh(tmp_path: Path) ->
                 "RUNNER_TEMP": str(runner_temp),
                 "GITHUB_REPOSITORY": "hatermedia/clipper",
                 "GH_TOKEN": "stub-token",
+                # Passed through the environment so paths containing spaces
+                # survive the shim on both platforms.
+                "STUB_RECORD": str(record),
             }
         )
-        proc = subprocess.run(
+        return subprocess.run(
             [
                 powershell,
                 "-NoProfile",
@@ -1039,17 +1062,10 @@ def test_previous_release_download_fails_closed_on_stubbed_gh(tmp_path: Path) ->
             check=False,
             env=env,
         )
-        return proc, output.read_text(encoding="utf-8") if output.exists() else ""
 
     # gh is called with the pinned repository, tag and asset, and its failure
     # is terminal.
-    record = tmp_path / "args.txt"
-    ok_shim = (
-        "@echo off\n"
-        f'echo %* > "{record}"\n'
-        "exit /b 0\n"
-    )
-    proc, _ = run(ok_shim, body)
+    proc = run(0, body)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "WOULD-INSTALL" in proc.stdout
     args = record.read_text(encoding="ascii")
@@ -1063,20 +1079,19 @@ def test_previous_release_download_fails_closed_on_stubbed_gh(tmp_path: Path) ->
     assert "--clobber" not in args
 
     # Tampered bytes must refuse before the installer would run.
-    proc, _ = run(ok_shim, b"tampered bytes")
+    proc = run(0, b"tampered bytes")
     assert proc.returncode != 0
     assert "SHA-256 mismatch" in proc.stdout + proc.stderr
     assert "WOULD-INSTALL" not in proc.stdout
 
     # A missing download must not fall through to the hash check.
-    proc, _ = run(ok_shim, None)
+    proc = run(0, None)
     assert proc.returncode != 0
     assert "did not produce" in proc.stdout + proc.stderr
     assert "WOULD-INSTALL" not in proc.stdout
 
     # gh failing is terminal.
-    failing_shim = "@echo off\nexit /b 1\n"
-    proc, _ = run(failing_shim, body)
+    proc = run(1, body)
     assert proc.returncode != 0
     assert "gh release download failed" in proc.stdout + proc.stderr
     assert "WOULD-INSTALL" not in proc.stdout
