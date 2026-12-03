@@ -186,7 +186,9 @@ def test_release_guard_stubbed_gh(tmp_path: Path) -> None:
             {
                 "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
                 "GITHUB_REPOSITORY": "hatermedia/clipper",
-                "GITHUB_REF_NAME": "v1.2.3",
+                # The validated tag is exported by the request step; the guard
+                # must consume that value rather than the event ref name.
+                "RELEASE_TAG": "v1.2.3",
                 "GITHUB_OUTPUT": str(output),
                 "RUNNER_TEMP": str(runner_temp),
                 "GH_TOKEN": "stub-token",
@@ -348,10 +350,20 @@ def test_candidate_is_validated_before_publish() -> None:
     # Only the unpublished 0.9.5 key was moved; no other version gets a
     # predecessor and no old public release is republished.
     assert "'0.9.5' = @{" not in validate
-    assert "Assert-InstalledVersion $version \"candidate installer $version\" $head" in validate
-    # The predecessor is downloaded from the public release at a versioned URL.
-    assert "https://github.com/hatermedia/clipper/releases/download/" in validate
+    candidate_check = (
+        'Assert-InstalledVersion $version "candidate installer $version" $head'
+    )
+    assert candidate_check in validate
+    # The predecessor is downloaded through the authenticated GitHub CLI
+    # (Go TLS) rather than curl/Schannel, pinned by repository, tag and asset
+    # name, and its bytes are still authenticated before execution.
+    assert "gh release download" in validate
+    assert "$previous.Tag" in validate
+    assert "'hatermedia/clipper'" in validate
     assert "ClipperSetup-$oldVersion.exe" in validate
+    assert "--pattern" in validate
+    # gh must never overwrite or delete anything on the release side here.
+    assert "--clobber" not in validate
     # Previous bytes are authenticated before execution.
     assert validate.index("Refusing to execute it") < validate.index(
         "Invoke-SilentInstaller $oldSetup"
@@ -495,6 +507,677 @@ def test_publish_verifies_the_preexisting_tag() -> None:
     assert "'--verify-tag'" in publish
     assert "--latest" in publish
     assert "'release', 'create', $tag" in publish
+    # Publishing must never overwrite an existing release or asset.
+    assert "--clobber" not in publish
+    # A manual recovery re-reads the remote tag and refuses to publish if it no
+    # longer points at the commit this run built. A tag push skips the extra
+    # call because the trigger itself already guarantees it.
+    assert "if ($env:EVENT_NAME -eq 'workflow_dispatch')" in publish
+    assert "git ls-remote --tags" in publish
+    assert "Refusing to publish" in publish
+    assert publish.index("git ls-remote --tags") < publish.index("gh @ghArgs")
+
+
+def test_workflow_declares_a_strict_manual_recovery_dispatch() -> None:
+    workflow = _read(WORKFLOW)
+    # Both the tag push and the recovery dispatch are triggers; the dispatch
+    # requires an explicit tag and full commit and is otherwise untouched.
+    assert "workflow_dispatch:" in workflow
+    assert "tags: ['v*']" in workflow
+    assert "description: 'Existing release tag to rebuild (vMAJOR.MINOR.PATCH)'" in workflow
+    assert "description: 'Full 40-character commit SHA the tag must resolve to'" in workflow
+    for name in ("tag", "commit"):
+        block = workflow.split(f"      {name}:", 1)[1]
+        assert "required: true" in block.split("type: string")[0]
+
+    # A manual run is restricted to the default branch at job level and again
+    # inside the pre-checkout validation.
+    assert (
+        "if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'"
+        in workflow
+    )
+    request = _step_run(workflow, "Validate release request")
+    assert "refs/heads/main" in request
+    assert request.index("$ref -cne 'refs/heads/main'") < request.index("$env:INPUT_TAG")
+
+    # Inputs are consumed as environment variables, never interpolated into the
+    # script source (no `${{ ... }}` inside the run body).
+    assert "${{" not in request
+    for env_name in ("INPUT_TAG", "INPUT_COMMIT", "EVENT_REF", "EVENT_NAME"):
+        assert f"{env_name}:" in workflow
+        assert f"$env:{env_name}" in request
+
+    # The tag syntax must match the version guard's expectation: exactly
+    # vMAJOR.MINOR.PATCH, so `$tag -replace '^v',''` is a plain version.
+    guard = _step_run(workflow, "Version guard")
+    assert "$tag -replace '^v', ''" in guard
+    assert r"^v[0-9]+\.[0-9]+\.[0-9]+\z" in request
+    assert r"^[0-9a-fA-F]{40}\z" in request
+
+    # Before checkout: the request step precedes the checkout action.
+    assert workflow.index("- name: Validate release request") < workflow.index(
+        "- name: Checkout"
+    )
+    checkout = workflow[
+        workflow.index("- name: Checkout") : workflow.index(
+            "- name: Verify checked-out release commit"
+        )
+    ]
+    ref_line = checkout.split("ref:")[1].split("fetch-depth")[0]
+    # A tag push must keep checkout's original default behaviour (the event's
+    # pinned github.sha), not an explicit ref that could follow a moved tag.
+    assert "github.event_name == 'workflow_dispatch'" in ref_line
+    assert "format('refs/tags/{0}', steps.request.outputs.tag)" in ref_line
+    assert "|| ''" in ref_line
+    assert "ref: refs/tags/" not in checkout
+    # A bare input can never select the checkout ref.
+    assert "github.event.inputs" not in ref_line
+
+    # The tag value used by the release must be the single validated value.
+    assert workflow.count("$env:GITHUB_REF_NAME") == 0
+    assert "$env:EVENT_REF_NAME" in request
+    assert "RELEASE_TAG=$tag" in request
+    assert "EVENT_REF_NAME: ${{ github.ref_name }}" in workflow
+    # Every step that needs the release tag consumes the validated value.
+    for step in (
+        "Does the release already exist?",
+        "Version guard",
+        "Build installer and portable zip",
+        "Validate candidate installer (upgrade, smoke, uninstall)",
+        "Publish release",
+    ):
+        assert "$env:RELEASE_TAG" in _step_run(workflow, step), step
+
+
+def test_manual_dispatch_is_isolated_in_concurrency() -> None:
+    workflow = _read(WORKFLOW)
+    doc_yaml = workflow.split("concurrency:", 1)[1].split("permissions:", 1)[0]
+    assert "workflow_dispatch" in doc_yaml
+    # The manual key cannot equal the tag-push key, so a recovery run never
+    # joins the original stuck tag run's group...
+    assert "release-manual-" in doc_yaml
+    assert "format('release-{0}', github.ref)" in doc_yaml
+    # ...while two manual runs for the same tag still serialise...
+    assert "github.event.inputs.tag" in doc_yaml
+    # ...and no release run is ever cancelled midway.
+    assert "cancel-in-progress: false" in doc_yaml
+
+
+def test_checkout_commit_is_verified_before_building() -> None:
+    workflow = _read(WORKFLOW)
+    verify = _step_run(workflow, "Verify checked-out release commit")
+    request = _step_run(workflow, "Validate release request")
+
+    # The exact tag ref is resolved and compared with HEAD, and the dispatched
+    # commit must match HEAD as well.
+    assert "git rev-parse HEAD" in verify
+    assert "refs/tags/$tag" in verify
+    assert "$head -cne $tagCommit" in verify
+    assert "$head -cne $env:EXPECTED_COMMIT" in verify
+    assert "EXPECTED_COMMIT" in workflow
+    # The check can never be skipped: a missing local tag ref is re-fetched.
+    assert "git fetch --depth 1 --no-tags origin" in verify
+    assert "$fetchCode -ne 0" in verify
+    assert verify.index("git fetch --depth 1 --no-tags origin") < verify.index(
+        "git rev-parse \"refs/tags/$tag^{commit}\""
+    )
+
+    # Ordering: request -> checkout -> commit verification -> every build step.
+    order = [
+        workflow.index("- name: Validate release request"),
+        workflow.index("- name: Checkout"),
+        workflow.index("- name: Verify checked-out release commit"),
+        workflow.index("- name: Does the release already exist?"),
+        workflow.index("- name: Build installer and portable zip"),
+        workflow.index("- name: Validate candidate installer (upgrade, smoke, uninstall)"),
+        workflow.index("- name: Publish release"),
+    ]
+    assert order == sorted(order)
+
+    # The published artifact provenance is the tag's commit, not main's; the
+    # only commit the build records is HEAD, which was just verified.
+    assert "GITHUB_SHA" in workflow
+    build = _step_run(workflow, "Build installer and portable zip")
+    assert "GITHUB_SHA" not in build
+    assert "git rev-parse HEAD" in workflow
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the release request/checkout verification runs under pwsh on Windows",
+)
+def test_release_request_and_commit_checks_with_stubbed_git(tmp_path: Path) -> None:
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell is not available")
+
+    workflow = _read(WORKFLOW)
+    commit = "3e531b2754aeede2b35900f9806727becae493e3"
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+
+    def write_step(name: str) -> Path:
+        script = tmp_path / f"{name}.ps1"
+        # Mirror GitHub's pwsh wrapper, which appends this line to every step.
+        script.write_text(
+            _step_run(workflow, name)
+            + "\nif ((Test-Path variable:LASTEXITCODE)) { exit $LASTEXITCODE }\n",
+            encoding="utf-8",
+        )
+        return script
+
+    def run(
+        script: Path,
+        env: dict[str, str],
+        git_shim: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], str, str]:
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        if git_shim is not None:
+            (bin_dir / "git.bat").write_text(git_shim, encoding="ascii")
+        output = tmp_path / "github_output.txt"
+        env_file = tmp_path / "github_env.txt"
+        output.unlink(missing_ok=True)
+        env_file.unlink(missing_ok=True)
+        full_env = dict(os.environ)
+        full_env.update(
+            {
+                "PATH": str(bin_dir) + os.pathsep + full_env.get("PATH", ""),
+                "GITHUB_OUTPUT": str(output),
+                "GITHUB_ENV": str(env_file),
+                "RUNNER_TEMP": str(runner_temp),
+            }
+        )
+        full_env.update(env)
+        proc = subprocess.run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=full_env,
+        )
+        return (
+            proc,
+            output.read_text(encoding="utf-8") if output.exists() else "",
+            env_file.read_text(encoding="utf-8") if env_file.exists() else "",
+        )
+
+    request = write_step("Validate release request")
+
+    # Dispatch: from main, explicit tag + full commit is accepted and exported.
+    proc, output, env_file = run(
+        request,
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6",
+            "INPUT_COMMIT": commit.upper(),
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "tag=v0.9.6" in output
+    assert f"commit={commit}" in output
+    assert "RELEASE_TAG=v0.9.6" in env_file
+
+    # A tag push needs no commit input and still exports the validated tag.
+    proc, output, env_file = run(
+        request,
+        {
+            "EVENT_NAME": "push",
+            "EVENT_REF": "refs/tags/v0.9.7",
+            "EVENT_REF_NAME": "v0.9.7",
+            "INPUT_TAG": "",
+            "INPUT_COMMIT": "",
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "tag=v0.9.7" in output
+    assert "RELEASE_TAG=v0.9.7" in env_file
+
+    failures = [
+        # Dispatch from a non-default branch is refused.
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/release/0.9.0",
+            "EVENT_REF_NAME": "release/0.9.0",
+            "INPUT_TAG": "v0.9.6",
+            "INPUT_COMMIT": commit,
+        },
+        # Loose tag syntax (prerelease-ish, missing patch, branch-like) refused.
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6-rc1",
+            "INPUT_COMMIT": commit,
+        },
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "main",
+            "INPUT_COMMIT": commit,
+        },
+        # Short / non-hex commit refused.
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6",
+            "INPUT_COMMIT": commit[:12],
+        },
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6",
+            "INPUT_COMMIT": "z" * 40,
+        },
+        # A newline cannot smuggle a second GITHUB_ENV line in: the anchors are
+        # \z, not $, which .NET would satisfy in front of a trailing newline.
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6\nSOMETHING=evil",
+            "INPUT_COMMIT": commit,
+        },
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "v0.9.6\n",
+            "INPUT_COMMIT": commit,
+        },
+        # The tag must be lowercase-v; operators' copies are case sensitive.
+        {
+            "EVENT_NAME": "workflow_dispatch",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "V0.9.6",
+            "INPUT_COMMIT": commit,
+        },
+        # Push events that are not tags are not releases.
+        {
+            "EVENT_NAME": "push",
+            "EVENT_REF": "refs/heads/main",
+            "EVENT_REF_NAME": "main",
+            "INPUT_TAG": "",
+            "INPUT_COMMIT": "",
+        },
+    ]
+    for env in failures:
+        proc, output, env_file = run(request, env)
+        assert proc.returncode != 0, (env, proc.stdout, proc.stderr)
+        assert "tag=" not in output
+        assert "RELEASE_TAG=" not in env_file
+
+    # --- Checked-out commit verification ---------------------------------
+    verify = write_step("Verify checked-out release commit")
+    tag = "v0.9.6"
+
+    def git_shim(
+        head: str, tag_commit: str, local_ref: bool = True, fetch_ok: bool = True
+    ) -> str:
+        marker = tmp_path / "fetched.marker"
+        marker.unlink(missing_ok=True)
+        return (
+            "@echo off\n"
+            'echo %* | findstr /C:"fetch" >nul\n'
+            "if not errorlevel 1 (\n"
+            + (f'  type nul > "{marker}"\n' if fetch_ok else "")
+            + f"  exit /b {0 if fetch_ok else 1}\n"
+            ")\n"
+            'echo %* | findstr /C:"--verify" >nul\n'
+            "if not errorlevel 1 (\n"
+            + ("" if local_ref else f'  if exist "{marker}" goto have_ref\n  exit /b 1\n')
+            + ":have_ref\n"
+            f"  echo {tag_commit}\n"
+            "  exit /b 0\n"
+            ")\n"
+            'echo %* | findstr /C:"commit}" >nul\n'
+            "if not errorlevel 1 (\n"
+            f"  echo {tag_commit}\n"
+            "  exit /b 0\n"
+            ")\n"
+            'echo %* | findstr /C:"HEAD" >nul\n'
+            "if not errorlevel 1 (\n"
+            f"  echo {head}\n"
+            "  exit /b 0\n"
+            ")\n"
+            "exit /b 1\n"
+        )
+
+    # Matching tag ref and expected commit is accepted.
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": commit},
+        git_shim=git_shim(commit, commit),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # HEAD disagreeing with the local tag ref is refused.
+    other = "1" * 40
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": commit},
+        git_shim=git_shim(other, commit),
+    )
+    assert proc.returncode != 0
+    assert "is not the commit" in proc.stdout + proc.stderr
+
+    # HEAD disagreeing with the dispatched commit is refused.
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": commit},
+        git_shim=git_shim(other, other),
+    )
+    assert proc.returncode != 0
+    assert "does not match the dispatched commit" in proc.stdout + proc.stderr
+
+    # A tag push (no expected commit) still requires HEAD == the tag's commit.
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": ""},
+        git_shim=git_shim(commit, commit),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # If the checkout did not leave a local tag ref, it is re-fetched and the
+    # same comparison still happens (the check is never skipped).
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": commit},
+        git_shim=git_shim(commit, commit, local_ref=False),
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "fetching it explicitly" in proc.stdout
+
+    # A failed re-fetch is fatal rather than a skipped verification.
+    proc, _, _ = run(
+        verify,
+        {"RELEASE_TAG": tag, "EXPECTED_COMMIT": commit},
+        git_shim=git_shim(commit, commit, local_ref=False, fetch_ok=False),
+    )
+    assert proc.returncode != 0
+    assert "Could not fetch" in proc.stdout + proc.stderr
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the release validation runs under pwsh on Windows runners",
+)
+def test_previous_release_download_uses_authenticated_gh(tmp_path: Path) -> None:
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell is not available")
+
+    validate = _step_run(
+        _read(WORKFLOW), "Validate candidate installer (upgrade, smoke, uninstall)"
+    )
+    # The download must go through gh (Go TLS) with the token, not curl.
+    assert "gh release download" in validate
+    assert "--repo $previousRepo" in validate
+    assert "$previousRepo = 'hatermedia/clipper'" in validate
+    assert "--pattern" in validate
+    assert "--dir $env:RUNNER_TEMP" in validate
+    assert "& curl.exe" not in validate
+    # The hash pin is still checked before any execution.
+    assert validate.index("gh release download") < validate.index("Get-FileHash $oldSetup")
+    assert validate.index("Get-FileHash $oldSetup") < validate.index(
+        "Invoke-SilentInstaller $oldSetup"
+    )
+    # No TLS verification is weakened anywhere in the workflow.
+    workflow = _read(WORKFLOW)
+    for relaxed in (
+        "--insecure",
+        "CURL_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "sslVerify=false",
+        "http.sslVerify",
+        "NODE_TLS_REJECT_UNAUTHORIZED",
+    ):
+        assert relaxed not in workflow
+    # The download step receives the workflow token explicitly.
+    assert "GH_TOKEN: ${{ github.token }}" in workflow
+
+
+def test_previous_release_download_fails_closed_on_stubbed_gh(tmp_path: Path) -> None:
+    """Exercise the pinned-download fragment with a stubbed gh, no real network.
+
+    Only the small "download the predecessor" block is executed: the installer
+    is replaced by a stub function, so nothing is installed or executed. This
+    proves the exact CLI arguments, the fail-closed hash check and the ordering
+    that keeps authentication before execution.
+    """
+
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell is not available")
+
+    validate = _step_run(
+        _read(WORKFLOW), "Validate candidate installer (upgrade, smoke, uninstall)"
+    )
+    start = validate.index("if ($null -ne $previous) {")
+    # The block ends just before the fresh-install else branch.
+    end = validate.index("\nelse {", start)
+    block = validate[start:end]
+    assert "gh release download" in block
+    assert "Get-FileHash $oldSetup" in block
+
+    runner_temp = tmp_path / "runner"
+    runner_temp.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    digest = "6bd1d8c9ab0f5e3ab9113c48f7bf19477d1d7bb8c5f0ad9d157a2720eb85fce1"
+    body = f"stub previous installer bytes for {digest}".encode()
+    pinned = hashlib.sha256(body).hexdigest()
+    assert pinned != digest  # the stub must be pinned below to the fixture hash
+
+    # The fragment under test, with the installer invocation replaced by a
+    # marker (no execution). The pin lives in $previous.Sha256, so the fixture
+    # table below supplies the fixture hash.
+    fragment = block.replace(
+        'Invoke-SilentInstaller $oldSetup "previous installer $oldVersion"',
+        'Write-Host "WOULD-INSTALL $oldSetup"',
+    )
+    fragment = fragment.replace(
+        'Assert-InstalledVersion $oldVersion "previous installer $oldVersion"', ""
+    )
+    script = tmp_path / "download.ps1"
+    script.write_text(
+        "function Invoke-SilentInstaller { param($Path, $Label) }\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$version = '0.9.6'\n"
+        "$predecessors = @{ '0.9.6' = @{ Tag = 'v0.9.4'; Version = '0.9.4'; "
+        f"Sha256 = '{pinned}' }} }}\n"
+        "$previous = $predecessors[$version]\n"
+        + fragment
+        + "\nif ((Test-Path variable:LASTEXITCODE)) { exit $LASTEXITCODE }\n",
+        encoding="utf-8",
+    )
+
+    def run(
+        shim: str, expected_body: bytes | None
+    ) -> tuple[subprocess.CompletedProcess[str], str]:
+        (bin_dir / "gh.bat").write_text(shim, encoding="ascii")
+        output = tmp_path / "out.txt"
+        output.unlink(missing_ok=True)
+        if expected_body is not None:
+            (runner_temp / "ClipperSetup-0.9.4.exe").write_bytes(expected_body)
+        else:
+            (runner_temp / "ClipperSetup-0.9.4.exe").unlink(missing_ok=True)
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_REPOSITORY": "hatermedia/clipper",
+                "GH_TOKEN": "stub-token",
+            }
+        )
+        proc = subprocess.run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        return proc, output.read_text(encoding="utf-8") if output.exists() else ""
+
+    # gh is called with the pinned repository, tag and asset, and its failure
+    # is terminal.
+    record = tmp_path / "args.txt"
+    ok_shim = (
+        "@echo off\n"
+        f'echo %* > "{record}"\n'
+        "exit /b 0\n"
+    )
+    proc, _ = run(ok_shim, body)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "WOULD-INSTALL" in proc.stdout
+    args = record.read_text(encoding="ascii")
+    for expected in (
+        "release download v0.9.4",
+        "--repo hatermedia/clipper",
+        "--pattern ClipperSetup-0.9.4.exe",
+        "--dir",
+    ):
+        assert expected in args
+    assert "--clobber" not in args
+
+    # Tampered bytes must refuse before the installer would run.
+    proc, _ = run(ok_shim, b"tampered bytes")
+    assert proc.returncode != 0
+    assert "SHA-256 mismatch" in proc.stdout + proc.stderr
+    assert "WOULD-INSTALL" not in proc.stdout
+
+    # A missing download must not fall through to the hash check.
+    proc, _ = run(ok_shim, None)
+    assert proc.returncode != 0
+    assert "did not produce" in proc.stdout + proc.stderr
+    assert "WOULD-INSTALL" not in proc.stdout
+
+    # gh failing is terminal.
+    failing_shim = "@echo off\nexit /b 1\n"
+    proc, _ = run(failing_shim, body)
+    assert proc.returncode != 0
+    assert "gh release download failed" in proc.stdout + proc.stderr
+    assert "WOULD-INSTALL" not in proc.stdout
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="the publish step runs under pwsh on Windows runners",
+)
+def test_publish_rechecks_the_remote_tag_for_manual_runs(tmp_path: Path) -> None:
+    """A dispatch must not publish if the remote tag moved after checkout."""
+
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if powershell is None:
+        pytest.skip("PowerShell is not available")
+
+    publish = _step_run(_read(WORKFLOW), "Publish release")
+    start = publish.index("if ($env:EVENT_NAME -eq 'workflow_dispatch') {")
+    end = publish.index('$files = @(', start)
+    check = publish[start:end]
+    # The repository argument to a shell `git` call would be treated as a local
+    # path, so the check must read the checkout's authenticated remote instead.
+    assert "git ls-remote --tags origin" in check
+    assert "$env:GITHUB_REPOSITORY" not in check
+
+    commit = "3e531b2754aeede2b35900f9806727becae493e3"
+    verify = tmp_path / "remote.ps1"
+    verify.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "$tag = 'v0.9.6'\n"
+        + check
+        + "\nif ((Test-Path variable:LASTEXITCODE)) { exit $LASTEXITCODE }\n",
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    def run(
+        remote: str, head: str, remote_code: str = "0"
+    ) -> subprocess.CompletedProcess[str]:
+        # A git.cmd shim: `ls-remote` prints the recorded remote refs (or fails
+        # with the requested code), everything else prints the recorded HEAD.
+        remote_file = tmp_path / "remote.txt"
+        remote_file.write_text(remote, encoding="ascii")
+        (bin_dir / "git.bat").write_text(
+            "@echo off\n"
+            'echo %* | findstr /C:"ls-remote" >nul\n'
+            "if not errorlevel 1 (\n"
+            f'  type "{remote_file}"\n'
+            f"  exit /b {remote_code}\n"
+            ")\n"
+            f"echo {head}\n"
+            "exit /b 0\n",
+            encoding="ascii",
+        )
+        env = dict(os.environ)
+        env.update(
+            {
+                "PATH": str(bin_dir) + os.pathsep + env.get("PATH", ""),
+                "EVENT_NAME": "workflow_dispatch",
+                "EXPECTED_COMMIT": commit,
+            }
+        )
+        return subprocess.run(
+            [
+                powershell,
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(verify),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+    annotated = f"{commit}\trefs/tags/v0.9.6^{{}}\n"
+    proc = run(annotated, commit)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "still resolves" in proc.stdout
+
+    # Annotated tag object line plus the peeled commit: the peeled line wins.
+    mixed = "92a2a07e620c8d4b65d70718c2aa16807598903b\trefs/tags/v0.9.6\n" + annotated
+    proc = run(mixed, commit)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    # A moved remote tag must abort publication.
+    proc = run(f"{'1' * 40}\trefs/tags/v0.9.6\n", commit)
+    assert proc.returncode != 0
+    assert "Refusing to publish" in proc.stdout + proc.stderr
+
+    # ...and so must a reversed mismatch, or an unreadable remote.
+    proc = run(annotated, "2" * 40)
+    assert proc.returncode != 0
+    assert "Refusing to publish" in proc.stdout + proc.stderr
+
+    proc = run("", commit, remote_code="1")
+    assert proc.returncode != 0
+    assert "Could not read" in proc.stdout + proc.stderr
 
 
 def test_ffmpeg_binary_pins_are_shared_and_consistent() -> None:

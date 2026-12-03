@@ -4,22 +4,46 @@ name: release
 # Releases when a v* tag is pushed. The actual packaging logic lives in
 # packaging\build_installer.ps1; this workflow only provisions the toolchain
 # (pinned FFmpeg, NSIS 3.11, venv), guards the inputs, and uploads results.
+#
+# A manual workflow_dispatch exists only to recover an existing immutable
+# release tag whose original run could not finish. It must be started from
+# refs/heads/main and must name both the tag and the exact commit that tag
+# resolves to. The tag is validated before checkout, the checkout is an
+# explicit refs/tags/ ref (never a branch or a raw input), and every later
+# step consumes the single validated RELEASE_TAG value.
 
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to rebuild (vMAJOR.MINOR.PATCH)'
+        required: true
+        type: string
+      commit:
+        description: 'Full 40-character commit SHA the tag must resolve to'
+        required: true
+        type: string
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  # Tag pushes keep their historical key. A manual recovery gets its own key
+  # so it can never join the concurrency group of the original (possibly
+  # stuck) tag run, while two dispatches for the same tag still serialise.
+  group: ${{ github.event_name == 'workflow_dispatch' && format('release-manual-{0}', github.event.inputs.tag) || format('release-{0}', github.ref) }}
   # Never cancel a half-finished release run: artifacts are uploaded at the end.
   cancel-in-progress: false
 
 jobs:
   windows-release:
     runs-on: windows-latest
+    # The dispatch path is restricted to the default branch. The validation
+    # step below re-checks this so a mistaken dispatch fails closed; a tag push
+    # is already constrained by the trigger.
+    if: github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main'
     # The build itself plus a full install/upgrade/smoke/uninstall validation on
     # the runner: PyInstaller payload, NSIS install, previous-release download
     # (~400 MB) and the portable zip extraction all happen inside this budget.
@@ -45,10 +69,138 @@ jobs:
           Write-Host "Setting core.autocrlf=false before checkout"
           git config --global core.autocrlf false
 
+      # A manual recovery is privileged, so it must start from the default
+      # branch, name an explicit vMAJOR.MINOR.PATCH tag and name the full commit
+      # that tag resolves to. The validation runs before checkout, uses no
+      # secret, and passes the request only through environment variables: an
+      # input is never interpolated into script source, and the checkout below
+      # always prefixes it with refs/tags/ so it can never select a branch.
+      - name: Validate release request
+        id: request
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          EVENT_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_COMMIT: ${{ github.event.inputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $event = $env:EVENT_NAME
+          $ref = $env:EVENT_REF
+          $tagPattern = '^v[0-9]+\.[0-9]+\.[0-9]+\z'
+          $commitPattern = '^[0-9a-fA-F]{40}\z'
+
+          if ($event -eq 'workflow_dispatch') {
+            if ($ref -cne 'refs/heads/main') {
+              throw "Manual release recovery must run from refs/heads/main, not '$ref'."
+            }
+            $tag = $env:INPUT_TAG
+            $commit = $env:INPUT_COMMIT
+            if ($tag -cnotmatch $tagPattern) {
+              throw "Input tag '$tag' is not an explicit vMAJOR.MINOR.PATCH release tag."
+            }
+            if (-not $commit -or $commit -cnotmatch $commitPattern) {
+              throw "Input commit '$commit' is not a full 40-character commit SHA."
+            }
+            $commit = $commit.ToLowerInvariant()
+          }
+          elseif ($event -eq 'push') {
+            if ($ref -cnotlike 'refs/tags/*') {
+              throw "The release workflow only runs for tag pushes, not '$ref'."
+            }
+            $tag = $env:EVENT_REF_NAME
+            $commit = ''
+            if ($tag -cnotmatch $tagPattern) {
+              throw "Pushed tag '$tag' is not an explicit vMAJOR.MINOR.PATCH release tag."
+            }
+          }
+          else {
+            throw "Unsupported release event '$event'."
+          }
+
+          # One validated tag value feeds the checkout and every later step, so
+          # the push and manual paths cannot drift apart.
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "commit=$commit"
+          Add-Content -Path $env:GITHUB_ENV -Value "RELEASE_TAG=$tag"
+          if ($commit) {
+            Write-Host "Release request accepted: tag '$tag', expected commit '$commit' (event '$event')."
+          }
+          else {
+            Write-Host "Release request accepted: tag '$tag' (event '$event'); the tag commit is verified after checkout."
+          }
+          exit 0
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
+          # A tag push keeps checkout's original default behaviour: it resolves
+          # the event's pinned commit (github.sha), so a tag moved after the
+          # event cannot silently substitute a different tree. A manual recovery
+          # has no such pin, so it checks out the validated refs/tags/ ref
+          # explicitly - never a branch, never a raw input on its own.
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', steps.request.outputs.tag) || '' }}
           fetch-depth: 1
+
+      # The build records this commit in BUILD_INFO and the validation step
+      # compares it before publication, so prove the checked-out tree is the
+      # commit the tag resolves to (and, for a manual run, the commit the
+      # dispatcher named).
+      - name: Verify checked-out release commit
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ steps.request.outputs.commit }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          $head = (& git rev-parse HEAD | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $head) {
+            throw "Could not read the checked-out commit with git rev-parse HEAD ($LASTEXITCODE)."
+          }
+          if ($head -cnotmatch '^[0-9a-f]{40}$') {
+            throw "git rev-parse HEAD returned an unexpected value '$head'."
+          }
+          # The artifact must be built from the commit the tag resolves to, not
+          # from main or from whatever commit triggered the workflow. Resolve
+          # the tag ref locally and fetch it by name when checkout did not
+          # materialise it. This comparison is intentionally fail-closed on the
+          # push path too: HEAD there is the event's pinned commit, so a tag
+          # that moved after the event fails here instead of publishing a build
+          # whose provenance does not match the tag.
+          $tagRef = (& git rev-parse --verify --quiet "refs/tags/$tag" 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $tagRef) {
+            Write-Host "Local refs/tags/$tag is absent after checkout; fetching it explicitly."
+            # Relaxed around the native call so git's diagnostics surface as
+            # output instead of a terminating NativeCommandError; the exit code
+            # is the decision.
+            $strict = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            $fetchOut = & git fetch --depth 1 --no-tags origin "+refs/tags/${tag}:refs/tags/${tag}" 2>&1
+            $fetchCode = $LASTEXITCODE
+            $ErrorActionPreference = $strict
+            $fetchOut | ForEach-Object { Write-Host $_ }
+            if ($fetchCode -ne 0) {
+              throw "Could not fetch refs/tags/$tag from origin ($fetchCode)."
+            }
+            $tagRef = (& git rev-parse --verify --quiet "refs/tags/$tag" 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $tagRef) {
+              throw "refs/tags/$tag is still missing after an explicit fetch."
+            }
+          }
+          $tagCommit = (& git rev-parse "refs/tags/$tag^{commit}" 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cnotmatch '^[0-9a-f]{40}$') {
+            throw "Could not resolve refs/tags/$tag to a commit ($LASTEXITCODE, '$tagCommit')."
+          }
+          if ($head -cne $tagCommit) {
+            throw "HEAD $head is not the commit refs/tags/$tag resolves to ($tagCommit)."
+          }
+          Write-Host "Tag ref refs/tags/$tag resolves to $tagCommit."
+          if ($env:EXPECTED_COMMIT -and $head -cne $env:EXPECTED_COMMIT) {
+            throw "HEAD $head does not match the dispatched commit $env:EXPECTED_COMMIT for tag $tag."
+          }
+          Write-Host "Checked out $tag at $head; the tag ref and the expected commit agree."
+          exit 0
 
       - name: Setup Python
         uses: actions/setup-python@v5
@@ -73,7 +225,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $repo = $env:GITHUB_REPOSITORY
           Write-Host "Checking for an existing GitHub release for '$tag' in $repo ..."
 
@@ -307,7 +459,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $version = $tag -replace '^v', ''
           Write-Host "Tag '$tag' implies version '$version'"
           $appVersion = (& .\.venv\Scripts\python.exe -c "import clipper; print(clipper.__version__)" | Out-String).Trim()
@@ -378,7 +530,7 @@ jobs:
           CLIPPER_SIGNING_KEY: ${{ secrets.CLIPPER_SIGNING_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $version = $tag -replace '^v', ''
           Write-Host "Building Clipper $version from tag $tag"
 
@@ -446,10 +598,14 @@ jobs:
         if: steps.exists.outputs.exists == 'false'
         shell: pwsh
         timeout-minutes: 45
+        env:
+          # gh release download (previous installer) authenticates with the
+          # workflow token; it is scoped to this step only.
+          GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $version = $tag -replace '^v', ''
           $releaseDir = Join-Path $env:GITHUB_WORKSPACE 'packaging\release'
           $setup = Join-Path $releaseDir "ClipperSetup-$version.exe"
@@ -637,12 +793,32 @@ jobs:
           if ($null -ne $previous) {
             $oldVersion = $previous.Version
             $oldSetup = Join-Path $env:RUNNER_TEMP "ClipperSetup-$oldVersion.exe"
-            $oldUrl = "https://github.com/hatermedia/clipper/releases/download/$($previous.Tag)/ClipperSetup-$oldVersion.exe"
-            Write-Host "Downloading the previous public release: $oldUrl"
-            # curl rather than Invoke-WebRequest: faster for a ~400 MB file and
-            # it does not attach the Mark-of-the-Web that can block execution.
-            & curl.exe -fsSL -o $oldSetup $oldUrl
-            if ($LASTEXITCODE -ne 0) { throw "curl failed to download $oldUrl (exit code $LASTEXITCODE)." }
+            Write-Host "Downloading the previous public release: $($previous.Tag)/ClipperSetup-$oldVersion.exe"
+            # gh rather than curl.exe: the original v0.9.6 run saw Windows curl
+            # (Schannel) go offline mid-transfer, and gh's Go TLS stack is the
+            # intended narrower workaround (rationale, not yet demonstrated on a
+            # hosted runner). The asset is pinned by repository, tag and asset
+            # name, and its bytes are still authenticated below before
+            # execution. No TLS verification is relaxed anywhere.
+            $previousRepo = 'hatermedia/clipper'
+            if ($env:GITHUB_REPOSITORY -cne $previousRepo) {
+              throw "The pinned previous installer lives in '$previousRepo', but this run is for '$env:GITHUB_REPOSITORY'."
+            }
+            $strict = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            gh release download $previous.Tag `
+              --repo $previousRepo `
+              --pattern "ClipperSetup-$oldVersion.exe" `
+              --dir $env:RUNNER_TEMP
+            $code = $LASTEXITCODE
+            $ErrorActionPreference = $strict
+            if ($code -ne 0) { throw "gh release download failed for $($previous.Tag) (exit code $code)." }
+            # The token was only needed for the download; drop it before any
+            # downloaded (hash-pinned) executable is launched in this step.
+            Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+            if (-not (Test-Path $oldSetup)) {
+              throw "gh release download did not produce $oldSetup."
+            }
             $oldHash = (Get-FileHash $oldSetup -Algorithm SHA256).Hash.ToLower()
             if ($oldHash -ne $previous.Sha256) {
               throw "SHA-256 mismatch for the previous installer: expected $($previous.Sha256), got $oldHash. Refusing to execute it."
@@ -759,11 +935,43 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EXPECTED_COMMIT: ${{ steps.request.outputs.commit }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:GITHUB_REF_NAME
+          $tag = $env:RELEASE_TAG
           $version = $tag -replace '^v', ''
           $releaseDir = 'packaging\release'
+
+          # Last check before publishing: the immutable remote tag must still
+          # resolve to the commit this run built. A manual recovery is the risky
+          # path (the tag may have been re-pointed since the dispatch); a tag
+          # push already implies this, so the check is scoped to dispatch.
+          if ($env:EVENT_NAME -eq 'workflow_dispatch') {
+            $remoteTag = "refs/tags/$tag"
+            # `origin` is the checkout's configured remote (with the workflow
+            # token in its extraheader), so this works for private mirrors too.
+            $remoteRefs = (& git ls-remote --tags origin $remoteTag "$remoteTag^{}" | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $remoteRefs) {
+              throw "Could not read $remoteTag from the remote ($LASTEXITCODE)."
+            }
+            $remoteCommit = $null
+            foreach ($line in ($remoteRefs -split "`n")) {
+              if (-not $line.Trim()) { continue }
+              $fields = $line.Trim() -split '\s+'
+              if ($fields.Count -lt 2) { continue }
+              if ($fields[1] -ceq "$remoteTag^{}") { $remoteCommit = $fields[0]; break }
+              if ($fields[1] -ceq $remoteTag -and -not $remoteCommit) { $remoteCommit = $fields[0] }
+            }
+            $head = (& git rev-parse HEAD | Out-String).Trim()
+            if (-not $remoteCommit -or $remoteCommit -cne $head) {
+              throw "Remote $remoteTag resolves to '$remoteCommit', but this run built '$head'. Refusing to publish."
+            }
+            if ($env:EXPECTED_COMMIT -and $remoteCommit -cne $env:EXPECTED_COMMIT) {
+              throw "Remote $remoteTag no longer matches the dispatched commit $env:EXPECTED_COMMIT."
+            }
+            Write-Host "Remote $remoteTag still resolves to the built commit $head."
+          }
 
           $files = @(
             (Join-Path $releaseDir "ClipperSetup-$version.exe"),
