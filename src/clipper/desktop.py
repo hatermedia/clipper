@@ -51,7 +51,9 @@ from PySide6.QtGui import (
     QBrush,
     QColor,
     QDesktopServices,
+    QFont,
     QFontDatabase,
+    QFontMetrics,
     QGuiApplication,
     QIcon,
     QPainter,
@@ -69,7 +71,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
     QFrame,
-    QGraphicsDropShadowEffect,
     QGridLayout,
     QHBoxLayout,
     QHeaderView,
@@ -130,6 +131,7 @@ from .detect.llama_runtime import (
     model_ready,
     runtime_ready,
 )
+from .desktop_theme import COLORS, SIZE, SPACE, TYPE, build_stylesheet
 from .ffmpeg import (
     FFmpegError,
     ffmpeg_version,
@@ -199,331 +201,44 @@ CONNECT_SERVER = "__connect_local_server__"
 SERVER_PREFIX = "server:"
 
 
-STYLESHEET = """
-QWidget {
-    background: #1a1a1a;
-    color: #f2f2f2;
-    font-family: "Inter";
-    font-size: 13px;
-}
-QMainWindow { background: #1a1a1a; }
-QLabel { background: transparent; }
-QFrame#Panel {
-    background: #202020;
-    border: 1px solid #303030;
-    border-radius: 10px;
-}
-QFrame#Group {
-    background: #1d1d1d;
-    border: 1px solid #2c2c2c;
-    border-radius: 8px;
-}
-QFrame#Footer {
-    background: #1e1e1e;
-    border-top: 1px solid #2e2e2e;
-}
-QLabel#Subhead {
-    color: #f2f2f4;
-    font-size: 13px;
-    font-weight: 600;
-}
-QLabel#FieldLabel { color: #c6c6cb; font-size: 12px; }
-QLabel#EmptyState { color: #8f8f96; font-size: 12px; }
-QFrame#DropZone {
-    background: #1d1d1d;
-    border: 1px dashed #474747;
-    border-radius: 8px;
-}
-QFrame#DropZone:hover, QFrame#DropZone[dragActive="true"] {
-    border: 1px solid #2f9bff;
-    background: #1d2630;
-}
-QLabel#Brand {
-    font-size: 18px;
-    font-weight: 700;
-    color: #ffffff;
-}
-QLabel#BrandSub {
-    color: #8f8f8f;
-    font-size: 10px;
-}
-QLabel#Section {
-    font-size: 14px;
-    font-weight: 600;
-    color: #f4f4f6;
-}
-QLabel#Muted { color: #9a9aa2; font-size: 11px; }
-QLabel#Status { color: #a0a0a8; font-size: 11px; }
-QLabel#Summary { color: #a0a0a8; font-size: 11px; }
-QFrame#PreviewPanel {
-    background: #171717;
-    border: 1px solid #303030;
-    border-radius: 8px;
-}
-QLabel#Preview {
-    background: #171717;
-    border: none;
-    border-radius: 7px;
-    color: #8f8f96;
-    padding: 20px;
-}
-QPushButton {
-    background: #2b2b2b;
-    border: 1px solid #3b3b3b;
-    border-radius: 7px;
-    padding: 7px 12px;
-    min-height: 20px;
-    color: #eeeeF1;
-    font-weight: 500;
-}
-QPushButton:hover { background: #333333; border-color: #555555; }
-QPushButton:pressed { background: #262626; }
-QPushButton:focus { border-color: #2f9bff; }
-QPushButton:disabled { color: #666666; background: #232323; border-color: #303030; }
-QPushButton#Primary {
-    background: #2f9bff;
-    color: #0b0b0b;
-    font-weight: 600;
-    border: none;
-    padding: 8px 14px;
-}
-QPushButton#Primary:hover { background: #55adff; }
-QPushButton#Primary:pressed { background: #1f83dd; }
-QPushButton#Primary:disabled {
-    background: #22303c;
-    color: #6f7d88;
-    border: 1px solid #2f3f4c;
-}
-QPushButton#Accent {
-    background: #2f9bff;
-    color: #0b0b0b;
-    border: none;
-    font-weight: 600;
-    padding: 6px 12px;
-}
-QPushButton#Accent:hover { background: #55adff; }
-QPushButton#Accent:pressed { background: #1f83dd; }
-QPushButton#Accent:disabled { background: #2a3a48; color: #77838c; }
-QPushButton#Preset {
-    background: #2b2b2b;
-    border: 1px solid #3b3b3b;
-    color: #d8d8d8;
-}
-QPushButton#Preset:checked {
-    background: #2f9bff;
-    border-color: #2f9bff;
-    color: #0b0b0b;
-    font-weight: 600;
-}
-QPushButton#Mono { font-size: 11px; padding: 5px 9px; }
-QPushButton#Mono:checked { background: #2a3a48; border-color: #2f6f9e; color: #dceaff; }
-QPushButton#HeaderButton {
-    font-size: 11px;
-    padding: 4px 10px;
-    min-height: 20px;
-}
-QWidget#TitleBar {
-    background: #1a1a1a;
-    border-bottom: 1px solid #2a2a2a;
-}
-QPushButton#WindowButton {
+# The shared theme in ``desktop_theme`` owns every palette, type, spacing, and
+# control rule. One scoped rule stays here because it depends on a widget this
+# module draws itself. ``TITLEBAR_QSS`` is the custom caption contract: the drag
+# strip keeps the theme hairline, and the hit-test below keys off the laid-out
+# header of exactly this ``QWidget#TitleBar`` instance. It is applied to that
+# widget, not globally.
+TITLEBAR_QSS = f"""
+QWidget#TitleBar {{
     background: transparent;
-    border: none;
-    border-radius: 0;
-    color: #b0b0b0;
-    padding: 0;
-}
-QPushButton#WindowButton:hover { background: #2f2f2f; }
-QPushButton#WindowButton:pressed { background: #3a3a3a; }
-QPushButton#WindowClose {
-    background: transparent;
-    border: none;
-    border-radius: 0;
-    color: #b0b0b0;
-    padding: 0;
-}
-QPushButton#WindowClose:hover { background: #c42b1c; }
-QPushButton#WindowClose:pressed { background: #b02a1c; }
-QPushButton#IconButton {
-    background: transparent;
-    border: none;
-    color: #a8a8a8;
-    font-size: 17px;
-    padding: 0;
-}
-QPushButton#IconButton:hover { background: #333333; color: #ffffff; }
-QLabel#ToggleLabel { font-size: 12px; color: #f2f2f2; }
-QLabel#ToggleState { font-size: 11px; color: #b8b8be; min-width: 22px; }
-QLabel#Help {
-    color: #a8a8a8;
-    border: 1px solid #454545;
-    border-radius: 9px;
-    min-width: 18px;
-    max-width: 18px;
-    min-height: 18px;
-    max-height: 18px;
-    font-size: 10px;
-    background: #262626;
-}
-QLabel#Help:hover { color: #ffffff; border-color: #2f9bff; background: #333333; }
-QFrame#UpdateBar {
-    background: #242424;
-    border: 1px solid #383838;
-    border-left: 3px solid #2f9bff;
-    border-radius: 7px;
-}
-QFrame#AiSetup {
-    background: #232323;
-    border: 1px solid #383838;
-    border-left: 3px solid #2f9bff;
-    border-radius: 7px;
-}
-QLabel#AiSetupTitle { color: #ffffff; font-weight: 600; font-size: 12px; }
-QFrame#UpdateBar QLabel { color: #d8d8d8; font-size: 12px; }
-QFrame#UpdateBar QPushButton { padding: 5px 10px; }
-QLineEdit, QComboBox, QSpinBox {
-    background: #292929;
-    border: 1px solid #3a3a3a;
-    border-radius: 6px;
-    padding: 6px 9px;
-    min-height: 20px;
-    color: #f2f2f4;
-    selection-background-color: #2f9bff;
-    selection-color: #0b0b0b;
-}
-QLineEdit:hover, QComboBox:hover, QSpinBox:hover { border-color: #4a4a4a; }
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #2f9bff; }
-QComboBox::drop-down { border: 0; width: 24px; }
-QComboBox QAbstractItemView {
-    background: #292929;
-    border: 1px solid #454545;
-    border-radius: 6px;
-    selection-background-color: #2f9bff;
-    selection-color: #0b0b0b;
-    outline: 0;
-    padding: 4px;
-}
-QComboBox QAbstractItemView::item {
-    min-height: 24px;
-    padding: 4px 8px;
-}
-QComboBox QAbstractItemView::item:disabled {
-    color: #8f8f98;
-    font-weight: 600;
-}
-QGroupBox {
-    background: #1e1e1e;
-    border: 1px solid #303030;
-    border-radius: 8px;
-    margin-top: 16px;
-    padding: 18px 12px 12px 12px;
-}
-QGroupBox::title {
-    subcontrol-origin: margin;
-    left: 14px;
-    padding: 0 4px;
-    font-size: 13px;
-    font-weight: 600;
-    color: #eeeeF1;
-}
-QSlider::groove:horizontal { height: 4px; background: #383838; border-radius: 2px; }
-QSlider::handle:horizontal {
-    width: 16px; margin: -6px 0; border-radius: 8px;
-    background: #f4f4f6;
-}
-QSlider::handle:horizontal:hover { background: #ffffff; }
-QSlider::sub-page:horizontal { background: #2f9bff; border-radius: 2px; }
-QProgressBar {
-    background: #292929;
-    border: 1px solid #353535;
-    border-radius: 5px;
-    text-align: center;
-    color: #c8c8ce;
-    height: 16px;
-    font-size: 10px;
-}
-QProgressBar::chunk { background: #2f9bff; border-radius: 4px; }
-QTreeWidget {
-    background: #1d1d1d;
-    border: 1px solid #303030;
-    border-radius: 8px;
-    alternate-background-color: #202020;
-    outline: 0;
-}
-QTreeWidget::item { padding: 7px 6px; border: none; }
-QTreeWidget::item:hover { background: #252525; }
-QTreeWidget::item:selected { background: #26394d; color: #ffffff; }
-QTreeWidget::indicator { width: 15px; height: 15px; }
-QHeaderView::section {
-    background: #242424;
-    color: #a4a4ac;
     border: 0;
-    border-bottom: 1px solid #333333;
-    padding: 8px;
-    font-size: 10px;
-    font-weight: 600;
-}
-QListWidget {
-    background: #202020;
-    border: 1px solid #333333;
-    border-radius: 6px;
-    color: #b8b8b8;
-    outline: 0;
-}
-QTabWidget::pane {
-    background: #171717;
-    border: 1px solid #303030;
-    border-radius: 8px;
-}
-QTabBar::tab {
-    background: #242424;
-    color: #a8a8b0;
-    border: 1px solid #303030;
-    border-bottom: none;
-    padding: 6px 14px;
-    margin-right: 2px;
-    border-top-left-radius: 6px;
-    border-top-right-radius: 6px;
-}
-QTabBar::tab:selected { background: #171717; color: #ffffff; }
-QTabBar::tab:hover { color: #ffffff; }
-QTextBrowser {
-    background: #171717;
-    border: none;
-    color: #d8d8de;
-    padding: 8px;
-    selection-background-color: #2f9bff;
-    selection-color: #0b0b0b;
-}
-QScrollArea { border: none; background: transparent; }
-QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
-QScrollBar::handle:vertical { background: #474747; border-radius: 4px; min-height: 28px; }
-QScrollBar::handle:vertical:hover { background: #5a5a5a; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 2px; }
-QScrollBar::handle:horizontal { background: #3c3c3c; border-radius: 4px; min-width: 24px; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-QSplitter::handle { background: #1a1a1a; }
-QSplitter::handle:hover { background: #2f2f2f; }
-QToolTip {
-    background: #2b2b2b;
-    color: #f2f2f2;
-    border: 1px solid #4a4a4a;
-    padding: 6px;
-    font-size: 11px;
-}
-QDialog { background: #1a1a1a; }
-QDialog#AppDialog { background: transparent; }
-QFrame#DialogPanel {
-    background: #2a2a2a;
-    border: 1px solid #404040;
-    border-radius: 10px;
-}
-QLabel#DialogTitle { font-size: 13px; font-weight: 600; color: #f2f2f2; }
-QLabel#DialogMessage { font-size: 14px; color: #f2f2f2; }
-QVideoWidget { background: #000000; }
-QLabel#PreviewTime { font-size: 11px; color: #a8a8a8; }
+    border-bottom: {SIZE.border}px solid {COLORS.divider};
+}}
 """
+
+# Layout fractions from DESIGN.md section 3. The outer splitter is results-first:
+# the inspector is 340 to 460 and the results column keeps a 600 DIP floor.
+INSPECTOR_MIN_WIDTH = 340
+INSPECTOR_MAX_WIDTH = 460
+INSPECTOR_INITIAL_WIDTH = 380
+RESULTS_MIN_WIDTH = 600
+# Preview grows through the detail splitter, never by a fixed cap. 240 DIP is the
+# design target and the representative 1280x840 window reaches it, because the
+# results column there is tall enough for four table rows, the export form, and a
+# 240 preview at once.
+#
+# At 1120x720 the arithmetic does not close: the results column is 636 DIP, the
+# fixed chrome is the heading row, the compact export form, and the status row,
+# and the table floor is four full 32-ish DIP rows. That leaves about 110 DIP for
+# the viewer. The splitter resolves it in that order: rows are the product, so
+# the table floor is never traded for preview height, and the preview takes every
+# remaining DIP up to 240. This is measured, not assumed; see the change note in
+# docs/UI_AUDIT.md for both sizes.
+SUPPORTED_PREVIEW_MIN_HEIGHT = 240
+COMPACT_PREVIEW_MIN_HEIGHT = 96
+DETAIL_INITIAL_SHARE = (62, 38)
+# At or below this window height the export form starts collapsed so the list
+# keeps four full rows and the viewer reaches 240 DIP. 840 is representative.
+COMPACT_EXPORT_HEIGHT = 800
 
 
 class AnalyzeWorker(QThread):
@@ -920,7 +635,7 @@ def _window_icon(kind: str) -> QIcon:
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing, True)
         scale = size / 16.0
-        pen = QPen(QColor("#f2f2f2"))
+        pen = QPen(QColor(COLORS.text))
         pen.setWidthF(max(1.0, 1.15 * scale))
         pen.setCapStyle(Qt.FlatCap)
         pen.setJoinStyle(Qt.MiterJoin)
@@ -957,9 +672,9 @@ class InlineClipPreview(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("PreviewPanel")
-        self.setMinimumHeight(180)
-        self.setMaximumHeight(300)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        # Height is owned by the table/detail splitter, not a fixed cap.
+        self.setMinimumHeight(COMPACT_PREVIEW_MIN_HEIGHT)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self._video_path = ""
         self._start_ms = 0
         self._end_ms = 0
@@ -982,6 +697,7 @@ class InlineClipPreview(QFrame):
         self.poster.setAlignment(Qt.AlignCenter)
         self.poster.setCursor(Qt.PointingHandCursor)
         self.poster.setToolTip("Select a highlight, then click Play")
+        self.poster.setAccessibleName("Selected clip poster")
         self.poster.clicked.connect(self.toggle_play)
         self.poster.setText(self._empty_html())
         self.video = QVideoWidget()
@@ -991,40 +707,53 @@ class InlineClipPreview(QFrame):
         layout.addWidget(self.stack, 1)
 
         controls = QHBoxLayout()
-        controls.setContentsMargins(8, 5, 8, 7)
-        controls.setSpacing(6)
+        controls.setContentsMargins(SPACE.sm, SPACE.xs, SPACE.sm, SPACE.sm)
+        controls.setSpacing(SPACE.sm)
         self.play_btn = QPushButton("Play")
-        self.play_btn.setFixedWidth(64)
+        self.play_btn.setObjectName("TransportButton")
+        self.play_btn.setMinimumWidth(
+            _control_width(self.play_btn, "Pause")
+        )
         self.play_btn.setToolTip("Play or pause the selected clip")
+        self.play_btn.setAccessibleName("Play or pause the selected clip")
         self.play_btn.setEnabled(False)
         self.play_btn.clicked.connect(self.toggle_play)
         controls.addWidget(self.play_btn)
-        back_btn = QPushButton("-5s")
-        back_btn.setFixedWidth(46)
-        back_btn.setToolTip("Jump back five seconds")
-        back_btn.clicked.connect(lambda: self.seek_relative(-5000))
-        controls.addWidget(back_btn)
+        self.back_btn = QPushButton("-5s")
+        self.back_btn.setObjectName("TransportButton")
+        self.back_btn.setMinimumWidth(_control_width(self.back_btn))
+        self.back_btn.setToolTip("Jump back five seconds")
+        self.back_btn.setAccessibleName("Jump back five seconds")
+        self.back_btn.setEnabled(False)
+        self.back_btn.clicked.connect(lambda: self.seek_relative(-5000))
+        controls.addWidget(self.back_btn)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, 1)
         self.slider.setEnabled(False)
+        self.slider.setAccessibleName("Seek within the selected clip")
         self.slider.setToolTip("Seek within the selected clip")
         self.slider.sliderPressed.connect(self._slider_pressed)
         self.slider.sliderReleased.connect(self._slider_released)
         self.slider.sliderMoved.connect(self._slider_moved)
         controls.addWidget(self.slider, 1)
-        ahead_btn = QPushButton("+5s")
-        ahead_btn.setFixedWidth(46)
-        ahead_btn.setToolTip("Jump forward five seconds")
-        ahead_btn.clicked.connect(lambda: self.seek_relative(5000))
-        controls.addWidget(ahead_btn)
+        self.ahead_btn = QPushButton("+5s")
+        self.ahead_btn.setObjectName("TransportButton")
+        self.ahead_btn.setMinimumWidth(_control_width(self.ahead_btn))
+        self.ahead_btn.setToolTip("Jump forward five seconds")
+        self.ahead_btn.setAccessibleName("Jump forward five seconds")
+        self.ahead_btn.setEnabled(False)
+        self.ahead_btn.clicked.connect(lambda: self.seek_relative(5000))
+        controls.addWidget(self.ahead_btn)
         self.time_label = QLabel("0:00 / 0:00")
         self.time_label.setObjectName("PreviewTime")
         self.time_label.setMinimumWidth(84)
         self.time_label.setAlignment(Qt.AlignCenter)
         controls.addWidget(self.time_label)
         self.open_btn = QPushButton("Open")
-        self.open_btn.setFixedWidth(60)
+        self.open_btn.setObjectName("TransportButton")
+        self.open_btn.setMinimumWidth(_control_width(self.open_btn))
         self.open_btn.setToolTip("Open the source video in the default player")
+        self.open_btn.setAccessibleName("Open the source video")
         self.open_btn.setEnabled(False)
         self.open_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self._video_path))
@@ -1033,8 +762,11 @@ class InlineClipPreview(QFrame):
         layout.addLayout(controls)
 
         self.error_label = QLabel("")
-        self.error_label.setObjectName("Muted")
+        # Shown only for a real playback failure (hidden on load and clear), so
+        # it carries the danger role rather than the muted caption ink.
+        self.error_label.setObjectName("Error")
         self.error_label.setWordWrap(True)
+        self.error_label.setAccessibleName("Preview error")
         self.error_label.hide()
         layout.addWidget(self.error_label)
 
@@ -1050,13 +782,43 @@ class InlineClipPreview(QFrame):
 
     @staticmethod
     def _empty_html() -> str:
+        heading = (
+            f"font-size:{TYPE.dialog_body}px; font-weight:600; "
+            f"color:{COLORS.secondary};"
+        )
+        body = (
+            f"font-size:{TYPE.caption}px; color:{COLORS.placeholder}; "
+            "margin-top:5px;"
+        )
         return (
             "<div style='text-align:center;'>"
-            "<div style='font-size:14px; font-weight:600; color:#c8c8ce;'>"
-            "No clip selected</div>"
-            "<div style='font-size:11px; color:#8f8f96; margin-top:5px;'>"
-            "Choose a highlight above to preview it.</div></div>"
+            f"<div style='{heading}'>No clip selected</div>"
+            f"<div style='{body}'>Choose a highlight above to preview it.</div>"
+            "</div>"
         )
+
+    @staticmethod
+    def _ready_html() -> str:
+        heading = (
+            f"font-size:{TYPE.dialog_body}px; font-weight:600; "
+            f"color:{COLORS.secondary};"
+        )
+        body = (
+            f"font-size:{TYPE.caption}px; color:{COLORS.placeholder}; "
+            "margin-top:5px;"
+        )
+        return (
+            "<div style='text-align:center;'>"
+            f"<div style='{heading}'>Ready to preview</div>"
+            f"<div style='{body}'>Click Play to watch this clip.</div>"
+            "</div>"
+        )
+
+    def _set_transport_enabled(self, enabled: bool) -> None:
+        """Transport carries no action until a clip is loaded."""
+
+        for widget in (self.play_btn, self.back_btn, self.ahead_btn, self.slider):
+            widget.setEnabled(enabled)
 
     def load(
         self,
@@ -1082,13 +844,7 @@ class InlineClipPreview(QFrame):
         self.stack.setCurrentWidget(self.poster)
         if self._poster_source.isNull():
             self.poster.clear()
-            self.poster.setText(
-                "<div style='text-align:center;'>"
-                "<div style='font-size:14px; font-weight:600; color:#c8c8ce;'>"
-                "Ready to preview</div>"
-                "<div style='font-size:11px; color:#8f8f96; margin-top:5px;'>"
-                "Click Play to watch this clip.</div></div>"
-            )
+            self.poster.setText(self._ready_html())
         else:
             self.poster.setText("")
             self._scale_poster()
@@ -1096,8 +852,7 @@ class InlineClipPreview(QFrame):
         duration = self._end_ms - self._start_ms
         self.slider.setRange(0, max(1, duration))
         self.slider.setValue(0)
-        self.slider.setEnabled(True)
-        self.play_btn.setEnabled(True)
+        self._set_transport_enabled(True)
         self.open_btn.setEnabled(True)
         self.time_label.setText(f"0:00 / {self._mmss(duration)}")
         self.player.setSource(QUrl.fromLocalFile(str(Path(video_path))))
@@ -1120,9 +875,8 @@ class InlineClipPreview(QFrame):
         self.error_label.setText("")
         self.slider.setRange(0, 1)
         self.slider.setValue(0)
-        self.slider.setEnabled(False)
+        self._set_transport_enabled(False)
         self.play_btn.setText("Play")
-        self.play_btn.setEnabled(False)
         self.open_btn.setEnabled(False)
         self.time_label.setText("0:00 / 0:00")
 
@@ -1236,36 +990,69 @@ class InlineClipPreview(QFrame):
         return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+class DetailSplitter(QSplitter):
+    """Vertical table/viewer splitter that reports its own final size.
+
+    The window resize event can run before Qt finishes laying out the results
+    column, so a balance computed there sees a stale height. This signal fires
+    with the real splitter geometry, which keeps the preview target honest at
+    every window size without a timer guess.
+    """
+
+    resized = Signal()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self.resized.emit()
+
+
 class DropZone(QFrame):
+    """Footage drop target. A mouse click, Return, or Space all browse."""
+
     pathDropped = Signal(str)
     clicked = Signal()
 
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("DropZone")
+        self.setAccessibleName("Drop a video, or press Return to browse")
+        self.setToolTip("Drop a video here, or press Return to choose one.")
         self.setAcceptDrops(True)
+        self.setFocusPolicy(Qt.StrongFocus)
         self.setMinimumHeight(68)
         self.setCursor(Qt.PointingHandCursor)
+        self._drag_active = False
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(2)
+        layout.setContentsMargins(SPACE.md, SPACE.sm, SPACE.md, SPACE.sm)
+        layout.setSpacing(SPACE.hair)
         title = QLabel("Drop a video here")
+        title.setObjectName("DropZoneTitle")
         title.setAlignment(Qt.AlignCenter)
-        title.setStyleSheet("color: #f5f5f7; font-weight: 500;")
         title.setAttribute(Qt.WA_TransparentForMouseEvents)
-        subtitle = QLabel("or click to choose a video file")
+        subtitle = QLabel("or press Return to choose a video file")
         subtitle.setAlignment(Qt.AlignCenter)
         subtitle.setObjectName("Muted")
         subtitle.setAttribute(Qt.WA_TransparentForMouseEvents)
         layout.addWidget(title)
         layout.addWidget(subtitle)
 
+    def _browse(self) -> None:
+        self.clicked.emit()
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
-            self.clicked.emit()
+            self.setFocus(Qt.MouseFocusReason)
+            self._browse()
             event.accept()
             return
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            self._browse()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _set_drag_active(self, active: bool) -> None:
         if self.property("dragActive") == active:
@@ -1324,6 +1111,22 @@ def _wrap_tooltip(text: str, width: int = 62) -> str:
             )
         )
     return "\n".join(lines)
+
+
+def _control_width(button: QAbstractButton, longest: str = "") -> int:
+    """Width that fits the longest label plus the real button padding.
+
+    Fixed pixel widths clipped labels once the shared theme moved the control
+    padding; computing from the painted font keeps them honest at any DPI.
+    """
+
+    label = longest or button.text()
+    metrics = button.fontMetrics()
+    return (
+        max(metrics.horizontalAdvance(label), metrics.horizontalAdvance(button.text()))
+        + 2 * SIZE.control_pad_x
+        + 2 * SIZE.border
+    )
 
 
 def _clock(seconds: float) -> str:
@@ -1491,8 +1294,12 @@ class HelpLabel(QLabel):
         super().__init__("?", parent)
         self.setObjectName("Help")
         self.setAlignment(Qt.AlignCenter)
-        self.setFixedSize(18, 18)
+        self.setFixedSize(SIZE.help, SIZE.help)
         self.setCursor(Qt.WhatsThisCursor)
+        # Icon-only control: a screen reader needs the explanation, and the
+        # first sentence is a useful short name.
+        self.setAccessibleName(_wrap_tooltip(text).splitlines()[0])
+        self.setAccessibleDescription(text)
         self._tooltip_text = text
         self._show_timer = QTimer(self)
         self._show_timer.setSingleShot(True)
@@ -1538,7 +1345,7 @@ class ToggleSwitch(QAbstractButton):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setCheckable(True)
-        self.setFixedSize(46, 24)
+        self.setFixedSize(SIZE.toggle_width, SIZE.toggle_height)
         self.setCursor(Qt.PointingHandCursor)
         self._offset = 0.0
         self._anim = QPropertyAnimation(self, b"offset", self)
@@ -1567,21 +1374,41 @@ class ToggleSwitch(QAbstractButton):
         self.update()
 
     def sizeHint(self) -> QSize:  # noqa: N802
-        return QSize(46, 24)
+        return QSize(SIZE.toggle_width, SIZE.toggle_height)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
         checked = self.isChecked()
+        enabled = self.isEnabled()
         track = self.rect().adjusted(1, 3, -1, -3)
-        painter.setPen(QColor("#2f9bff" if checked else "#4a4a4a"))
-        painter.setBrush(QColor("#2f9bff" if checked else "#343434"))
+        if not enabled:
+            painter.setPen(QColor(COLORS.line))
+            painter.setBrush(QColor(COLORS.disabled_surface))
+        else:
+            # The unchecked track is a control boundary, so it needs the control
+            # border role (3:1 on panel), not the tooltip border.
+            painter.setPen(QColor(COLORS.accent if checked else COLORS.control_border))
+            painter.setBrush(QColor(COLORS.accent if checked else COLORS.control_hover))
         painter.drawRoundedRect(track, track.height() / 2, track.height() / 2)
+        if self.hasFocus():
+            pen = QPen(QColor(COLORS.focus))
+            pen.setWidth(SIZE.border_focus)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(
+                track.adjusted(-2, -2, 2, 2),
+                track.height() / 2 + 2,
+                track.height() / 2 + 2,
+            )
         diameter = track.height() - 6
         x = track.left() + 3 + self._offset * (track.width() - diameter - 6)
         y = track.top() + 3
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor("#101010" if checked else "#d6d6d6"))
+        if not enabled:
+            painter.setBrush(QColor(COLORS.disabled))
+        else:
+            painter.setBrush(QColor(COLORS.on_accent if checked else COLORS.handle))
         painter.drawEllipse(int(x), int(y), diameter, diameter)
         painter.end()
 
@@ -1601,10 +1428,11 @@ class ToggleRow(QWidget):
         super().__init__(parent)
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(SPACE.sm)
         self.label = QLabel(title)
         self.label.setObjectName("ToggleLabel")
         self.switch = ToggleSwitch()
+        self.switch.setAccessibleName(title)
         self.switch.setChecked(checked)
         self.state_label: QLabel | None = None
         layout.addWidget(self.label)
@@ -1616,9 +1444,18 @@ class ToggleRow(QWidget):
             layout.addWidget(self.state_label)
         self.switch.toggled.connect(self._on_toggled)
 
+    def setAccessibleName(self, name: str) -> None:  # noqa: N802
+        super().setAccessibleName(name)
+        self.switch.setAccessibleName(name)
+        if self.state_label is not None:
+            self.switch.setAccessibleDescription(
+                "On" if self.switch.isChecked() else "Off"
+            )
+
     def _on_toggled(self, checked: bool) -> None:
         if self.state_label is not None:
             self.state_label.setText("On" if checked else "Off")
+        self.switch.setAccessibleDescription("On" if checked else "Off")
         self.toggled.emit(checked)
 
     def isChecked(self) -> bool:  # noqa: N802
@@ -1645,13 +1482,33 @@ class ToggleRow(QWidget):
 
 
 class AppDialog(QDialog):
-    """Small OpenCode-style modal used instead of the platform QMessageBox."""
+    """Small in-app modal used instead of the platform QMessageBox.
 
-    _ACCENTS = {
-        "info": "#2f9bff",
-        "warning": "#f0b35b",
-        "critical": "#e05a5a",
-    }
+    The shell stays frameless and draggable because the app owns its window
+    chrome. The title is sentence case at the section step, and the body plus
+    optional detail sit in selectable plain text wells that scroll instead of
+    clipping. Escape closes, Enter confirms, and the safe action takes the
+    initial focus.
+    """
+
+    # The theme styles QTextBrowser as an inset field. Dialog copy is not an
+    # input, so strip the background, border, and padding while keeping the
+    # theme text and selection colors. Widget-scoped, never global.
+    _WELL_QSS = (
+        "QTextBrowser#DialogWell {"
+        " background: transparent; border: 0; padding: 0;"
+        f" color: {COLORS.text};"
+        f" selection-background-color: {COLORS.accent};"
+        f" selection-color: {COLORS.on_accent};"
+        "}"
+    )
+
+    # Worst-case wrap width for a text well, in logical pixels: the narrowest
+    # panel the dialog allows, minus the panel insets and the scroll content
+    # margins. It is only the pre-show floor; showEvent refits each well from
+    # the live viewport width.
+    _VIEW_PAD = SPACE.xs
+    _TEXT_WIDTH = SIZE.dialog_min_width - 2 * SPACE.edge - 2 * _VIEW_PAD
 
     def __init__(
         self,
@@ -1671,76 +1528,192 @@ class AppDialog(QDialog):
         self.setModal(True)
         self.setWindowTitle(title)
         self._drag_pos = None
+        self._text_wells: list[tuple[QTextBrowser, int]] = []
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(24, 24, 24, 24)
+        outer.setContentsMargins(SPACE.xs, SPACE.xs, SPACE.xs, SPACE.xs)
         panel = QFrame()
         panel.setObjectName("DialogPanel")
-        panel.setMinimumWidth(440)
-        panel.setMaximumWidth(500)
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(36)
-        shadow.setColor(QColor(0, 0, 0, 190))
-        shadow.setOffset(0, 10)
-        panel.setGraphicsEffect(shadow)
+        panel.setMinimumWidth(SIZE.dialog_min_width)
+        panel.setMaximumWidth(SIZE.dialog_max_width)
         outer.addWidget(panel)
 
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(20, 16, 20, 16)
-        layout.setSpacing(12)
+        layout.setContentsMargins(SPACE.edge, SPACE.md, SPACE.edge, SPACE.md)
+        layout.setSpacing(SPACE.md)
 
         top = QHBoxLayout()
-        top.setSpacing(7)
-        dot = QLabel("●")
-        dot.setStyleSheet(
-            f"color: {self._ACCENTS.get(kind, self._ACCENTS['info'])}; font-size: 9px;"
-        )
-        heading = QLabel(title.upper())
-        heading.setObjectName("DialogTitle")
-        close = QPushButton("×")
+        top.setSpacing(SPACE.sm)
+        heading = QLabel(title)
+        heading.setObjectName("Section")
+        heading.setTextFormat(Qt.PlainText)
+        heading.setWordWrap(True)
+        heading.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        top.addWidget(heading, 1)
+        close = QPushButton()
         close.setObjectName("IconButton")
-        close.setFixedSize(24, 24)
+        close.setIcon(_window_icon("close"))
+        close.setIconSize(QSize(SIZE.caption_icon, SIZE.caption_icon))
+        close.setFixedSize(SIZE.control_min_height, SIZE.control_min_height)
+        close.setAccessibleName("Close dialog")
+        close.setToolTip("Close (Esc)")
         close.clicked.connect(self.reject)
-        top.addWidget(dot)
-        top.addWidget(heading)
-        top.addStretch(1)
-        top.addWidget(close)
+        top.addWidget(close, 0, Qt.AlignTop)
         layout.addLayout(top)
 
-        body = QLabel(message)
-        body.setObjectName("DialogMessage")
-        body.setWordWrap(True)
-        body.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        layout.addWidget(body)
+        self.body = self._text_well(message, "Message", 6)
+        layout.addWidget(self.body)
 
+        self.detail = None
         if detail:
-            extra = QLabel(detail)
-            extra.setObjectName("Muted")
-            extra.setWordWrap(True)
-            extra.setTextInteractionFlags(Qt.TextSelectableByMouse)
-            layout.addWidget(extra)
+            self.detail = self._text_well(detail, "Details", 7)
+            layout.addWidget(self.detail)
 
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(SPACE.sm)
         actions.addStretch(1)
         cancel_btn = QPushButton(cancel)
+        cancel_btn.setAccessibleName(cancel)
         cancel_btn.clicked.connect(self.reject)
         actions.addWidget(cancel_btn)
+        self.cancel_btn = cancel_btn
+        self.confirm_btn = None
         if confirm:
             confirm_btn = QPushButton(confirm)
             confirm_btn.setObjectName("Accent")
             confirm_btn.setDefault(True)
+            confirm_btn.setAutoDefault(True)
+            confirm_btn.setAccessibleName(confirm)
             confirm_btn.clicked.connect(self.accept)
             actions.addWidget(confirm_btn)
+            self.confirm_btn = confirm_btn
+            # A focused autoDefault button becomes the effective default in Qt,
+            # so cancel must not be one or focusing it would silently take Enter
+            # away from confirm.
+            cancel_btn.setAutoDefault(False)
         layout.addLayout(actions)
+        # Safe focus: a stray Enter on a destructive prompt must not confirm it,
+        # so the cancel action starts focused. The confirm action stays the
+        # default button, exactly as before, so Enter from elsewhere still
+        # confirms.
+        cancel_btn.setFocus(Qt.OtherFocusReason)
+        # Visual order is heading, close, body, detail, actions. Qt derives tab
+        # order from creation order, so state the chain explicitly.
+        chain: list[QWidget] = [close]
+        chain.extend(view for view, _rows in self._text_wells)
+        chain.append(cancel_btn)
+        if self.confirm_btn is not None:
+            chain.append(self.confirm_btn)
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
+
+    def _text_well(self, text: str, accessible: str, max_rows: int) -> QTextBrowser:
+        """Selectable plain text in a well that scrolls instead of clipping.
+
+        ``setPlainText`` pins the content to plain text, so a Windows path or an
+        FFmpeg log line is never reinterpreted as markup. A text browser wraps
+        at any character, which keeps a long unbreakable path readable; a
+        word-wrapped label clips it. ``_WELL_QSS`` strips the inset field look
+        so this reads as dialog copy, not an input.
+
+        Height is measured from the wrapped document at the live viewport width
+        and capped in row units: one line of copy reserves one line, and a long
+        detail scrolls in place.
+        """
+
+        view = QTextBrowser()
+        view.setObjectName("DialogWell")
+        view.setAccessibleName(accessible)
+        view.setStyleSheet(self._WELL_QSS)
+        view.setPlainText(text)
+        view.setOpenLinks(False)
+        view.setOpenExternalLinks(False)
+        view.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+        )
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        view.setFrameShape(QFrame.NoFrame)
+        view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        view.setFixedHeight(self._measured_rows(view, text, max_rows))
+        # A text view takes Return for itself; forward it so Enter still
+        # confirms and Escape still closes with the cursor in the message.
+        view.installEventFilter(self)
+        self._text_wells.append((view, max_rows))
+        return view
+
+    def _measured_rows(self, view: QTextBrowser, text: str, max_rows: int) -> int:
+        metrics = view.fontMetrics()
+        needed = metrics.boundingRect(
+            0, 0, self._TEXT_WIDTH, 20_000, Qt.TextWordWrap, text
+        ).height()
+        needed += 2 * self._VIEW_PAD
+        return max(SIZE.row_height, min(int(needed + 0.5), SIZE.row_height * max_rows))
+
+    def _fit_text(self) -> None:
+        """Refit each well to its real wrapped height after the first layout.
+
+        Setting the document width to the live viewport makes its height the
+        true height of the copy at this width. Capping it keeps a long reason
+        scrollable instead of stretching the dialog past the screen, and turning
+        the scrollbar off when it fits keeps a short message from reserving an
+        empty track.
+        """
+
+        for view, max_rows in self._text_wells:
+            width = view.viewport().width()
+            if width <= 0:
+                continue
+            document = view.document()
+            document.setTextWidth(width)
+            needed = int(document.size().height() + 0.5) + 2 * self._VIEW_PAD
+            cap = SIZE.row_height * max_rows
+            view.setFixedHeight(max(SIZE.row_height, min(needed, cap)))
+            view.setVerticalScrollBarPolicy(
+                Qt.ScrollBarAsNeeded if needed > cap else Qt.ScrollBarAlwaysOff
+            )
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self.adjustSize()
+        self._fit_text()
+        self.adjustSize()
+        self._fit_to_screen()
+        self._center_on_parent()
+
+    def _fit_to_screen(self) -> None:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        width = min(self.width(), available.width() - 2 * SPACE.sm)
+        height = min(self.height(), available.height() - 2 * SPACE.sm)
+        if width < self.width() or height < self.height():
+            self.resize(max(width, 1), max(height, 1))
+
+    def _center_on_parent(self) -> None:
+        """Center on the parent, then keep the whole frame on screen.
+
+        Centering alone puts a dialog partly off screen when the parent window
+        sits near an edge, so the final position is clamped into the available
+        rect after the size fit. With no parent, the screen center is used.
+        """
+
+        screen = self.screen() or QGuiApplication.primaryScreen()
         parent = self.parentWidget()
         if parent is not None:
             center = parent.window().frameGeometry().center()
-            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+        elif screen is not None:
+            center = screen.availableGeometry().center()
+        else:
+            return
+        x = center.x() - self.width() // 2
+        y = center.y() - self.height() // 2
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left(), min(x, area.right() - self.width() + 1))
+            y = max(area.top(), min(y, area.bottom() - self.height() + 1))
+        self.move(x, y)
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.LeftButton:
@@ -1755,6 +1728,25 @@ class AppDialog(QDialog):
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         self._drag_pos = None
         super().mouseReleaseEvent(event)
+
+    def eventFilter(self, obj, event):  # noqa: N802
+        # The body is a text view, so Escape would be swallowed there and never
+        # reach the dialog. Route Escape and, when a confirm action exists,
+        # Return, so the documented Escape and Enter contract does not depend on
+        # where the cursor happens to be. Selection, copy, and scrolling stay
+        # with the view.
+        if (
+            obj in {view for view, _rows in self._text_wells}
+            and event.type() == QEvent.KeyPress
+        ):
+            key = event.key()
+            if key == Qt.Key_Escape:
+                self.reject()
+                return True
+            if key in (Qt.Key_Return, Qt.Key_Enter) and self.confirm_btn is not None:
+                self.confirm_btn.click()
+                return True
+        return super().eventFilter(obj, event)
 
     def keyPressEvent(self, event) -> None:  # noqa: N802
         if event.key() == Qt.Key_Escape:
@@ -1795,7 +1787,12 @@ def ask_confirm(
 
 
 class ClipPreviewDialog(QDialog):
-    """In-app playback of one detected clip before export."""
+    """In-app playback of one detected clip before export.
+
+    A sentence case caption wraps, transport buttons are sized from their real
+    labels, and the video area shrinks with the window so the dialog fits the
+    screen instead of pinning a fixed block.
+    """
 
     def __init__(
         self,
@@ -1818,63 +1815,83 @@ class ClipPreviewDialog(QDialog):
         self._at_end = False
         self._seeked = False
         self._dragging = False
+        self._reason_view: QTextBrowser | None = None
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(20, 20, 20, 20)
+        outer.setContentsMargins(SPACE.xs, SPACE.xs, SPACE.xs, SPACE.xs)
         panel = QFrame()
         panel.setObjectName("DialogPanel")
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(36)
-        shadow.setColor(QColor(0, 0, 0, 190))
-        shadow.setOffset(0, 10)
-        panel.setGraphicsEffect(shadow)
         outer.addWidget(panel)
         layout = QVBoxLayout(panel)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE.md, SPACE.md, SPACE.md, SPACE.md)
+        layout.setSpacing(SPACE.sm)
 
         top = QHBoxLayout()
-        heading = QLabel("PREVIEW")
-        heading.setObjectName("DialogTitle")
+        top.setSpacing(SPACE.sm)
+        heading = QLabel("Preview")
+        heading.setObjectName("Section")
         top.addWidget(heading)
         self.caption_label = QLabel(caption)
-        self.caption_label.setObjectName("Muted")
-        top.addWidget(self.caption_label)
-        top.addStretch(1)
-        close = QPushButton("×")
+        self.caption_label.setObjectName("FieldLabel")
+        self.caption_label.setTextFormat(Qt.PlainText)
+        self.caption_label.setWordWrap(True)
+        self.caption_label.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Preferred
+        )
+        top.addWidget(self.caption_label, 1)
+        close = QPushButton()
         close.setObjectName("IconButton")
-        close.setFixedSize(24, 24)
+        close.setIcon(_window_icon("close"))
+        close.setIconSize(QSize(SIZE.caption_icon, SIZE.caption_icon))
+        close.setFixedSize(SIZE.control_min_height, SIZE.control_min_height)
+        close.setAccessibleName("Close preview")
+        close.setToolTip("Close (Esc)")
         close.clicked.connect(self.reject)
-        top.addWidget(close)
+        top.addWidget(close, 0, Qt.AlignTop)
         layout.addLayout(top)
 
         self.video = QVideoWidget()
-        self.video.setMinimumHeight(430)
+        # The clip is the point of this dialog, so the viewer takes the spare
+        # space; the documented preview floor keeps it usable when the window
+        # is short.
+        self.video.setMinimumHeight(SUPPORTED_PREVIEW_MIN_HEIGHT)
+        self.video.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.video.setAccessibleName("Clip preview")
         layout.addWidget(self.video, 1)
+
         self.error_label = QLabel("")
-        self.error_label.setObjectName("Muted")
+        self.error_label.setObjectName("Error")
+        self.error_label.setTextFormat(Qt.PlainText)
         self.error_label.setWordWrap(True)
         self.error_label.hide()
         layout.addWidget(self.error_label)
 
         controls = QHBoxLayout()
-        controls.setSpacing(8)
+        controls.setSpacing(SPACE.sm)
         self.play_btn = QPushButton("Play")
-        self.play_btn.setFixedWidth(74)
+        self.play_btn.setMinimumWidth(_control_width(self.play_btn, "Pause"))
+        self.play_btn.setToolTip("Play or pause (Space)")
+        self.play_btn.setAccessibleName("Play or pause the clip")
         self.play_btn.clicked.connect(self._toggle_play)
         controls.addWidget(self.play_btn)
-        back_btn = QPushButton("−5s")
-        back_btn.setFixedWidth(54)
+        back_btn = QPushButton("Back 5s")
+        back_btn.setMinimumWidth(_control_width(back_btn))
+        back_btn.setToolTip("Jump back five seconds")
+        back_btn.setAccessibleName("Jump back five seconds")
         back_btn.clicked.connect(lambda: self._seek_relative(-5000))
         controls.addWidget(back_btn)
         self.slider = QSlider(Qt.Horizontal)
         self.slider.setRange(0, max(1, self.end_ms - self.start_ms))
+        self.slider.setToolTip("Seek within the clip")
+        self.slider.setAccessibleName("Seek within the clip")
         self.slider.sliderPressed.connect(self._slider_pressed)
         self.slider.sliderReleased.connect(self._slider_released)
         self.slider.sliderMoved.connect(self._slider_moved)
         controls.addWidget(self.slider, 1)
-        ahead_btn = QPushButton("+5s")
-        ahead_btn.setFixedWidth(54)
+        ahead_btn = QPushButton("Forward 5s")
+        ahead_btn.setMinimumWidth(_control_width(ahead_btn))
+        ahead_btn.setToolTip("Jump forward five seconds")
+        ahead_btn.setAccessibleName("Jump forward five seconds")
         ahead_btn.clicked.connect(lambda: self._seek_relative(5000))
         controls.addWidget(ahead_btn)
         self.time_label = QLabel("0:00 / 0:00")
@@ -1883,6 +1900,7 @@ class ClipPreviewDialog(QDialog):
         controls.addWidget(self.time_label)
         open_btn = QPushButton("Open")
         open_btn.setToolTip("Open the source video in the default player")
+        open_btn.setAccessibleName("Open the source video")
         open_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.video_path))
         )
@@ -1890,10 +1908,8 @@ class ClipPreviewDialog(QDialog):
         layout.addLayout(controls)
 
         if reason:
-            reason_label = QLabel(reason)
-            reason_label.setObjectName("Muted")
-            reason_label.setWordWrap(True)
-            layout.addWidget(reason_label)
+            self._reason_view = self._reason_well(reason)
+            layout.addWidget(self._reason_view)
 
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
@@ -1907,13 +1923,86 @@ class ClipPreviewDialog(QDialog):
         self.player.setSource(QUrl.fromLocalFile(str(Path(video_path))))
 
         self.resize(1000, 680)
+        self.play_btn.setFocus(Qt.OtherFocusReason)
+
+    def _reason_well(self, reason: str) -> QTextBrowser:
+        """Plain selectable reason text, fitted to its wrap and capped at 4 rows.
+
+        Same text-well construction as ``AppDialog`` so the two read as one
+        family, and so a long unbroken reason still wraps instead of clipping.
+        The reason is the director's own words, selectable, never markup.
+        """
+
+        view = QTextBrowser()
+        view.setObjectName("DialogWell")
+        view.setAccessibleName("Why this clip")
+        view.setStyleSheet(AppDialog._WELL_QSS)
+        view.setPlainText(reason)
+        view.setOpenLinks(False)
+        view.setOpenExternalLinks(False)
+        view.setTextInteractionFlags(
+            Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard
+        )
+        view.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        view.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        view.setFrameShape(QFrame.NoFrame)
+        view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        view.setFixedHeight(SIZE.row_height * 2)
+        return view
+
+    def _fit_reason(self) -> None:
+        if self._reason_view is None:
+            return
+        width = self._reason_view.viewport().width()
+        if width <= 0:
+            return
+        document = self._reason_view.document()
+        document.setTextWidth(width)
+        needed = int(document.size().height() + 0.5) + 2 * SPACE.xs
+        cap = SIZE.row_height * 4
+        self._reason_view.setFixedHeight(max(SIZE.row_height, min(needed, cap)))
+        self._reason_view.setVerticalScrollBarPolicy(
+            Qt.ScrollBarAsNeeded if needed > cap else Qt.ScrollBarAlwaysOff
+        )
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._fit_reason()
+        self._fit_to_screen()
+        self._center_on_parent()
+
+    def _fit_to_screen(self) -> None:
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is None:
+            return
+        available = screen.availableGeometry()
+        width = min(self.width(), available.width() - 2 * SPACE.sm)
+        height = min(self.height(), available.height() - 2 * SPACE.sm)
+        if width < self.width() or height < self.height():
+            self.resize(max(width, 1), max(height, 1))
+
+    def _center_on_parent(self) -> None:
+        """Center on the parent, then keep the whole frame on screen.
+
+        Center-then-clamp, so a parent window near a screen edge cannot push the
+        dialog partly off screen. With no parent, the screen center is used.
+        """
+
+        screen = self.screen() or QGuiApplication.primaryScreen()
         parent = self.parentWidget()
         if parent is not None:
             center = parent.window().frameGeometry().center()
-            self.move(center.x() - self.width() // 2, center.y() - self.height() // 2)
+        elif screen is not None:
+            center = screen.availableGeometry().center()
+        else:
+            return
+        x = center.x() - self.width() // 2
+        y = center.y() - self.height() // 2
+        if screen is not None:
+            area = screen.availableGeometry()
+            x = max(area.left(), min(x, area.right() - self.width() + 1))
+            y = max(area.top(), min(y, area.bottom() - self.height() + 1))
+        self.move(x, y)
 
     def _media_status(self, status) -> None:
         if status in {
@@ -2009,9 +2098,15 @@ class ClipPreviewDialog(QDialog):
         super().closeEvent(event)
 
 
-
 class LibraryDialog(QDialog):
-    """Reopen previous scans and manage saved history."""
+    """Reopen previous scans and manage saved history.
+
+    Loaded, empty, and failed reads all render in one list style. A failed read
+    reports in the status line, in error ink, with the reason also in full on
+    the status tooltip. The selected scan and the scroll position survive a
+    refresh, so a background save that lands while this dialog is open never
+    moves the row under the cursor.
+    """
 
     def __init__(self, parent: QWidget, library: ClipLibrary) -> None:
         super().__init__(parent)
@@ -2022,8 +2117,8 @@ class LibraryDialog(QDialog):
         self.resize(760, 480)
         self.setMinimumSize(560, 360)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE.edge, SPACE.md, SPACE.edge, SPACE.md)
+        layout.setSpacing(SPACE.sm)
         title = QLabel("Clip library")
         title.setObjectName("Section")
         layout.addWidget(title)
@@ -2032,13 +2127,26 @@ class LibraryDialog(QDialog):
             "and export history. Everything is stored locally."
         )
         hint.setObjectName("Muted")
+        hint.setTextFormat(Qt.PlainText)
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        layout.addSpacing(SPACE.xs)
+
         self.list = QListWidget()
+        self.list.setTextElideMode(Qt.ElideRight)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.list.setAccessibleName("Saved scans")
         self.list.itemDoubleClicked.connect(lambda _: self._open())
+        self.list.currentItemChanged.connect(self._update_actions)
         layout.addWidget(self.list, 1)
+
+        self.status = QLabel("")
+        self.status.setObjectName("Status")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
         actions = QHBoxLayout()
-        actions.setSpacing(8)
+        actions.setSpacing(SPACE.sm)
         delete = QPushButton("Delete")
         delete.setToolTip("Remove this scan from the library. Source footage is untouched.")
         delete.clicked.connect(self._delete)
@@ -2055,14 +2163,24 @@ class LibraryDialog(QDialog):
         open_btn = QPushButton("Open scan")
         open_btn.setObjectName("Accent")
         open_btn.setDefault(True)
+        open_btn.setAutoDefault(True)
         open_btn.clicked.connect(self._open)
         actions.addWidget(open_btn)
         layout.addLayout(actions)
         self.delete_btn = delete
         self.open_btn = open_btn
+        self.close_btn = close
         self.refresh()
+        self.list.setFocus(Qt.OtherFocusReason)
+        for first, second in zip(
+            (self.list, delete, refresh, close, open_btn),
+            (delete, refresh, close, open_btn),
+        ):
+            QWidget.setTabOrder(first, second)
 
     def refresh(self) -> None:
+        selected = self._selected()
+        scroll = self.list.verticalScrollBar().value()
         error_text = ""
         try:
             scans = self.library.scans()
@@ -2070,26 +2188,78 @@ class LibraryDialog(QDialog):
             scans = []
             error_text = f"Library error: {exc}"
         self.list.clear()
+        rows: dict[str, QListWidgetItem] = {}
         for info in scans:
             item = QListWidgetItem(info.label)
             item.setData(Qt.UserRole, info.id)
             item.setToolTip(
-                f"{info.input_path}\n"
-                f"Created {info.created_at}\n"
-                f"{info.clips} clip(s), {info.kept} kept"
+                _wrap_tooltip(
+                    f"{info.input_path}\n"
+                    f"Created {info.created_at}\n"
+                    f"{info.clips} clip(s), {info.kept} kept"
+                )
             )
             self.list.addItem(item)
+            rows[info.id] = item
         if not scans:
             empty = QListWidgetItem(
-                error_text or "No saved scans yet. Run a scan and it appears here."
+                "No saved scans yet. Run a scan and it appears here."
             )
             empty.setFlags(Qt.NoItemFlags)
-            empty.setForeground(QBrush(QColor("#8f8f96")))
+            empty.setForeground(QBrush(QColor(COLORS.placeholder)))
             self.list.addItem(empty)
-        self.open_btn.setEnabled(bool(scans))
-        self.delete_btn.setEnabled(bool(scans))
         if scans:
-            self.list.setCurrentRow(0)
+            item = rows.get(selected) or self.list.item(0)
+            if item is not None:
+                self.list.setCurrentItem(item)
+        self._update_actions()
+        self._restore_scroll(self.list, scroll)
+        self._set_status(scans, error_text)
+
+    def _set_status(self, scans: list, error_text: str) -> None:
+        if error_text:
+            self._status_ink("Error")
+            self.status.setText(error_text)
+            self.status.setToolTip(_wrap_tooltip(error_text))
+            return
+        self._status_ink("Status")
+        self.status.setToolTip("")
+        if scans:
+            kept = sum(int(getattr(info, "kept", 0) or 0) for info in scans)
+            self.status.setText(
+                f"{len(scans)} saved scan(s) · {kept} kept · newest first"
+            )
+        else:
+            self.status.setText("No saved scans.")
+
+    def _status_ink(self, name: str) -> None:
+        if self.status.objectName() == name:
+            return
+        self.status.setObjectName(name)
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
+
+    @staticmethod
+    def _restore_scroll(view: QListWidget, value: int) -> None:
+        """Reapply a scroll offset after Qt has laid the new rows out."""
+
+        def apply() -> None:
+            try:
+                bar = view.verticalScrollBar()
+                bar.setValue(max(bar.minimum(), min(value, bar.maximum())))
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, apply)
+
+    def _update_actions(self, *_args) -> None:
+        # ``currentItemChanged`` can fire before the action buttons are wired if
+        # the list is rebuilt during construction, so guard on their existence.
+        if not hasattr(self, "open_btn"):
+            return
+        has_scan = bool(self._selected())
+        self.open_btn.setEnabled(has_scan)
+        self.delete_btn.setEnabled(has_scan)
 
     def _selected(self) -> str:
         item = self.list.currentItem()
@@ -2127,7 +2297,22 @@ class LibraryDialog(QDialog):
 
 
 class WorkflowDialog(QDialog):
-    """Watch folders, the background queue, and pause/idle controls."""
+    """Watch folders, the background queue, and pause/idle controls.
+
+    Empty, loaded, running, failed, and paused states share one row style: a
+    single line that elides, with the full path and reason in the tooltip, so a
+    long folder path or a long FFmpeg error never creates a horizontal
+    scrollbar. The periodic refresh keeps the selection and both scroll offsets,
+    so rows do not jump under the cursor every two seconds.
+    """
+
+    _STATUS_LABELS = {
+        "queued": "Queued",
+        "running": "Running",
+        "done": "Done",
+        "failed": "Failed",
+        "cancelled": "Cancelled",
+    }
 
     def __init__(self, main: "MainWindow", workflow: ScanWorkflow) -> None:
         super().__init__(main)
@@ -2138,8 +2323,8 @@ class WorkflowDialog(QDialog):
         self.resize(820, 620)
         self.setMinimumSize(620, 460)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE.edge, SPACE.md, SPACE.edge, SPACE.md)
+        layout.setSpacing(SPACE.sm)
         title = QLabel("Watch folders and scan queue")
         title.setObjectName("Section")
         layout.addWidget(title)
@@ -2148,10 +2333,13 @@ class WorkflowDialog(QDialog):
             "when the PC is idle. Existing files are ignored when a folder is added."
         )
         hint.setObjectName("Muted")
+        hint.setTextFormat(Qt.PlainText)
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        layout.addSpacing(SPACE.xs)
 
         folder_header = QHBoxLayout()
+        folder_header.setSpacing(SPACE.sm)
         folder_header.addWidget(self._label("Watch folders"))
         folder_header.addStretch(1)
         add = QPushButton("Add folder")
@@ -2174,12 +2362,17 @@ class WorkflowDialog(QDialog):
         folder_header.addWidget(remove)
         layout.addLayout(folder_header)
         self.folders = QListWidget()
+        self.folders.setTextElideMode(Qt.ElideRight)
+        self.folders.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.folders.setAccessibleName("Watch folders")
+        # A fixed cap keeps the folder list from crowding the queue below it;
+        # 130 DIP shows about four rows.
         self.folders.setMaximumHeight(130)
         self.folders.itemChanged.connect(self._folder_changed)
         layout.addWidget(self.folders)
 
         options = QHBoxLayout()
-        options.setSpacing(12)
+        options.setSpacing(SPACE.md)
         self.pause = ToggleRow("Pause queue")
         self.pause.setToolTip("Stop starting new background scans. Active work finishes.")
         self.pause.toggled.connect(self._pause_changed)
@@ -2192,6 +2385,7 @@ class WorkflowDialog(QDialog):
         layout.addLayout(options)
 
         queue_header = QHBoxLayout()
+        queue_header.setSpacing(SPACE.sm)
         queue_header.addWidget(self._label("Queue"))
         queue_header.addStretch(1)
         scan_now = QPushButton("Scan current now")
@@ -2208,12 +2402,19 @@ class WorkflowDialog(QDialog):
         queue_header.addWidget(clear)
         layout.addLayout(queue_header)
         self.jobs = QListWidget()
+        self.jobs.setTextElideMode(Qt.ElideRight)
+        self.jobs.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.jobs.setAccessibleName("Scan queue")
         layout.addWidget(self.jobs, 1)
         footer = QHBoxLayout()
+        footer.setSpacing(SPACE.sm)
         self.status = QLabel("")
-        self.status.setObjectName("Muted")
+        self.status.setObjectName("Status")
+        self.status.setWordWrap(True)
         footer.addWidget(self.status, 1)
         close = QPushButton("Close")
+        # Escape closes the dialog; keeping Return inert keeps a stray key press
+        # from starting a folder picker.
         close.clicked.connect(self.accept)
         footer.addWidget(close)
         layout.addLayout(footer)
@@ -2222,12 +2423,79 @@ class WorkflowDialog(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
         self.refresh()
+        self.folders.setFocus(Qt.OtherFocusReason)
+        chain = [
+            self.folders,
+            add,
+            add_current,
+            subfolders,
+            remove,
+            self.pause,
+            self.idle_only,
+            self.jobs,
+            scan_now,
+            retry,
+            clear,
+            close,
+        ]
+        for first, second in zip(chain, chain[1:]):
+            QWidget.setTabOrder(first, second)
 
     @staticmethod
     def _label(text: str) -> QLabel:
         label = QLabel(text)
         label.setObjectName("Subhead")
         return label
+
+    def _job_detail(self, job: QueueJob) -> str:
+        detail = job.message or job.status
+        if job.status == DONE and job.clips:
+            detail = f"{job.clips} clip(s)"
+            if job.scan_id:
+                detail += " in Library"
+        if job.error:
+            detail = job.error
+        eta = job.eta_label
+        if eta:
+            detail = f"{detail} · {eta}"
+        # A stored message can hold newlines; one row stays one row.
+        return " ".join(str(detail).split())
+
+    def _job_text(self, job: QueueJob) -> str:
+        label = self._STATUS_LABELS.get(job.status, str(job.status).title())
+        stamp = job.created_at.replace("T", " ")[11:19] if job.created_at else ""
+        detail = self._job_detail(job)
+        parts = [label]
+        if stamp:
+            parts.append(stamp)
+        parts.append(job.name)
+        if detail:
+            parts.append(detail)
+        return " · ".join(parts)
+
+    @staticmethod
+    def _job_tooltip(job: QueueJob) -> str:
+        """Full detail for the elided row: path, queue time, progress, reason."""
+
+        created = job.created_at.replace("T", " ")[:19] if job.created_at else ""
+        lines = [str(job.path)]
+        if created:
+            lines.append(f"Queued {created}")
+        lines.append(f"Progress {int(job.progress * 100)}%")
+        reason = job.error or job.message
+        if reason:
+            lines.append(str(reason))
+        return _wrap_tooltip("\n".join(lines))
+
+    @staticmethod
+    def _job_ink(status: str) -> str:
+        if status == FAILED:
+            return COLORS.danger
+        if status == RUNNING:
+            return COLORS.text
+        if status == DONE:
+            return COLORS.success
+        return COLORS.muted
 
     def refresh(self) -> None:
         if self._loading:
@@ -2241,6 +2509,7 @@ class WorkflowDialog(QDialog):
             self.pause.blockSignals(False)
             self.idle_only.blockSignals(False)
 
+            folder_scroll = self.folders.verticalScrollBar().value()
             selected = self.folders.currentItem()
             selected_path = (
                 str(selected.data(Qt.UserRole) or "") if selected is not None else ""
@@ -2253,20 +2522,23 @@ class WorkflowDialog(QDialog):
                 item.setData(Qt.UserRole, folder.path)
                 item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
                 item.setCheckState(Qt.Checked if folder.enabled else Qt.Unchecked)
-                item.setToolTip(
-                    f"{folder.path}\n"
-                    f"{'Includes subfolders' if folder.recursive else 'Top-level files only'}"
+                scope = (
+                    "Includes subfolders"
+                    if folder.recursive
+                    else "Top-level files only"
                 )
+                item.setToolTip(_wrap_tooltip(f"{folder.path}\n{scope}"))
                 self.folders.addItem(item)
                 if folder.path == selected_path:
                     self.folders.setCurrentItem(item)
             if self.folders.count() == 0:
                 empty = QListWidgetItem("No watch folders yet.")
                 empty.setFlags(Qt.NoItemFlags)
-                empty.setForeground(QBrush(QColor("#8f8f96")))
+                empty.setForeground(QBrush(QColor(COLORS.placeholder)))
                 self.folders.addItem(empty)
             self.folders.blockSignals(False)
 
+            job_scroll = self.jobs.verticalScrollBar().value()
             selected_job = self.jobs.currentItem()
             selected_job_id = (
                 str(selected_job.data(Qt.UserRole) or "")
@@ -2278,48 +2550,59 @@ class WorkflowDialog(QDialog):
             for job in reversed(self.workflow.jobs[-80:]):
                 if job.active:
                     active += 1
-                stamp = job.created_at.replace("T", " ")[11:19] if job.created_at else ""
-                detail = job.message or job.status
-                if job.status == DONE and job.clips:
-                    detail = f"{job.clips} clip(s)"
-                    if job.scan_id:
-                        detail += " in Library"
-                if job.error:
-                    detail = job.error
-                eta = job.eta_label
-                if eta:
-                    detail = f"{detail} · {eta}"
-                text = f"{job.status.upper():9s}  {stamp}  {job.name}  ·  {detail}"
-                item = QListWidgetItem(text)
+                item = QListWidgetItem(self._job_text(job))
                 item.setData(Qt.UserRole, job.id)
-                item.setToolTip(
-                    f"{job.path}\n"
-                    f"Progress {int(job.progress * 100)}%\n"
-                    f"{job.error or job.message}"
-                )
-                if job.status == FAILED:
-                    item.setForeground(QBrush(QColor("#e05a5a")))
-                elif job.status == RUNNING:
-                    item.setForeground(QBrush(QColor("#2f9bff")))
-                elif job.status == DONE:
-                    item.setForeground(QBrush(QColor("#8fbf8f")))
+                item.setToolTip(self._job_tooltip(job))
+                item.setForeground(QBrush(QColor(self._job_ink(job.status))))
                 self.jobs.addItem(item)
                 if job.id == selected_job_id:
                     self.jobs.setCurrentItem(item)
             if self.jobs.count() == 0:
                 empty = QListWidgetItem("Queue is empty.")
                 empty.setFlags(Qt.NoItemFlags)
-                empty.setForeground(QBrush(QColor("#8f8f96")))
+                empty.setForeground(QBrush(QColor(COLORS.placeholder)))
                 self.jobs.addItem(empty)
-            status_text = (
-                f"{len(self.workflow.folders)} watch folder(s) · "
-                f"{active} active · {self.workflow.pending_count()} waiting"
-            )
-            if self.workflow.last_error:
-                status_text += f" · storage error: {self.workflow.last_error}"
-            self.status.setText(status_text)
+
+            self._restore_scroll(self.folders, folder_scroll)
+            self._restore_scroll(self.jobs, job_scroll)
+            self._set_status(active)
         finally:
             self._loading = False
+
+    @staticmethod
+    def _restore_scroll(view: QListWidget, value: int) -> None:
+        """Reapply a scroll offset after Qt has laid the new rows out."""
+
+        def apply() -> None:
+            try:
+                bar = view.verticalScrollBar()
+                bar.setValue(max(bar.minimum(), min(value, bar.maximum())))
+            except RuntimeError:
+                pass
+
+        QTimer.singleShot(0, apply)
+
+    def _set_status(self, active: int) -> None:
+        # Paused changes what the counts mean, so it leads; a storage error is
+        # the one state whose text has to read as a problem.
+        prefix = "Queue paused · " if self.workflow.paused else ""
+        text = (
+            f"{prefix}{len(self.workflow.folders)} watch folder(s) · "
+            f"{active} active · {self.workflow.pending_count()} waiting"
+        )
+        error = str(self.workflow.last_error or "")
+        if error:
+            text += f" · storage error: {error}"
+        self._status_ink("Error" if error else "Status")
+        self.status.setText(text)
+        self.status.setToolTip(_wrap_tooltip(error) if error else "")
+
+    def _status_ink(self, name: str) -> None:
+        if self.status.objectName() == name:
+            return
+        self.status.setObjectName(name)
+        self.status.style().unpolish(self.status)
+        self.status.style().polish(self.status)
 
     def _folder_changed(self, item: QListWidgetItem) -> None:
         if self._loading:
@@ -2451,7 +2734,6 @@ class MainWindow(QMainWindow):
         load_app_fonts()
         self.summary: AnalysisSummary | None = None
         self._live_done = 0
-        self._live_total = 0
         self._live_clips = 0
         self.worker: AnalyzeWorker | None = None
         self.queue_worker: AnalyzeWorker | None = None
@@ -2626,7 +2908,14 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
+        # One mono face instance per view. QSS cannot address a single tree
+        # column, so the timecode and score cells borrow this exact font.
+        self._mono_font = QFont(TYPE.mono_family)
+        self._mono_font.setPixelSize(TYPE.body)
+        self._mono_font.setWeight(QFont.Weight.Normal)
+
         root = QWidget()
+        root.setObjectName("Workspace")
         self.setCentralWidget(root)
         outer = QVBoxLayout(root)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -2634,12 +2923,15 @@ class MainWindow(QMainWindow):
 
         titlebar = QWidget()
         titlebar.setObjectName("TitleBar")
+        titlebar.setStyleSheet(TITLEBAR_QSS)
         titlebar.setFixedHeight(56)
         header = QHBoxLayout(titlebar)
         header.setContentsMargins(18, 0, 0, 0)
-        header.setSpacing(8)
+        header.setSpacing(SPACE.sm)
         self._header_layout = header
         logo = QLabel()
+        logo.setObjectName("BrandMark")
+        logo.setAccessibleName("Clipper")
         if VIDEO_ICON.is_file():
             pix = QPixmap(str(VIDEO_ICON)).scaled(
                 32, 32, Qt.KeepAspectRatio, Qt.SmoothTransformation
@@ -2649,7 +2941,7 @@ class MainWindow(QMainWindow):
         brand_box = QVBoxLayout()
         brand_box.setSpacing(0)
         brand_line = QHBoxLayout()
-        brand_line.setSpacing(8)
+        brand_line.setSpacing(SPACE.sm)
         brand = QLabel("CLIPPER")
         brand.setObjectName("Brand")
         version_label = QLabel(f"v{__version__}")
@@ -2662,76 +2954,81 @@ class MainWindow(QMainWindow):
         header.addStretch(1)
         self.library_btn = QPushButton("Library")
         self.library_btn.setObjectName("HeaderButton")
-        self.library_btn.setFixedHeight(30)
+        self.library_btn.setFixedHeight(SIZE.header_button)
         self.library_btn.setToolTip("Reopen a previous scan and keep your clip notes.")
         self.library_btn.clicked.connect(self.open_library)
         header.addWidget(self.library_btn)
         self.queue_btn = QPushButton("Queue")
         self.queue_btn.setObjectName("HeaderButton")
-        self.queue_btn.setFixedHeight(30)
+        self.queue_btn.setFixedHeight(SIZE.header_button)
         self.queue_btn.setToolTip("Watch folders, background scans, and pause/resume.")
         self.queue_btn.clicked.connect(self.open_workflow)
         header.addWidget(self.queue_btn)
         updates = QPushButton("Updates")
         updates.setObjectName("HeaderButton")
-        updates.setFixedHeight(30)
+        updates.setFixedHeight(SIZE.header_button)
         updates.setToolTip("Check GitHub for a newer Clipper release")
         updates.clicked.connect(lambda: self.check_updates(manual=True))
         header.addWidget(updates)
         github = QPushButton("GitHub ↗")
         github.setObjectName("HeaderButton")
-        github.setFixedHeight(30)
+        github.setFixedHeight(SIZE.header_button)
         github.setToolTip("Open the Clipper GitHub repository")
         github.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl("https://github.com/hatermedia/clipper"))
         )
         header.addWidget(github)
-        header.addSpacing(4)
+        header.addSpacing(SPACE.xs)
 
         controls = QHBoxLayout()
         controls.setContentsMargins(0, 0, 0, 0)
         controls.setSpacing(0)
         minimize = QPushButton()
         minimize.setObjectName("WindowButton")
-        minimize.setFixedSize(46, 56)
+        minimize.setFixedSize(SIZE.caption_button_width, SIZE.caption_button_height)
         minimize.setIcon(_window_icon("min"))
-        minimize.setIconSize(QSize(16, 16))
+        minimize.setIconSize(QSize(SIZE.caption_icon, SIZE.caption_icon))
         minimize.setFocusPolicy(Qt.NoFocus)
+        minimize.setAccessibleName("Minimize")
         minimize.clicked.connect(self.showMinimized)
         controls.addWidget(minimize)
 
         self.max_btn = QPushButton()
         self.max_btn.setObjectName("WindowButton")
-        self.max_btn.setFixedSize(46, 56)
+        self.max_btn.setFixedSize(SIZE.caption_button_width, SIZE.caption_button_height)
         self.max_btn.setIcon(_window_icon("max"))
-        self.max_btn.setIconSize(QSize(16, 16))
+        self.max_btn.setIconSize(QSize(SIZE.caption_icon, SIZE.caption_icon))
         self.max_btn.setFocusPolicy(Qt.NoFocus)
+        self.max_btn.setAccessibleName("Maximize")
         self.max_btn.clicked.connect(self._toggle_maximize)
         controls.addWidget(self.max_btn)
 
         close = QPushButton()
         close.setObjectName("WindowClose")
-        close.setFixedSize(46, 56)
+        close.setFixedSize(SIZE.caption_button_width, SIZE.caption_button_height)
         close.setIcon(_window_icon("close"))
-        close.setIconSize(QSize(16, 16))
+        close.setIconSize(QSize(SIZE.caption_icon, SIZE.caption_icon))
         close.setFocusPolicy(Qt.NoFocus)
+        close.setAccessibleName("Close")
         close.clicked.connect(self.close)
         controls.addWidget(close)
         header.addLayout(controls)
         outer.addWidget(titlebar)
 
         content = QWidget()
+        content.setObjectName("WorkspaceBody")
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(18, 12, 18, 16)
-        content_layout.setSpacing(10)
+        content_layout.setSpacing(SPACE.sm)
         outer.addWidget(content, 1)
 
         self.update_bar = QFrame()
         self.update_bar.setObjectName("UpdateBar")
         update_row = QHBoxLayout(self.update_bar)
-        update_row.setContentsMargins(12, 7, 8, 7)
-        update_row.setSpacing(8)
+        update_row.setContentsMargins(SPACE.md, 7, SPACE.sm, 7)
+        update_row.setSpacing(SPACE.sm)
         self.update_label = QLabel("")
+        self.update_label.setWordWrap(True)
         update_row.addWidget(self.update_label, 1)
         self.update_action = QPushButton("Download update")
         self.update_action.setObjectName("Accent")
@@ -2744,70 +3041,87 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self.update_bar)
 
         splitter = QSplitter(Qt.Horizontal)
+        splitter.setObjectName("WorkspaceSplitter")
         splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(SIZE.splitter)
         content_layout.addWidget(splitter, 1)
 
-        # ---------------- left controls ----------------
+        # ---------------- left inspector ----------------
         left_panel = QFrame()
-        left_panel.setObjectName("Panel")
-        left_panel.setMinimumWidth(510)
-        left_panel.setMaximumWidth(550)
+        left_panel.setObjectName("Inspector")
+        left_panel.setMinimumWidth(INSPECTOR_MIN_WIDTH)
+        left_panel.setMaximumWidth(INSPECTOR_MAX_WIDTH)
+        left_panel.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Expanding)
         left_shell = QVBoxLayout(left_panel)
         left_shell.setContentsMargins(0, 0, 0, 0)
         left_shell.setSpacing(0)
 
         left_scroll = QScrollArea()
         self.left_scroll = left_scroll
+        left_scroll.setObjectName("InspectorScroll")
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        left_scroll.setAccessibleName("Settings and footage")
         controls = QWidget()
+        controls.setObjectName("InspectorBody")
         left = QVBoxLayout(controls)
-        left.setContentsMargins(14, 16, 14, 8)
-        left.setSpacing(8)
+        left.setContentsMargins(16, 16, 16, SPACE.sm)
+        left.setSpacing(SPACE.sm)
 
         left.addWidget(self._section("Footage"))
         path_row = QHBoxLayout()
+        path_row.setSpacing(SPACE.sm)
         self.input_edit = QLineEdit()
+        self.input_edit.setObjectName("FootagePath")
         self.input_edit.setPlaceholderText("No folder or video selected")
         self.input_edit.setToolTip("Folder or video file to scan.")
-        self.input_edit.editingFinished.connect(lambda: self.set_input(self.input_edit.text(), scan=False))
-        path_row.setSpacing(8)
+        self.input_edit.setAccessibleName("Footage folder or video")
+        self.input_edit.editingFinished.connect(
+            lambda: self.set_input(self.input_edit.text(), scan=False)
+        )
         browse = QPushButton("Browse…")
-        browse.setFixedWidth(92)
+        browse.setObjectName("BrowseInput")
+        browse.setFixedWidth(88)
         browse.setToolTip("Choose a folder of gameplay videos.")
+        browse.setAccessibleName("Browse for a gameplay folder")
         browse.clicked.connect(self.choose_input)
         path_row.addWidget(self.input_edit, 1)
         path_row.addWidget(browse)
         left.addLayout(path_row)
 
         self.drop = DropZone()
-        self.drop.setFixedHeight(92)
-        self.drop.pathDropped.connect(lambda p: self.set_input(p, scan=True))
+        self.drop.setFixedHeight(84)
+        self.drop.pathDropped.connect(self._drop_input)
         self.drop.clicked.connect(self.choose_video)
         left.addWidget(self.drop)
 
         row = QHBoxLayout()
-        row.setSpacing(8)
-        self.recursive = ToggleRow("Include subfolders")
+        row.setSpacing(SPACE.sm)
+        self.recursive = ToggleRow("Include subfolders", show_state=False)
         self.recursive.setToolTip("Include videos inside subfolders.")
+        self.recursive.setAccessibleName("Include videos in subfolders")
         row.addWidget(self.recursive)
         row.addStretch(1)
         self.scan_btn = QPushButton("Scan")
         self.scan_btn.setMinimumWidth(84)
         self.scan_btn.setToolTip("Find supported videos in the selected folder.")
+        self.scan_btn.setAccessibleName("Scan for video files")
         self.scan_btn.clicked.connect(self.scan)
         row.addWidget(self.scan_btn)
         left.addLayout(row)
 
         self.file_list = QListWidget()
+        self.file_list.setObjectName("FoundFiles")
         self.file_list.setMaximumHeight(76)
         self.file_list.setSelectionMode(QAbstractItemView.NoSelection)
+        self.file_list.setAccessibleName("Videos found in the chosen folder")
         self.file_list.setVisible(False)
         left.addWidget(self.file_list)
 
-        left.addSpacing(8)
+        left.addSpacing(SPACE.xs)
         detection_header = QHBoxLayout()
+        detection_header.setSpacing(SPACE.sm)
         detection_header.addWidget(self._section("Detection"))
         detection_header.addStretch(1)
         self.advanced_toggle = QPushButton("Advanced")
@@ -2819,11 +3133,15 @@ class MainWindow(QMainWindow):
         self.advanced_toggle.setToolTip(
             "Max clips, sample rate, proxy size, CPU cap, and pre/post-roll."
         )
+        self.advanced_toggle.setAccessibleName("Advanced detection")
         self.advanced_toggle.toggled.connect(self._toggle_advanced)
         detection_header.addWidget(self.advanced_toggle)
         left.addLayout(detection_header)
         sensitivity_row = QHBoxLayout()
-        sensitivity_row.addWidget(QLabel("Sensitivity"))
+        sensitivity_row.setSpacing(SPACE.sm)
+        sensitivity_label = QLabel("Sensitivity")
+        sensitivity_label.setObjectName("FieldLabel")
+        sensitivity_row.addWidget(sensitivity_label)
         sensitivity_row.addStretch(1)
         self.sensitivity_value = QLabel("50%")
         self.sensitivity_value.setObjectName("Status")
@@ -2840,11 +3158,13 @@ class MainWindow(QMainWindow):
         self.sensitivity = QSlider(Qt.Horizontal)
         self.sensitivity.setRange(0, 100)
         self.sensitivity.setValue(50)
+        self.sensitivity.setAccessibleName("Detection sensitivity")
+        self.sensitivity.setToolTip("Higher finds more moments; lower is stricter.")
         self.sensitivity.valueChanged.connect(self._sensitivity_changed)
         left.addWidget(self.sensitivity)
 
         presets = QHBoxLayout()
-        presets.setSpacing(6)
+        presets.setSpacing(SPACE.sm)
         self.preset_group = QButtonGroup(self)
         self.preset_group.setExclusive(True)
         self.preset_buttons: list[tuple[QPushButton, int]] = []
@@ -2856,9 +3176,10 @@ class MainWindow(QMainWindow):
             button = QPushButton(label)
             button.setCheckable(True)
             button.setObjectName("Preset")
-            button.setMinimumHeight(30)
+            button.setMinimumHeight(SIZE.control_min_height + 2)
             button.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
             button.setToolTip(tip)
+            button.setAccessibleName(f"{label} sensitivity preset")
             button.clicked.connect(lambda _=False, v=value: self.sensitivity.setValue(v))
             self.preset_group.addButton(button)
             self.preset_buttons.append((button, value))
@@ -2869,10 +3190,11 @@ class MainWindow(QMainWindow):
         ai_group = QFrame()
         ai_group.setObjectName("Group")
         ai_group_layout = QVBoxLayout(ai_group)
-        ai_group_layout.setContentsMargins(8, 8, 8, 8)
-        ai_group_layout.setSpacing(8)
+        ai_group_layout.setContentsMargins(SPACE.md, SPACE.sm, SPACE.md, SPACE.md)
+        ai_group_layout.setSpacing(SPACE.sm)
 
         ai_row = QHBoxLayout()
+        ai_row.setSpacing(SPACE.sm)
         ai_title = QLabel("Local AI director")
         ai_title.setObjectName("Subhead")
         self.ai_state = QLabel("checking")
@@ -2880,103 +3202,99 @@ class MainWindow(QMainWindow):
         self.ai_state.setMinimumWidth(88)
         ai_title.setToolTip(
             "Local vision model + Whisper transcript + Omni audio ears.\n"
-            "Everything runs on this PC."
+            "The bundled models run on this PC."
         )
         ai_row.addWidget(ai_title)
-        ai_row.addWidget(self.ai_state)
         ai_row.addStretch(1)
+        ai_row.addWidget(self.ai_state)
         ai_group_layout.addLayout(ai_row)
 
         ai_controls = QGridLayout()
-        ai_controls.setHorizontalSpacing(8)
-        ai_controls.setVerticalSpacing(6)
-        ai_controls.setColumnStretch(1, 1)
+        ai_controls.setHorizontalSpacing(SPACE.sm)
+        ai_controls.setVerticalSpacing(SPACE.sm)
+        ai_controls.setColumnStretch(0, 1)
         ai_label = QLabel("AI model")
         ai_label.setObjectName("FieldLabel")
         ai_controls.addWidget(ai_label, 0, 0)
-        self.ai_model = QComboBox()
-        self.ai_model.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.ai_model.setMinimumContentsLength(8)
-        self.ai_model.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self._populate_ai_model_combo()
-        self.ai_model.setEnabled(self.vlm_available or bool(self.bundled_models))
-        if self.gpu_vram_mb:
-            self.ai_model.setToolTip(
-                f"{self.gpu_vram_mb} MB VRAM. "
-                "Lite ~4 GB · Standard ~8.5 GB · Google ~10.5 GB."
-            )
-        elif not self.vlm_available:
-            self.ai_model.setToolTip(
-                "No supported vision model detected. Download a bundled model "
-                "or connect a local server."
-            )
-        ai_controls.addWidget(self.ai_model, 0, 1)
-        self.download_model_btn = QPushButton("Download")
-        self.download_model_btn.setObjectName("Mono")
-        self.download_model_btn.setFixedWidth(76)
-        self.download_model_btn.clicked.connect(self._download_selected_model)
-        self.download_model_btn.hide()
-        ai_controls.addWidget(self.download_model_btn, 0, 4)
         ai_controls.addWidget(
             self._help(
                 "Watches the clip and reads the HUD.\n"
                 "Standard is best on 10 GB; Google needs 12 GB+; Lite is fastest."
             ),
             0,
-            2,
+            1,
         )
+        self.download_model_btn = QPushButton("Download")
+        self.download_model_btn.setObjectName("Mono")
+        self.download_model_btn.setFixedWidth(76)
+        self.download_model_btn.clicked.connect(self._download_selected_model)
+        self.download_model_btn.hide()
+        ai_controls.addWidget(self.download_model_btn, 0, 2)
+        self.ai_model = QComboBox()
+        self.ai_model.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ai_model.setMinimumContentsLength(8)
+        self.ai_model.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.ai_model.setAccessibleName("Local AI vision model")
+        self._populate_ai_model_combo()
+        self.ai_model.setEnabled(self.vlm_available or bool(self.bundled_models))
+        ai_controls.addWidget(self.ai_model, 1, 0, 1, 4)
 
         ears_label = QLabel("Audio ears")
         ears_label.setObjectName("FieldLabel")
-        ai_controls.addWidget(ears_label, 1, 0)
-        self.ai_ears_combo = QComboBox()
-        self.ai_ears_combo.setSizeAdjustPolicy(
-            QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self.ai_ears_combo.setMinimumContentsLength(8)
-        self.ai_ears_combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        self.ai_ears_combo.setToolTip(
-            "Optional Omni model that hears laughter, sarcasm, and tone."
-        )
-        ai_controls.addWidget(self.ai_ears_combo, 1, 1)
+        ai_controls.addWidget(ears_label, 2, 0)
         ai_controls.addWidget(
             self._help(
                 "Hears laughter, sarcasm, anger, and excitement.\n"
                 "It adds evidence; it never invents a highlight."
             ),
-            1,
             2,
+            1,
         )
         self.ai_ears_state = QLabel("")
         self.ai_ears_state.setObjectName("Muted")
-        self.ai_ears_state.setMinimumWidth(54)
-        ai_controls.addWidget(self.ai_ears_state, 1, 3)
+        ai_controls.addWidget(self.ai_ears_state, 2, 2)
+        self.ai_ears_combo = QComboBox()
+        self.ai_ears_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.ai_ears_combo.setMinimumContentsLength(8)
+        self.ai_ears_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.ai_ears_combo.setToolTip(
+            "Optional Omni model that hears laughter, sarcasm, and tone."
+        )
+        self.ai_ears_combo.setAccessibleName("Audio ears model")
+        ai_controls.addWidget(self.ai_ears_combo, 3, 0, 1, 4)
         self.install_ears_btn = QPushButton("Install")
         self.install_ears_btn.setObjectName("Mono")
         self.install_ears_btn.setFixedWidth(76)
         self.install_ears_btn.clicked.connect(self._install_ears)
         self.install_ears_btn.setVisible(not model_ready(LFM3_OMNI_2B))
-        ai_controls.addWidget(self.install_ears_btn, 1, 4)
-        self.low_power = ToggleRow("Low-power mode")
+        ai_controls.addWidget(self.install_ears_btn, 2, 3)
+
+        self.low_power = ToggleRow("Low-power mode", show_state=False)
         self.low_power.setToolTip(
             "One AI model at a time.\n"
             "Vision and audio models swap between passes.\n"
             "Also lowers threads and proxy resolution.\n"
             "Low or busy GPU memory may swap models even when off."
         )
-        self.game_guard = ToggleRow("Pause AI while gaming")
+        self.low_power.setAccessibleName("Low-power mode")
+        self.game_guard = ToggleRow("Pause AI while gaming", show_state=False)
         self.game_guard.setChecked(True)
         self.game_guard.setToolTip(
             "Pause AI and free VRAM/RAM while a game is running.\n"
             "Analysis resumes when the game exits."
         )
-        power_row = QHBoxLayout()
-        power_row.setSpacing(8)
-        power_row.addWidget(self.low_power, 1)
-        power_row.addWidget(self.game_guard, 1)
-        ai_controls.addLayout(power_row, 2, 0, 1, 5)
+        self.game_guard.setAccessibleName("Pause AI while gaming")
+        # Stacked, not side by side: two pill rows in one line set a minimum
+        # width near 420 and force the compact inspector to scroll sideways.
+        power_row = QVBoxLayout()
+        power_row.setSpacing(SPACE.sm)
+        power_row.addWidget(self.low_power)
+        power_row.addWidget(self.game_guard)
+        ai_controls.addLayout(power_row, 4, 0, 1, 4)
         ai_group_layout.addLayout(ai_controls)
         self.ai_ears_combo.currentIndexChanged.connect(self._ears_changed)
         self._populate_ears_combo()
@@ -2984,8 +3302,8 @@ class MainWindow(QMainWindow):
         self.ai_setup = QFrame()
         self.ai_setup.setObjectName("AiSetup")
         setup_layout = QVBoxLayout(self.ai_setup)
-        setup_layout.setContentsMargins(10, 8, 10, 8)
-        setup_layout.setSpacing(4)
+        setup_layout.setContentsMargins(SPACE.md, SPACE.sm, SPACE.md, SPACE.sm)
+        setup_layout.setSpacing(SPACE.xs)
         self.ai_setup_title = QLabel("Local AI setup required")
         self.ai_setup_title.setObjectName("AiSetupTitle")
         setup_layout.addWidget(self.ai_setup_title)
@@ -2999,7 +3317,7 @@ class MainWindow(QMainWindow):
         self.ai_setup_status.hide()
         setup_layout.addWidget(self.ai_setup_status)
         setup_actions = QHBoxLayout()
-        setup_actions.setSpacing(6)
+        setup_actions.setSpacing(SPACE.sm)
         self.refresh_ai_btn = QPushButton("Refresh")
         self.refresh_ai_btn.setObjectName("Mono")
         self.refresh_ai_btn.clicked.connect(self._refresh_ai_models)
@@ -3011,6 +3329,7 @@ class MainWindow(QMainWindow):
         self.cancel_ai_btn = QPushButton("Cancel")
         self.cancel_ai_btn.setObjectName("Mono")
         self.cancel_ai_btn.clicked.connect(self._cancel_model_pull)
+        self.cancel_ai_btn.setAccessibleName("Cancel the model setup")
         self.cancel_ai_btn.hide()
         setup_actions.addWidget(self.cancel_ai_btn)
         setup_actions.addStretch(1)
@@ -3026,11 +3345,13 @@ class MainWindow(QMainWindow):
         self._update_ai_setup()
 
         gpu_row = QHBoxLayout()
+        gpu_row.setSpacing(SPACE.sm)
         self.gpu = ToggleRow("Use NVIDIA GPU (NVENC)")
         self.gpu.setToolTip(
             "NVENC handles proxy encode and optional re-encode.\n"
             "Motion scoring uses OpenCV on the CPU; GPU scoring is not implemented."
         )
+        self.gpu.setAccessibleName("Use NVIDIA GPU for NVENC")
         self.gpu_state = self.gpu.state_label
         gpu_row.addWidget(self.gpu)
         gpu_row.addWidget(
@@ -3046,22 +3367,24 @@ class MainWindow(QMainWindow):
         self.advanced = QFrame()
         self.advanced.setObjectName("Group")
         advanced_shell = QVBoxLayout(self.advanced)
-        advanced_shell.setContentsMargins(8, 8, 8, 8)
-        advanced_shell.setSpacing(6)
+        advanced_shell.setContentsMargins(SPACE.md, SPACE.sm, SPACE.md, SPACE.md)
+        advanced_shell.setSpacing(SPACE.sm)
         advanced_title = QLabel("Advanced detection")
         advanced_title.setObjectName("Subhead")
         advanced_shell.addWidget(advanced_title)
         advanced_layout = QGridLayout()
         advanced_layout.setContentsMargins(0, 0, 0, 0)
-        advanced_layout.setHorizontalSpacing(8)
-        advanced_layout.setVerticalSpacing(6)
+        advanced_layout.setHorizontalSpacing(SPACE.sm)
+        advanced_layout.setVerticalSpacing(SPACE.sm)
         advanced_shell.addLayout(advanced_layout)
 
         def advanced_label(text: str, tip: str) -> QHBoxLayout:
             row = QHBoxLayout()
             row.setContentsMargins(0, 0, 0, 0)
-            row.setSpacing(4)
-            row.addWidget(QLabel(text))
+            row.setSpacing(SPACE.xs)
+            label = QLabel(text)
+            label.setObjectName("FieldLabel")
+            row.addWidget(label)
             row.addWidget(self._help(tip))
             row.addStretch(1)
             return row
@@ -3078,6 +3401,7 @@ class MainWindow(QMainWindow):
         self.max_clips.setRange(1, 200)
         self.max_clips.setValue(30)
         self.max_clips.setToolTip("Maximum highlights kept per video.")
+        self.max_clips.setAccessibleName("Maximum clips per video")
         advanced_layout.addWidget(self.max_clips, 0, 1)
         advanced_layout.addLayout(
             advanced_label(
@@ -3093,6 +3417,7 @@ class MainWindow(QMainWindow):
             self.sample_fps.addItem(label, value)
         self.sample_fps.setCurrentIndex(1)
         self.sample_fps.setToolTip("Visual sampling rate for detection.")
+        self.sample_fps.setAccessibleName("Sample frames per second")
         advanced_layout.addWidget(self.sample_fps, 1, 1)
         advanced_layout.addLayout(
             advanced_label(
@@ -3108,6 +3433,7 @@ class MainWindow(QMainWindow):
             self.proxy_width.addItem(label, value)
         self.proxy_width.setCurrentIndex(1)
         self.proxy_width.setToolTip("Resolution of the analysis-only proxy.")
+        self.proxy_width.setAccessibleName("Analysis proxy width")
         advanced_layout.addWidget(self.proxy_width, 2, 1)
         advanced_layout.addLayout(
             advanced_label(
@@ -3123,16 +3449,23 @@ class MainWindow(QMainWindow):
         self.threads.addItem("Low (2)", 2)
         self.threads.addItem("Max (all)", 0)
         self.threads.setToolTip("CPU thread cap for analysis and export.")
+        self.threads.setAccessibleName("CPU thread cap")
         advanced_layout.addWidget(self.threads, 3, 1)
         pre_labels = QHBoxLayout()
-        pre_labels.addWidget(QLabel("Pre-roll (s)"))
+        pre_labels.setSpacing(SPACE.xs)
+        pre_label = QLabel("Pre-roll (s)")
+        pre_label.setObjectName("FieldLabel")
+        pre_labels.addWidget(pre_label)
         pre_labels.addWidget(
             self._help("Seconds kept before a detected peak. The director trims conversations to the spoken exchange.")
         )
         pre_labels.addStretch(1)
         advanced_layout.addLayout(pre_labels, 4, 0)
         post_labels = QHBoxLayout()
-        post_labels.addWidget(QLabel("Post-roll (s)"))
+        post_labels.setSpacing(SPACE.xs)
+        post_label = QLabel("Post-roll (s)")
+        post_label.setObjectName("FieldLabel")
+        post_labels.addWidget(post_label)
         post_labels.addWidget(
             self._help("Seconds kept after a detected peak. The director uses story boundaries for long interactions.")
         )
@@ -3141,9 +3474,11 @@ class MainWindow(QMainWindow):
         self.pre = QSpinBox()
         self.pre.setRange(0, 120)
         self.pre.setValue(8)
+        self.pre.setAccessibleName("Pre-roll seconds")
         self.post = QSpinBox()
         self.post.setRange(0, 120)
         self.post.setValue(5)
+        self.post.setAccessibleName("Post-roll seconds")
         advanced_layout.addWidget(self.pre, 5, 0)
         advanced_layout.addWidget(self.post, 5, 1)
         advanced_layout.addLayout(self.gpu_row, 6, 0, 1, 2)
@@ -3156,14 +3491,15 @@ class MainWindow(QMainWindow):
         left.addWidget(quick_title)
         quick = QLabel(
             "1  Drop a video or choose a folder.\n"
-            "2  Scan to build the clip list.\n"
+            "2  Scan finds the video files; Detect highlights cuts the clips.\n"
             "3  Preview a clip, then export the checked clips."
         )
         quick.setObjectName("Muted")
         quick.setWordWrap(True)
         left.addWidget(quick)
         local_note = QLabel(
-            "Everything runs locally. Footage and models stay on this PC."
+            "Local by default. A local server you connect can receive frames, "
+            "HUD crops, transcripts, and audio."
         )
         local_note.setObjectName("Muted")
         local_note.setWordWrap(True)
@@ -3175,34 +3511,53 @@ class MainWindow(QMainWindow):
         footer = QFrame()
         footer.setObjectName("Footer")
         footer_layout = QVBoxLayout(footer)
-        footer_layout.setContentsMargins(16, 10, 16, 14)
-        footer_layout.setSpacing(8)
+        footer_layout.setContentsMargins(16, SPACE.md, 16, 14)
+        footer_layout.setSpacing(SPACE.sm)
         self.analyze_btn = QPushButton("Detect highlights")
         self.analyze_btn.setObjectName("Primary")
-        self.analyze_btn.setMinimumHeight(38)
+        self.analyze_btn.setMinimumHeight(40)
         self.analyze_btn.setToolTip(
             "Run the local AI director on the selected footage."
         )
+        self.analyze_btn.setAccessibleName("Detect highlights")
         self.analyze_btn.clicked.connect(self.analyze)
         footer_layout.addWidget(self.analyze_btn)
 
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(SPACE.sm)
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        self.progress.setTextVisible(True)
-        self.progress.setFormat("%p%")
-        self.progress.setMinimumHeight(16)
-        footer_layout.addWidget(self.progress)
+        # The in-bar percentage rendered #a0a0a8 over the accent chunk at
+        # 1.12:1. The meter keeps its accessible value; the number moves to a
+        # stable label with AA text ink on the panel.
+        self.progress.setTextVisible(False)
+        self.progress.setMinimumHeight(SIZE.progress_height)
+        self.progress.setAccessibleName("Scan or export progress")
+        self.progress.setAccessibleDescription("0 percent")
+        progress_row.addWidget(self.progress, 1)
+        self.progress_value = QLabel("0%")
+        self.progress_value.setObjectName("ProgressValue")
+        self.progress_value.setMinimumWidth(36)
+        self.progress_value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.progress_value.setAccessibleName("Progress percent")
+        progress_row.addWidget(self.progress_value)
+        footer_layout.addLayout(progress_row)
+        # One signal keeps the number correct for every existing call site.
+        self.progress.valueChanged.connect(self._progress_value_changed)
         status_row = QHBoxLayout()
-        status_row.setSpacing(8)
+        status_row.setSpacing(SPACE.sm)
         self.status = QLabel("ready")
         self.status.setObjectName("Status")
         self.status.setWordWrap(True)
+        self.status.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.status.setAccessibleName("Status")
         status_row.addWidget(self.status, 1)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setObjectName("Mono")
         self.cancel_btn.setFixedWidth(76)
         self.cancel_btn.setToolTip("Cancel the current scan or export.")
+        self.cancel_btn.setAccessibleName("Cancel the current scan or export")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self.cancel_current)
         status_row.addWidget(self.cancel_btn)
@@ -3213,29 +3568,34 @@ class MainWindow(QMainWindow):
 
         # ---------------- right results ----------------
         right_panel = QFrame()
-        right_panel.setObjectName("Panel")
+        right_panel.setObjectName("Results")
+        right_panel.setMinimumWidth(RESULTS_MIN_WIDTH)
         right = QVBoxLayout(right_panel)
         right.setContentsMargins(16, 16, 16, 16)
-        right.setSpacing(10)
+        right.setSpacing(SPACE.sm)
 
         results_header = QHBoxLayout()
+        results_header.setSpacing(SPACE.sm)
         results_header.addWidget(self._section("Highlights"))
         results_header.addStretch(1)
+        self.summary_label = QLabel("Ready to scan")
+        self.summary_label.setObjectName("Summary")
+        self.summary_label.setAccessibleName("Highlight counts")
+        results_header.addWidget(self.summary_label)
         self.select_all_btn = QPushButton("Select all")
         self.select_all_btn.setObjectName("Mono")
         self.select_all_btn.setToolTip("Check every detected clip for export.")
+        self.select_all_btn.setAccessibleName("Select all clips")
         self.select_all_btn.clicked.connect(lambda: self._set_all_checked(True))
         self.select_all_btn.hide()
         results_header.addWidget(self.select_all_btn)
         self.select_none_btn = QPushButton("None")
         self.select_none_btn.setObjectName("Mono")
         self.select_none_btn.setToolTip("Uncheck every clip.")
+        self.select_none_btn.setAccessibleName("Select no clips")
         self.select_none_btn.clicked.connect(lambda: self._set_all_checked(False))
         self.select_none_btn.hide()
         results_header.addWidget(self.select_none_btn)
-        self.summary_label = QLabel("Ready to scan")
-        self.summary_label.setObjectName("Summary")
-        results_header.addWidget(self.summary_label)
         right.addLayout(results_header)
 
         self.tree = QTreeWidget()
@@ -3243,6 +3603,8 @@ class MainWindow(QMainWindow):
         self.tree.setHeaderLabels(
             ["Keep", "Video", "Start", "End", "Length", "Score", "Why"]
         )
+        self.tree.setObjectName("HighlightsTable")
+        self.tree.setAccessibleName("Detected highlights")
         header = self.tree.headerItem()
         header.setTextAlignment(0, Qt.AlignCenter)
         header.setTextAlignment(5, Qt.AlignCenter)
@@ -3258,14 +3620,26 @@ class MainWindow(QMainWindow):
         self.tree.setWordWrap(False)
         self.tree.setTextElideMode(Qt.ElideRight)
         self.tree.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+        self.tree.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
         self.tree.setSelectionMode(QAbstractItemView.SingleSelection)
+        body_metrics = QFontMetrics(self._mono_font)
+        # Measured against the shipped QSS: an item is font height plus the row
+        # padding with no item border, and the view frame is the 2 px focus
+        # border. Deriving both keeps the row floor honest at any token change.
+        self._table_row_height = body_metrics.height() + 2 * SIZE.row_pad_y
+        self._table_chrome_height = SIZE.table_header + 2 * SIZE.border_focus
+        # Four full rows is the default floor. Compact-expanded drops to three
+        # so the viewer keeps a usable height while the form is open.
+        self.tree.setMinimumHeight(self._table_minimum(4))
         self.tree.header().setSectionsMovable(False)
-        self.tree.header().setMinimumHeight(32)
-        self.tree.header().setMinimumSectionSize(36)
+        self.tree.header().setFixedHeight(SIZE.table_header)
+        # DESIGN.md keeps the Keep column at 48. The header's minimum section
+        # size must not exceed that, or Qt widens the column underneath it.
+        self.tree.header().setMinimumSectionSize(SIZE.indicator_width + 18)
         self.tree.header().setSectionResizeMode(0, QHeaderView.Fixed)
         self.tree.setColumnWidth(0, 48)
         self.tree.header().setSectionResizeMode(1, QHeaderView.Interactive)
-        self.tree.setColumnWidth(1, 160)
+        self.tree.setColumnWidth(1, 152)
         self.tree.header().setSectionResizeMode(2, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.tree.header().setSectionResizeMode(4, QHeaderView.ResizeToContents)
@@ -3279,15 +3653,18 @@ class MainWindow(QMainWindow):
         self.tree.itemChanged.connect(self._clip_check_changed)
 
         table_wrap = QWidget()
+        table_wrap.setObjectName("TableWrap")
         table_grid = QGridLayout(table_wrap)
         table_grid.setContentsMargins(0, 0, 0, 0)
         table_grid.setSpacing(0)
         table_grid.addWidget(self.tree, 0, 0)
         self.empty_highlights = QLabel(
             "<div style='text-align:center;'>"
-            "<div style='font-size:14px; font-weight:600; color:#c8c8ce;'>"
+            f"<div style='font-size:{TYPE.dialog_body}px; font-weight:600;"
+            f" color:{COLORS.secondary};'>"
             "No highlights yet</div>"
-            "<div style='font-size:11px; color:#8f8f96; margin-top:5px;'>"
+            f"<div style='font-size:{TYPE.caption}px; color:{COLORS.placeholder};"
+            " margin-top:5px;'>"
             "Run a scan to see clips here.<br>"
             "Each result shows the source, timing, score, and why it was kept."
             "</div></div>"
@@ -3298,35 +3675,41 @@ class MainWindow(QMainWindow):
         self.empty_highlights.setWordWrap(True)
         self.empty_highlights.setAttribute(Qt.WA_TransparentForMouseEvents)
         table_grid.addWidget(self.empty_highlights, 0, 0, Qt.AlignCenter)
-        right.addWidget(table_wrap, 1)
 
         self.detail_tabs = QTabWidget()
-        self.detail_tabs.setMinimumHeight(210)
-        self.detail_tabs.setMaximumHeight(280)
+        self.detail_tabs.setObjectName("DetailTabs")
+        self.detail_tabs.setMinimumHeight(COMPACT_PREVIEW_MIN_HEIGHT)
+        self.detail_tabs.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.preview_player = InlineClipPreview()
+        self.preview_player.setAccessibleName("Clip preview")
         self.detail_tabs.addTab(self.preview_player, "Preview")
 
         evidence_page = QWidget()
+        evidence_page.setObjectName("EvidencePage")
         evidence_layout = QVBoxLayout(evidence_page)
-        evidence_layout.setContentsMargins(0, 0, 0, 0)
-        evidence_layout.setSpacing(6)
+        evidence_layout.setContentsMargins(SPACE.sm, SPACE.sm, SPACE.sm, SPACE.sm)
+        evidence_layout.setSpacing(SPACE.sm)
         self.evidence = QTextBrowser()
+        self.evidence.setObjectName("Evidence")
         self.evidence.setOpenExternalLinks(False)
+        self.evidence.setAccessibleName("Evidence for the selected clip")
         self.evidence.setHtml(
-            "<div style='color:#8f8f96;'>Select a clip to see the transcript, "
+            f"<div style='color:{COLORS.placeholder};'>Select a clip to see the transcript, "
             "HUD proof, audio signals, and model reasoning.</div>"
         )
         evidence_layout.addWidget(self.evidence, 1)
         meta_row = QHBoxLayout()
-        meta_row.setSpacing(6)
+        meta_row.setSpacing(SPACE.sm)
         note_label = QLabel("Note")
         note_label.setObjectName("FieldLabel")
         meta_row.addWidget(note_label)
         self.note_edit = QLineEdit()
         self.note_edit.setPlaceholderText("Clip note")
         self.note_edit.setToolTip("Saved locally with this clip in the Library.")
+        self.note_edit.setAccessibleName("Clip note")
         self.note_edit.editingFinished.connect(self._save_clip_meta)
         self.note_edit.textEdited.connect(lambda _text: self._mark_meta_dirty())
+        note_label.setBuddy(self.note_edit)
         meta_row.addWidget(self.note_edit, 1)
         tags_label = QLabel("Tags")
         tags_label.setObjectName("FieldLabel")
@@ -3335,43 +3718,125 @@ class MainWindow(QMainWindow):
         self.tags_edit.setPlaceholderText("tags, comma separated")
         self.tags_edit.setMaximumWidth(220)
         self.tags_edit.setToolTip("Saved locally. Use tags like funny, clutch, or to-post.")
+        self.tags_edit.setAccessibleName("Clip tags")
         self.tags_edit.editingFinished.connect(self._save_clip_meta)
         self.tags_edit.textEdited.connect(lambda _text: self._mark_meta_dirty())
+        tags_label.setBuddy(self.tags_edit)
         meta_row.addWidget(self.tags_edit)
         evidence_layout.addLayout(meta_row)
         self.detail_tabs.addTab(evidence_page, "Why this clip?")
-        right.addWidget(self.detail_tabs)
+        self.detail_tabs.setTabToolTip(0, "Poster frame and inline player for the selected clip.")
+        self.detail_tabs.setTabToolTip(1, "Transcript, HUD proof, audio signals, and model reasoning.")
+
+        self.table_preview_splitter = DetailSplitter(Qt.Vertical)
+        self.table_preview_splitter.setObjectName("DetailSplitter")
+        self.table_preview_splitter.setChildrenCollapsible(False)
+        self.table_preview_splitter.setHandleWidth(SIZE.splitter)
+        self.table_preview_splitter.addWidget(table_wrap)
+        self.table_preview_splitter.addWidget(self.detail_tabs)
+        # The pane holds the tab bar plus the player viewport.
+        self.detail_tabs.setMinimumHeight(
+            COMPACT_PREVIEW_MIN_HEIGHT + self._detail_chrome()
+        )
+        self.preview_player.setMinimumHeight(COMPACT_PREVIEW_MIN_HEIGHT)
+        self.table_preview_splitter.setStretchFactor(0, DETAIL_INITIAL_SHARE[0])
+        self.table_preview_splitter.setStretchFactor(1, DETAIL_INITIAL_SHARE[1])
+        self._detail_user_moved = False
+        self._detail_balancing = False
+        self._export_settings_user_choice: bool | None = None
+        self._export_settings_dirty = False
+        self.table_preview_splitter.splitterMoved.connect(self._detail_moved)
+        self.table_preview_splitter.resized.connect(self._balance_detail_splitter)
+        right.addWidget(self.table_preview_splitter, 1)
 
         export_group = QFrame()
         export_group.setObjectName("Group")
         export_box = QVBoxLayout(export_group)
-        export_box.setContentsMargins(10, 8, 10, 8)
+        # Dense but aligned: the 16 px surface edge stays horizontal, the block
+        # spends its vertical budget on the form instead of padding.
+        export_box.setContentsMargins(SPACE.md, SPACE.sm, SPACE.md, SPACE.sm)
         export_box.setSpacing(6)
+        # One header row is always visible: title, the settings disclosure, the
+        # active format summary, and both export actions.
+        export_header = QHBoxLayout()
+        export_header.setSpacing(SPACE.sm)
         export_title = QLabel("Export")
         export_title.setObjectName("Subhead")
-        export_box.addWidget(export_title)
-        export_layout = QGridLayout()
-        export_layout.setHorizontalSpacing(8)
+        export_header.addWidget(export_title)
+        self.export_settings_btn = QPushButton("Export settings")
+        self.export_settings_btn.setObjectName("Mono")
+        self.export_settings_btn.setCheckable(True)
+        self.export_settings_btn.setChecked(True)
+        self.export_settings_btn.setIcon(QIcon(CHEVRON_UP_ICON))
+        self.export_settings_btn.setIconSize(QSize(12, 12))
+        self.export_settings_btn.setMinimumWidth(
+            _control_width(self.export_settings_btn)
+        )
+        self.export_settings_btn.setToolTip(
+            "Folder, format, reframe, and filename. Collapses at compact heights "
+            "so the clip list keeps four rows."
+        )
+        self.export_settings_btn.setAccessibleName("Export settings")
+        self.export_settings_btn.toggled.connect(self._toggle_export_settings)
+        export_header.addWidget(self.export_settings_btn)
+        self.export_note = QLabel(
+            "Lossless cuts - original video and audio streams are copied."
+        )
+        self.export_note.setObjectName("Muted")
+        self.export_note.setWordWrap(True)
+        self.export_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.export_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.export_note.setToolTip(
+            "Clipper exports with stream copy, so the original video and audio are untouched."
+        )
+        export_header.addWidget(self.export_note, 1)
+        self.export_all_btn = QPushButton("Export all")
+        self.export_all_btn.setMinimumWidth(92)
+        self.export_all_btn.setToolTip("Export every detected clip.")
+        self.export_all_btn.setAccessibleName("Export all clips")
+        self.export_all_btn.clicked.connect(lambda: self.export(selected_only=False))
+        self.export_all_btn.setEnabled(False)
+        export_header.addWidget(self.export_all_btn)
+        self.export_btn = QPushButton("Export selected")
+        self.export_btn.setObjectName("Primary")
+        self.export_btn.setMinimumWidth(116)
+        self.export_btn.setToolTip("Export only the checked clips.")
+        self.export_btn.setAccessibleName("Export selected clips")
+        self.export_btn.clicked.connect(lambda: self.export(selected_only=True))
+        self.export_btn.setEnabled(False)
+        export_header.addWidget(self.export_btn)
+        export_box.addLayout(export_header)
+
+        # Everything below is the disclosure body. The widgets are the same
+        # objects with the same values and object names; only visibility moves.
+        self.export_settings_body = QWidget()
+        self.export_settings_body.setObjectName("ExportSettingsBody")
+        export_layout = QGridLayout(self.export_settings_body)
+        export_layout.setContentsMargins(0, 0, 0, 0)
+        export_layout.setHorizontalSpacing(SPACE.sm)
         export_layout.setVerticalSpacing(6)
         export_layout.setColumnStretch(1, 1)
-        export_box.addLayout(export_layout)
+        export_box.addWidget(self.export_settings_body)
         output_label = QLabel("Folder")
         output_label.setObjectName("FieldLabel")
         export_layout.addWidget(output_label, 0, 0)
         self.output_edit = QLineEdit()
         self.output_edit.setPlaceholderText("Choose an output folder")
+        self.output_edit.setAccessibleName("Export output folder")
+        output_label.setBuddy(self.output_edit)
         export_layout.addWidget(self.output_edit, 0, 1)
         out_browse = QPushButton("Browse…")
-        out_browse.setFixedWidth(92)
+        out_browse.setFixedWidth(88)
+        out_browse.setToolTip("Choose an output folder.")
+        out_browse.setAccessibleName("Browse for an output folder")
         out_browse.clicked.connect(self.choose_output)
         export_layout.addWidget(out_browse, 0, 2)
 
-        format_row = QHBoxLayout()
-        format_row.setSpacing(6)
         format_label = QLabel("Format")
         format_label.setObjectName("FieldLabel")
-        format_row.addWidget(format_label)
+        export_layout.addWidget(format_label, 1, 0)
         self.export_preset = QComboBox()
+        self.export_preset.setAccessibleName("Export format")
         self.export_preset.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
@@ -3384,11 +3849,15 @@ class MainWindow(QMainWindow):
             "Lossless keeps the original streams. Creator presets re-encode, "
             "reframe, and name the file for the target platform."
         )
-        format_row.addWidget(self.export_preset, 1)
+        format_label.setBuddy(self.export_preset)
+        export_layout.addWidget(self.export_preset, 1, 1)
+        format_side = QHBoxLayout()
+        format_side.setSpacing(SPACE.sm)
         reframe_label = QLabel("Reframe")
         reframe_label.setObjectName("FieldLabel")
-        format_row.addWidget(reframe_label)
+        format_side.addWidget(reframe_label)
         self.reframe_mode = QComboBox()
+        self.reframe_mode.setAccessibleName("Reframe mode")
         self.reframe_mode.addItem("Auto (action)", "auto")
         self.reframe_mode.addItem("Facecam", "facecam")
         self.reframe_mode.addItem("Center", "center")
@@ -3396,78 +3865,122 @@ class MainWindow(QMainWindow):
             "Auto follows the strongest motion. Facecam follows the largest "
             "stable face. Center uses a fixed crop."
         )
-        format_row.addWidget(self.reframe_mode)
-        export_layout.addLayout(format_row, 1, 0, 1, 3)
+        reframe_label.setBuddy(self.reframe_mode)
+        format_side.addWidget(self.reframe_mode)
+        export_layout.addLayout(format_side, 1, 2)
         self.export_preset.currentIndexChanged.connect(self._export_preset_changed)
 
-        name_row = QHBoxLayout()
-        name_row.setSpacing(6)
         name_label = QLabel("Name")
         name_label.setObjectName("FieldLabel")
-        name_row.addWidget(name_label)
+        export_layout.addWidget(name_label, 2, 0)
         self.filename_edit = QLineEdit(DEFAULT_TEMPLATE)
+        self.filename_edit.setAccessibleName("Export filename template")
         self.filename_edit.setToolTip(
             "Filename template. Tokens: {source} {index:02d} {start} {end} "
             "{duration} {score} {peak} {preset} {game} {date}."
         )
-        name_row.addWidget(self.filename_edit, 1)
+        name_label.setBuddy(self.filename_edit)
+        export_layout.addWidget(self.filename_edit, 2, 1)
         reset_name = QPushButton("Reset")
         reset_name.setObjectName("Mono")
         reset_name.setFixedWidth(62)
         reset_name.setToolTip("Restore the default filename template.")
+        reset_name.setAccessibleName("Reset the filename template")
         reset_name.clicked.connect(
             lambda: self.filename_edit.setText(DEFAULT_TEMPLATE)
         )
-        name_row.addWidget(reset_name)
-        export_layout.addLayout(name_row, 2, 0, 1, 3)
+        export_layout.addWidget(reset_name, 2, 2)
 
-        self.export_note = QLabel(
-            "Lossless cuts - original video and audio streams are copied."
-        )
-        self.export_note.setObjectName("Muted")
-        self.export_note.setWordWrap(True)
-        self.export_note.setToolTip(
-            "Clipper exports with stream copy, so the original video and audio are untouched."
-        )
-        export_layout.addWidget(self.export_note, 3, 0, 1, 3)
-        export_actions = QHBoxLayout()
-        export_actions.setSpacing(6)
-        export_actions.addStretch(1)
-        self.export_all_btn = QPushButton("Export all")
-        self.export_all_btn.setMinimumWidth(92)
-        self.export_all_btn.setToolTip("Export every detected clip.")
-        self.export_all_btn.clicked.connect(lambda: self.export(selected_only=False))
-        self.export_all_btn.setEnabled(False)
-        export_actions.addWidget(self.export_all_btn)
-        self.export_btn = QPushButton("Export selected")
-        self.export_btn.setObjectName("Primary")
-        self.export_btn.setMinimumWidth(116)
-        self.export_btn.setToolTip("Export only the checked clips.")
-        self.export_btn.clicked.connect(lambda: self.export(selected_only=True))
-        self.export_btn.setEnabled(False)
-        export_actions.addWidget(self.export_btn)
-        export_layout.addLayout(export_actions, 4, 0, 1, 3)
+        # Edits are tracked only so an automatic collapse never hides work.
+        # Both the in-progress signal and the commit signal are observed, so a
+        # value that changed and lost focus still counts as unsaved context.
+        for edit in (self.output_edit, self.filename_edit):
+            edit.textEdited.connect(self._mark_export_settings_dirty)
+            edit.editingFinished.connect(self._mark_export_settings_dirty)
+        for combo in (self.export_preset, self.reframe_mode):
+            combo.activated.connect(self._mark_export_settings_dirty)
+            combo.currentIndexChanged.connect(self._mark_export_settings_dirty)
+
         right.addWidget(export_group)
 
         export_footer = QHBoxLayout()
+        export_footer.setSpacing(SPACE.sm)
         self.selection_label = QLabel("")
         self.selection_label.setObjectName("Muted")
         export_footer.addWidget(self.selection_label)
         self.export_status = QLabel("")
         self.export_status.setObjectName("Status")
         self.export_status.setWordWrap(True)
+        self.export_status.setAccessibleName("Export status")
         export_footer.addWidget(self.export_status, 1)
         self.open_folder = QPushButton("Open folder")
         self.open_folder.setToolTip("Open the folder containing exported clips.")
+        self.open_folder.setAccessibleName("Open the export folder")
         self.open_folder.setEnabled(False)
         self.open_folder.clicked.connect(self.open_output)
         export_footer.addWidget(self.open_folder)
         right.addLayout(export_footer)
 
         splitter.addWidget(right_panel)
-        splitter.setSizes([510, 770])
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
+        splitter.setSizes(
+            [
+                INSPECTOR_INITIAL_WIDTH,
+                self.width() - INSPECTOR_INITIAL_WIDTH - 2 * 18,
+            ]
+        )
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 2)
+        self.workspace_splitter = splitter
+
+        self._order_tab_chain(
+            [
+                self.library_btn,
+                self.queue_btn,
+                updates,
+                github,
+                self.input_edit,
+                browse,
+                self.drop,
+                self.recursive.switch,
+                self.scan_btn,
+                self.file_list,
+                self.advanced_toggle,
+                self.sensitivity,
+                *[button for button, _value in self.preset_buttons],
+                self.ai_model,
+                self.download_model_btn,
+                self.ai_ears_combo,
+                self.install_ears_btn,
+                self.low_power.switch,
+                self.game_guard.switch,
+                self.gpu.switch,
+                self.analyze_btn,
+                self.tree,
+                self.preview_player.play_btn,
+                self.detail_tabs,
+                self.note_edit,
+                self.tags_edit,
+                self.export_settings_btn,
+                self.export_all_btn,
+                self.export_btn,
+                self.output_edit,
+                self.export_preset,
+                self.reframe_mode,
+                self.filename_edit,
+                self.open_folder,
+            ]
+        )
+
+    @staticmethod
+    def _order_tab_chain(widgets: list[QWidget]) -> None:
+        """Wire the tab order to the visual reading order, skipping hidden items."""
+
+        chain = [widget for widget in widgets if isinstance(widget, QWidget)]
+        for first, second in zip(chain, chain[1:]):
+            try:
+                QWidget.setTabOrder(first, second)
+            except (RuntimeError, TypeError):
+                continue
 
     def _section(self, text: str) -> QLabel:
         label = QLabel(text)
@@ -3501,6 +4014,109 @@ class MainWindow(QMainWindow):
                 f"{preset.label}: {size}, {codec}. Re-encoded and ready to post."
             )
             self.export_note.setToolTip(preset.description)
+
+    # ------------------------------------------------------ compact layout
+    def _toggle_export_settings(self, expanded: bool) -> None:
+        """A click on the disclosure is the user's choice and outranks height."""
+
+        self._export_settings_user_choice = bool(expanded)
+        # The user just made an explicit visibility decision, so any unsaved-work
+        # flag has served its purpose and must not pin the next auto pass.
+        self._export_settings_dirty = False
+        self._set_export_settings_visible(bool(expanded))
+        self._refresh_compact_layout()
+
+    def _set_export_settings_visible(self, visible: bool) -> None:
+        body = getattr(self, "export_settings_body", None)
+        button = getattr(self, "export_settings_btn", None)
+        if body is None or button is None:
+            return
+        body.setVisible(visible)
+        button.blockSignals(True)
+        button.setChecked(visible)
+        button.blockSignals(False)
+        button.setIcon(QIcon(CHEVRON_UP_ICON if visible else CHEVRON_DOWN_ICON))
+        button.setToolTip(
+            "Hide the folder, format, reframe, and filename controls."
+            if visible
+            else "Folder, format, reframe, and filename. Collapsed at compact "
+            "heights so the clip list keeps four rows."
+        )
+
+    def _mark_export_settings_dirty(self, *_args) -> None:
+        self._export_settings_dirty = True
+
+    def _export_settings_holds_input(self) -> bool:
+        """True while an automatic collapse would hide live focus or unsaved work.
+
+        The unsaved-work flag outlives visibility on purpose: after a user
+        collapse, editing a field a second time must still block an automatic
+        collapse even though the body was hidden a moment earlier.
+        """
+
+        if getattr(self, "_export_settings_dirty", False):
+            return True
+        body = getattr(self, "export_settings_body", None)
+        if body is None or not body.isVisibleTo(self):
+            return False
+        focus = QApplication.focusWidget()
+        if focus is not None and (focus is body or body.isAncestorOf(focus)):
+            return True
+        for combo in (
+            getattr(self, "export_preset", None),
+            getattr(self, "reframe_mode", None),
+        ):
+            view = combo.view() if combo is not None else None
+            if view is not None and view.isVisible():
+                return True
+        return False
+
+    def _table_minimum(self, rows: int) -> int:
+        """Height that shows *rows* full rows, from the measured row metrics."""
+
+        row_height = getattr(self, "_table_row_height", 0)
+        chrome = getattr(self, "_table_chrome_height", 0)
+        return int(rows * row_height + chrome)
+
+    def _set_table_row_floor(self, rows: int) -> None:
+        if not getattr(self, "_table_row_height", 0):
+            return
+        height = self._table_minimum(rows)
+        if self.tree.minimumHeight() != height:
+            self.tree.setMinimumHeight(height)
+
+    def _export_settings_open(self) -> bool:
+        body = getattr(self, "export_settings_body", None)
+        return bool(body is not None and body.isVisibleTo(self))
+
+    def _apply_export_density(self) -> None:
+        """One height branch: compact collapses the form, tall expands it.
+
+        A click pins the state, so ordinary repeated resize cannot reopen or
+        reclose the form under the pointer. An automatic collapse never fires
+        while the form holds focus, an edit, or an open combo popup.
+        """
+
+        body = getattr(self, "export_settings_body", None)
+        if body is None:
+            return
+        compact = self.height() <= COMPACT_EXPORT_HEIGHT
+        choice = getattr(self, "_export_settings_user_choice", None)
+        if choice is None:
+            wanted = not compact
+            if not wanted and self._export_settings_holds_input():
+                wanted = True
+        else:
+            wanted = bool(choice)
+        if body.isVisibleTo(self) != wanted:
+            self._set_export_settings_visible(wanted)
+        # Four rows are the target only when the form is closed or the window is
+        # tall. Compact-expanded keeps three rows so the viewer stays usable.
+        self._set_table_row_floor(3 if compact and wanted else 4)
+
+    def _refresh_compact_layout(self) -> None:
+        self._apply_export_density()
+        self._balance_detail_splitter()
 
     def _show_storage_errors(self) -> None:
         message = self.library_error or self.workflow_error
@@ -3545,7 +4161,6 @@ class MainWindow(QMainWindow):
         self.summary = summary
         self.library_scan_id = summary.scan_id
         self._live_done = 0
-        self._live_total = 0
         self._live_clips = 0
         self.tree.clear()
         self.preview_player.clear()
@@ -3819,7 +4434,9 @@ class MainWindow(QMainWindow):
             for spec in self.bundled_models:
                 ready = runtime_ready() and model_ready(spec)
                 size_gb = sum(item.size for item in spec.files) / 1e9
-                suffix = "" if ready else f" · download {size_gb:.1f} GB"
+                # Short enough to survive a 340 rail: the full sentence is in
+                # the tooltip and the separate size label below the picker.
+                suffix = "" if ready else f" · {size_gb:.1f} GB"
                 self.ai_model.addItem(
                     f"{spec.tier}: {spec.name}{suffix}", spec.id
                 )
@@ -3831,9 +4448,12 @@ class MainWindow(QMainWindow):
                 )
                 self.ai_model.setItemData(
                     index,
-                    f"{spec.description}\n{status} · about "
-                    f"{spec.vram_gb:.1f} GB VRAM.",
+                    f"{spec.tier}: {spec.name}\n{spec.description}\n"
+                    f"{status} · about {spec.vram_gb:.1f} GB VRAM.",
                     Qt.ToolTipRole,
+                )
+                self.ai_model.setItemData(
+                    index, f"{spec.tier}: {spec.name}", Qt.AccessibleTextRole
                 )
         if self.ai_server_models:
             self._add_combo_header(self.ai_model, "Local server")
@@ -3867,6 +4487,38 @@ class MainWindow(QMainWindow):
                 self.ai_model.blockSignals(True)
                 self.ai_model.setCurrentIndex(index)
                 self.ai_model.blockSignals(False)
+        self._update_ai_model_text()
+
+    def _update_ai_model_text(self) -> None:
+        """Put the full picker text where it cannot elide.
+
+        The rail is 340 to 460 DIP, so a long installed name can still run past
+        it even with a shortened suffix. The tooltip and accessible description
+        carry the whole item text plus the VRAM context; the download size is
+        already in the dialog text and the Download button's own tooltip.
+        """
+
+        combo = getattr(self, "ai_model", None)
+        if combo is None:
+            return
+        item_text = combo.currentText()
+        # The rail can elide a long installed name; the tooltip always carries
+        # the whole item text plus the VRAM context that used to be the only
+        # tooltip here.
+        lines = [item_text]
+        if self.gpu_vram_mb:
+            lines.append(
+                f"{self.gpu_vram_mb} MB VRAM. "
+                "Lite ~4 GB · Standard ~8.5 GB · Google ~10.5 GB."
+            )
+        elif not self.vlm_available:
+            lines.append(
+                "No supported vision model detected. Download a bundled model "
+                "or connect a local server."
+            )
+        tooltip = "\n".join(lines)
+        combo.setToolTip(tooltip)
+        combo.setAccessibleDescription(tooltip)
 
     def _ai_model_changed(self) -> None:
         model = self._current_ai_model()
@@ -3875,6 +4527,7 @@ class MainWindow(QMainWindow):
             self._connect_local_server(previous)
             return
         self._previous_ai_model = model
+        self._update_ai_model_text()
         self._update_ai_state()
 
     def _connect_local_server(self, previous: str = "") -> None:
@@ -4832,6 +5485,12 @@ class MainWindow(QMainWindow):
             self.download_model_btn.setToolTip(
                 f"Download {spec.name}: {size_gb:.1f} GB."
             )
+            self.download_model_btn.setAccessibleName(
+                f"Download {spec.name}, {size_gb:.1f} GB"
+            )
+            self.download_model_btn.setAccessibleDescription(
+                f"Downloads the {size_gb:.1f} GB {spec.name} model to this PC."
+            )
         else:
             self.download_model_btn.hide()
         self.ai_model.setEnabled(
@@ -4839,13 +5498,13 @@ class MainWindow(QMainWindow):
         )
         if full_ready:
             self.ai_state.setText("ready")
-            self.ai_state.setStyleSheet("color: #7ac77a;")
+            self.ai_state.setStyleSheet(f"color: {COLORS.success};")
             self.ai_state.setToolTip(
                 "Local AI ready. The vision model and audio ears are installed."
             )
         elif vision_ready or (ears_selected and ears_ready):
             self.ai_state.setText("partially ready")
-            self.ai_state.setStyleSheet("color: #d6a84f;")
+            self.ai_state.setStyleSheet(f"color: {COLORS.caution};")
             missing = (
                 "Audio ears are not ready."
                 if vision_ready
@@ -4857,13 +5516,42 @@ class MainWindow(QMainWindow):
             )
         else:
             self.ai_state.setText("not ready")
-            self.ai_state.setStyleSheet("color: #d66a6a;")
+            self.ai_state.setStyleSheet(f"color: {COLORS.danger};")
             self.ai_state.setToolTip(
                 "Install a vision model and audio ears to enable highlighting."
             )
         if hasattr(self, "analyze_btn"):
-            self.analyze_btn.setEnabled(not running and full_ready)
+            enabled = not running and full_ready
+            self.analyze_btn.setEnabled(enabled)
+            if enabled:
+                self.analyze_btn.setToolTip(
+                    "Run the local AI director on the selected footage."
+                )
+                self.analyze_btn.setAccessibleDescription(
+                    "Run the local AI director on the selected footage."
+                )
+            elif running:
+                self.analyze_btn.setToolTip("A scan or export is already running.")
+                self.analyze_btn.setAccessibleDescription(
+                    "A scan or export is already running."
+                )
+            else:
+                reason = "Install a local AI model to enable highlighting."
+                self.analyze_btn.setToolTip(reason)
+                self.analyze_btn.setAccessibleDescription(reason)
+                if not getattr(self, "_diagnostic", False):
+                    # Point at the control that finishes setup, once it exists.
+                    QTimer.singleShot(0, self._reveal_ai_setup)
         self._update_ai_setup()
+
+    def _reveal_ai_setup(self) -> None:
+        """Scroll the inspector to the setup affordance while it is not ready."""
+
+        setup = getattr(self, "ai_setup", None)
+        scroll = getattr(self, "left_scroll", None)
+        if setup is None or scroll is None or not setup.isVisibleTo(self):
+            return
+        scroll.ensureWidgetVisible(setup, 0, SPACE.sm)
 
     def _update_ai_setup(self) -> None:
         if not hasattr(self, "ai_setup"):
@@ -5092,6 +5780,14 @@ class MainWindow(QMainWindow):
         return str(Path.home())
 
     # --------------------------------------------------------------- input
+    def _drop_input(self, path: str) -> None:
+        """A dropped file or folder behaves exactly like a picked location."""
+
+        target = str(path).strip().strip('"')
+        if not target:
+            return
+        self.set_input(target, scan=True)
+
     def choose_input(self) -> None:
         self.choose_folder()
 
@@ -5160,7 +5856,8 @@ class MainWindow(QMainWindow):
         if files:
             self.file_list.setFixedHeight(min(76, max(38, 24 + 22 * min(len(files), 3))))
         self.file_list.setVisible(bool(files))
-        self.summary_label.setText(f"{len(files)} video(s) ready" if files else "No videos found")
+        found = len(self.files)
+        self.summary_label.setText(f"{found} video(s) ready" if found else "No videos found")
         if not files:
             self.status.setText("No supported videos found in that folder.")
         else:
@@ -5256,6 +5953,13 @@ class MainWindow(QMainWindow):
         self.export_btn.setEnabled(False)
         self.open_folder.setEnabled(False)
         self.progress.setValue(0)
+        # A new job is a new burst. These counters feed only the highlight
+        # summary label; analysis state is untouched. No total is guessed here:
+        # the worker enumerates its own source, so the label counts what has
+        # actually been processed until the finished summary supplies totals.
+        self._live_done = 0
+        self._live_clips = 0
+        self.summary_label.setText("Scanning…")
         self.status.setText("Starting analysis…")
         self._set_running(True)
 
@@ -5274,6 +5978,14 @@ class MainWindow(QMainWindow):
         self._job_epoch += 1
         self.worker.start()
 
+    def _progress_value_changed(self, value: int) -> None:
+        """Mirror the meter value into its stable label and accessible text."""
+
+        label = getattr(self, "progress_value", None)
+        if label is not None:
+            label.setText(f"{max(0, min(100, int(value)))}%")
+        self.progress.setAccessibleDescription(f"{max(0, min(100, int(value)))} percent")
+
     def _on_progress(self, fraction: float, message: str) -> None:
         self.progress.setValue(int(max(0.0, min(1.0, fraction)) * 100))
         self.status.setText(message)
@@ -5282,14 +5994,20 @@ class MainWindow(QMainWindow):
         self._live_done += 1
         self._live_clips += len(analysis.clips)
         self._append_analysis(analysis)
-        total = self._live_total or self._live_done
+        # No denominator: self.files is a hint from scan(), while the worker
+        # re-enumerates the source itself. Count what has actually finished.
         self.summary_label.setText(
-            f"{self._live_clips} clips · {self._live_done}/{total} files"
+            f"{self._count_text(self._live_clips, 'clip')} · "
+            f"{self._count_text(self._live_done, 'file')} processed"
         )
         if analysis.error:
             self.status.setText(f"Scanned {analysis.name}: failed")
         else:
             self.status.setText(f"Scanned {analysis.name}: {len(analysis.clips)} clip(s)")
+
+    @staticmethod
+    def _count_text(count: int, word: str) -> str:
+        return f"{count} {word}" if count == 1 else f"{count} {word}s"
 
     def _summary_text(self, clips: int, files: int) -> str:
         clip_word = "clip" if clips == 1 else "clips"
@@ -5360,7 +6078,9 @@ class MainWindow(QMainWindow):
             clip = clips[int(clip_index)]
             item.setData(0, ROLE_CLIP_ID, clip.id)
             item.setCheckState(0, Qt.Checked if clip.keep else Qt.Unchecked)
-            item.setToolTip(6, clip.reason)
+            item.setToolTip(6, self._row_meta(clip))
+            for column in self._MONO_COLUMNS:
+                item.setFont(column, self._mono_font)
         self.tree.blockSignals(False)
         self._update_selection_label()
 
@@ -5368,13 +6088,33 @@ class MainWindow(QMainWindow):
         self._set_running(False)
         self.progress.setValue(0)
         if message == "Cancelled":
-            self.status.setText("Cancelled.")
+            self.status.setText(self._cancelled_scan_text())
         else:
             self.status.setText("Analysis failed.")
             if self._screenshot_path:
                 QTimer.singleShot(300, self._capture_screenshot)
             else:
                 show_message(self, "Analysis failed", message, kind="critical")
+
+    def _cancelled_scan_text(self) -> str:
+        """A cancelled scan says how far it got and what the rows mean.
+
+        Rows already appended stay in the list and export stays disabled, so the
+        text has to describe a partial result rather than a bare stop.
+        """
+
+        files = self._count_text(self._live_done, "file")
+        clips = self._count_text(self._live_clips, "clip")
+        if not self._live_done:
+            return (
+                "Cancelled before any file finished. "
+                "No partial results were kept."
+            )
+        return (
+            f"Cancelled after {files} and {clips}. "
+            "Partial results are kept in the list; export stays off until "
+            "a scan finishes."
+        )
 
     def _capture_screenshot(self) -> None:
         if self._screenshot_path:
@@ -5411,7 +6151,10 @@ class MainWindow(QMainWindow):
             item.setToolTip(6, analysis.error)
             item.setData(0, ROLE_ERROR, analysis.error)
             item.setData(0, ROLE_NAME, analysis.name)
-            item.setForeground(6, Qt.red)
+            # state.danger.strong per DESIGN.md section 4: Qt.red is 4.22:1.
+            item.setForeground(6, QColor(COLORS.danger))
+            for column in self._MONO_COLUMNS:
+                item.setFont(column, self._mono_font)
             self.tree.addTopLevelItem(item)
         else:
             for index, clip in enumerate(analysis.clips):
@@ -5439,17 +6182,18 @@ class MainWindow(QMainWindow):
                 item.setData(0, ROLE_INDEX, index)
                 item.setData(0, ROLE_NAME, analysis.name)
                 item.setData(0, ROLE_CLIP_ID, clip.id)
+                for column in self._MONO_COLUMNS:
+                    item.setFont(column, self._mono_font)
                 preview = _preview_for_clip(analysis, index)
                 if preview:
                     item.setData(0, ROLE_PREVIEW, preview)
-                item.setToolTip(0, "Uncheck to reject this clip in the Library and skip Export selected.")
+                item.setToolTip(
+                    0,
+                    "Uncheck to reject this clip in the Library and skip "
+                    "Export selected.",
+                )
                 item.setToolTip(1, analysis.path)
-                meta = clip.reason
-                if clip.note:
-                    meta = f"{meta}\nNote: {clip.note}"
-                if clip.tags:
-                    meta = f"{meta}\nTags: {', '.join(clip.tags)}"
-                item.setToolTip(6, meta)
+                item.setToolTip(6, self._row_meta(clip))
                 self.tree.addTopLevelItem(item)
                 if first_clip is None:
                     first_clip = item
@@ -5471,6 +6215,8 @@ class MainWindow(QMainWindow):
                         6,
                         "\n".join(str(text) for text in analysis.warnings),
                     )
+                    # Contract literal: test_desktop_contract names this exact
+                    # ink, and it equals COLORS.warning. Documented exception.
                     item.setForeground(6, QColor("#d8a23f"))
                     self.tree.addTopLevelItem(item)
         self.tree.blockSignals(False)
@@ -5481,6 +6227,17 @@ class MainWindow(QMainWindow):
         if select_first and self.tree.currentItem() is None and first_clip is not None:
             self.tree.setCurrentItem(first_clip)
             self._show_preview(first_clip)
+
+    @staticmethod
+    def _row_meta(clip: ClipWindow) -> str:
+        """Durable Why tooltip: reason plus the saved note and tags."""
+
+        meta = clip.reason
+        if clip.note:
+            meta = f"{meta}\nNote: {clip.note}"
+        if clip.tags:
+            meta = f"{meta}\nTags: {', '.join(clip.tags)}"
+        return meta
 
     def _clip_check_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if column != 0 or item.data(0, ROLE_VIDEO) is None:
@@ -5574,6 +6331,9 @@ class MainWindow(QMainWindow):
             return None
         return replace(self.summary, files=files)
 
+    # Start, End, Length, and Score; QSS cannot address one tree column.
+    _MONO_COLUMNS = (2, 3, 4, 5)
+
     def _tree_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         if item is not None and item.data(0, ROLE_VIDEO) is not None:
             self.preview_player.toggle_play()
@@ -5619,9 +6379,9 @@ class MainWindow(QMainWindow):
         self.tags_edit.clear()
         self._loading_meta = False
         self.evidence.setHtml(
-            "<div style='color:#e06c6c; font-weight:600; margin-bottom:8px;'>"
-            "Scan failed for this file</div>"
-            "<div style='color:#d4d4d8; white-space:pre-wrap;'>"
+            f"<div style='color:{COLORS.danger}; font-weight:600; "
+            f"margin-bottom:{SPACE.sm}px;'>Scan failed for this file</div>"
+            f"<div style='color:{COLORS.secondary}; white-space:pre-wrap;'>"
             f"{html.escape(message)}</div>"
         )
 
@@ -5632,7 +6392,7 @@ class MainWindow(QMainWindow):
             self._meta_clip_id = ""
             self._meta_dirty = False
             self.evidence.setHtml(
-                "<div style='color:#8f8f96;'>Select a clip to see the "
+                f"<div style='color:{COLORS.placeholder};'>Select a clip to see the "
                 "transcript, HUD proof, audio signals, and model reasoning.</div>"
             )
             self._loading_meta = True
@@ -5665,13 +6425,18 @@ class MainWindow(QMainWindow):
         evidence = clip.evidence or {}
         esc = html.escape
 
+        stamp_ink = COLORS.muted
+        accent_ink = COLORS.caution
+
         def section(title: str, body: str) -> str:
             if not body:
                 return ""
             return (
-                f"<div style='margin-top:12px;'>"
-                f"<div style='color:#ffffff;font-weight:600;font-size:12px;'>{esc(title)}</div>"
-                f"<div style='margin-top:3px;color:#c8c8ce;font-size:11px;'>{body}</div>"
+                f"<div style='margin-top:{SPACE.md}px;'>"
+                f"<div style='color:{COLORS.text};font-weight:600;"
+                f"font-size:{TYPE.label}px;'>{esc(title)}</div>"
+                f"<div style='margin-top:3px;color:{COLORS.secondary};"
+                f"font-size:{TYPE.caption}px;'>{body}</div>"
                 f"</div>"
             )
 
@@ -5679,9 +6444,11 @@ class MainWindow(QMainWindow):
         model = str(evidence.get("model") or "local model")
         confidence = int(round(float(evidence.get("confidence", clip.score) or 0.0) * 100))
         header = (
-            f"<div style='font-size:13px;font-weight:600;color:#ffffff;'>"
+            f"<div style='font-size:{TYPE.body}px;font-weight:600;"
+            f"color:{COLORS.text};'>"
             f"{esc(clip.reason or 'Selected moment')}</div>"
-            f"<div style='margin-top:4px;color:#8f8f96;font-size:11px;'>"
+            f"<div style='margin-top:{SPACE.xs}px;color:{COLORS.placeholder};"
+            f"font-size:{TYPE.caption}px;'>"
             f"{esc(kind)} · {confidence}% · {esc(model)}</div>"
         )
         proof = section(
@@ -5697,9 +6464,15 @@ class MainWindow(QMainWindow):
                     continue
                 stamp = _clock(float(line.get("start", 0.0) or 0.0))
                 tags = str(line.get("tags") or "").strip()
-                suffix = f" <span style='color:#f0b35b;'>[{esc(tags)}]</span>" if tags else ""
+                suffix = (
+                    f" <span style='color:{accent_ink};'>[{esc(tags)}]</span>"
+                    if tags
+                    else ""
+                )
                 rows.append(
-                    f"<div style='margin:2px 0;'><span style='color:#6f8fa8;'>{stamp}</span> "
+                    f"<div style='margin:2px 0;'>"
+                    f"<span style='color:{stamp_ink};font-family:{TYPE.mono_family};'>"
+                    f"{stamp}</span> "
                     f"{esc(str(line.get('text') or ''))}{suffix}</div>"
                 )
             transcript = section("Transcript", "".join(rows))
@@ -5712,7 +6485,9 @@ class MainWindow(QMainWindow):
                     continue
                 stamp = _clock(float(line.get("time", 0.0) or 0.0))
                 rows.append(
-                    f"<div style='margin:2px 0;'><span style='color:#6f8fa8;'>{stamp}</span> "
+                    f"<div style='margin:2px 0;'>"
+                    f"<span style='color:{stamp_ink};font-family:{TYPE.mono_family};'>"
+                    f"{stamp}</span> "
                     f"{esc(str(line.get('text') or ''))}</div>"
                 )
             hud = section("HUD proof", "".join(rows))
@@ -5752,10 +6527,12 @@ class MainWindow(QMainWindow):
                     continue
                 rows.append(
                     "<div style='margin:2px 0;'>"
-                    f"<span style='color:#6f8fa8;'>{_clock(float(window.get('start', 0.0) or 0.0))}"
+                    f"<span style='color:{stamp_ink};font-family:{TYPE.mono_family};'>"
+                    f"{_clock(float(window.get('start', 0.0) or 0.0))}"
                     f"-{_clock(float(window.get('end', 0.0) or 0.0))}</span> "
                     f"{esc(str(window.get('kind') or ''))} "
-                    f"<span style='color:#f0b35b;'>{int(round(float(window.get('score', 0.0) or 0.0) * 100))}%</span> "
+                    f"<span style='color:{accent_ink};'>"
+                    f"{int(round(float(window.get('score', 0.0) or 0.0) * 100))}%</span> "
                     f"{esc(str(window.get('summary') or ''))}</div>"
                 )
             reviewed = section("Reviewed windows", "".join(rows))
@@ -5788,7 +6565,7 @@ class MainWindow(QMainWindow):
                 bits.append(f"Tags: {esc(', '.join(clip.tags))}")
             notes = section("Your notes", "<br>".join(bits))
         return (
-            "<div style='font-family:Inter;'>"
+            f"<div style='font-family:{TYPE.family};'>"
             + header
             + proof
             + transcript
@@ -5859,12 +6636,19 @@ class MainWindow(QMainWindow):
             return
         output = self.output_edit.text().strip()
         if not output:
+            # The folder field lives in the disclosure body. Show it before the
+            # native picker so the chosen path lands in a visible field. The
+            # prompt itself is unchanged.
+            if not self._export_settings_open():
+                self._export_settings_user_choice = True
+                self._apply_export_density()
             self.choose_output()
             output = self.output_edit.text().strip()
         if not output:
             show_message(self, "Output folder", "Choose an output folder first.")
             return
         settings = self._build_settings()
+        self._export_settings_dirty = False
         self._set_running(True)
         self.progress.setValue(0)
         self.export_status.setText(
@@ -6135,19 +6919,75 @@ class MainWindow(QMainWindow):
             self.size_grip.move(self.width() - self.size_grip.width() - 2, self.height() - self.size_grip.height() - 2)
             self.size_grip.raise_()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._position_size_grip()
+    def _balance_detail_splitter(self) -> None:
+        """Give the viewer its computed share without stealing the export block.
 
-    def changeEvent(self, event) -> None:  # noqa: N802
-        if event.type() == QEvent.WindowStateChange and hasattr(self, "max_btn"):
-            self.max_btn.setIcon(
-                _window_icon("restore" if self.isMaximized() else "max")
+        The splitter starts at the 62/38 share. The table floor (four full rows
+        plus its header) has priority, and the detail pane holds its own floor.
+        Both are computed from the real splitter height, so the compact window
+        keeps four rows and a usable viewer, while the representative window
+        reaches the 240 DIP preview target. A user drag wins until the window is
+        resized to a size where the floors no longer fit.
+        """
+
+        splitter = getattr(self, "table_preview_splitter", None)
+        tabs = getattr(self, "detail_tabs", None)
+        if splitter is None or tabs is None or self._detail_balancing:
+            return
+        total = splitter.height() - splitter.handleWidth()
+        table_floor = self.tree.minimumHeight()
+        detail_floor = tabs.minimumHeight()
+        if total <= table_floor + detail_floor:
+            return
+        current = splitter.sizes()
+        if self._detail_user_moved and current and current[1] >= detail_floor:
+            # A drag wins while both floors still fit.
+            return
+        # The viewer wants 240 DIP; the table floor of four rows and the pane
+        # floor are honored first. The 62/38 share is only a fallback when the
+        # pane has no room for 240.
+        share = int(round(total * DETAIL_INITIAL_SHARE[1] / 100))
+        wanted_viewer = SUPPORTED_PREVIEW_MIN_HEIGHT
+        room = total - table_floor
+        if room >= detail_floor:
+            target = max(
+                min(wanted_viewer, room) + self._detail_chrome(),
+                detail_floor,
             )
-        super().changeEvent(event)
+            target = max(target, min(share, room))
+        else:
+            target = detail_floor
+        detail = min(max(target, detail_floor), total - table_floor)
+        if current and abs(current[1] - detail) <= 1:
+            return
+        self._detail_balancing = True
+        try:
+            splitter.setSizes([total - detail, detail])
+        finally:
+            self._detail_balancing = False
+
+    def _detail_chrome(self) -> int:
+        """The tab bar sits above the preview inside the detail pane."""
+
+        tabs = getattr(self, "detail_tabs", None)
+        if tabs is None:
+            return 0
+        bar = tabs.tabBar()
+        if bar is None:
+            return 0
+        # The laid-out height includes the theme padding; the size hint does
+        # not. The tab pane's own hairline sits below the bar, so it is counted
+        # too: a 2 px error there is a 2 px preview shortfall.
+        return max(bar.height(), bar.sizeHint().height()) + 2 * SIZE.border
+
+    def _detail_moved(self, *_args) -> None:
+        if not self._detail_balancing:
+            self._detail_user_moved = True
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        # The tab bar and header reach their final size only once shown.
+        QTimer.singleShot(0, self._refresh_compact_layout)
         if os.name != "nt":
             return
         try:
@@ -6172,6 +7012,18 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._clamp_to_screen()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_size_grip()
+        self._refresh_compact_layout()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        if event.type() == QEvent.WindowStateChange and hasattr(self, "max_btn"):
+            self.max_btn.setIcon(
+                _window_icon("restore" if self.isMaximized() else "max")
+            )
+        super().changeEvent(event)
 
     def nativeEvent(self, event_type, message):  # noqa: N802
         if os.name == "nt":
@@ -6330,63 +7182,12 @@ class MainWindow(QMainWindow):
 def apply_theme(app: QApplication) -> None:
     load_app_fonts()
     app.setStyleSheet(
-        STYLESHEET
-        + f"""
-QTreeWidget::indicator, QTreeView::indicator {{
-    width: 30px;
-    height: 16px;
-    border: none;
-    background: transparent;
-    image: url("{TOGGLE_OFF_ICON}");
-}}
-QTreeWidget::indicator:checked, QTreeView::indicator:checked {{
-    image: url("{TOGGLE_ON_ICON}");
-}}
-QComboBox {{
-    padding-right: 28px;
-}}
-QComboBox::drop-down {{
-    subcontrol-origin: padding;
-    subcontrol-position: top right;
-    width: 26px;
-    border: none;
-    background: transparent;
-}}
-QComboBox::down-arrow {{
-    image: url("{CHEVRON_DOWN_ICON}");
-    width: 10px;
-    height: 6px;
-}}
-QComboBox::down-arrow:on {{
-    image: url("{CHEVRON_UP_ICON}");
-}}
-QSpinBox {{
-    padding-right: 22px;
-}}
-QSpinBox::up-button, QSpinBox::down-button {{
-    width: 20px;
-    background: transparent;
-    border-left: 1px solid #3b3b3b;
-}}
-QSpinBox::up-button {{
-    subcontrol-position: top right;
-    border-top-right-radius: 6px;
-}}
-QSpinBox::down-button {{
-    subcontrol-position: bottom right;
-    border-bottom-right-radius: 6px;
-}}
-QSpinBox::up-arrow {{
-    image: url("{CHEVRON_UP_ICON}");
-    width: 9px;
-    height: 6px;
-}}
-QSpinBox::down-arrow {{
-    image: url("{CHEVRON_DOWN_ICON}");
-    width: 9px;
-    height: 6px;
-}}
-"""
+        build_stylesheet(
+            toggle_off=TOGGLE_OFF_ICON,
+            toggle_on=TOGGLE_ON_ICON,
+            chevron_down=CHEVRON_DOWN_ICON,
+            chevron_up=CHEVRON_UP_ICON,
+        )
     )
 
 
