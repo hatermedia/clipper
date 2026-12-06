@@ -4,6 +4,48 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.7] - 2026-12-07
+
+A desktop workspace redesign. The clip list and preview are now the main
+surface; scanning, AI, and export settings stay complete but move into the
+inspector and a compact export disclosure. Scan, export, updater, web UI, and
+data behavior are unchanged.
+
+### Changed
+
+- One horizontal splitter plus one table/preview splitter replace the fixed
+  510 DIP rail and the tabbed preview. The inspector flexes between 340 and 460
+  DIP with a preferred 370 to 400 share, the results column keeps priority, and
+  there is no stacked or narrow mode at any supported size.
+- At 1120x720 with the export settings collapsed, the table shows four full
+  rows and the preview holds 240 DIP at the same time. The 200-row list, long
+  paths, and long reasons were captured at both supported sizes.
+- The export block always shows its title, active format, `Export all`,
+  `Export selected`, selection count, status, and Open folder. Folder, format,
+  reframe, filename, and Reset sit behind a labelled `Export settings` toggle.
+  Expanded at compact height the table drops to three full rows and the preview
+  takes the remaining space; that tradeoff is recorded and is not claimed as
+  four rows.
+
+### Added
+
+- Keyboard focus is drawn separately from row selection, including on the dense
+  results table and the Library list. Icon-only controls have accessible names,
+  and the export settings toggle announces itself and toggles with Space or Enter.
+- A cancelled scan now states how far it got and that partial rows are kept,
+  instead of only reporting that it was cancelled.
+
+### Notes
+
+- No data migration: no persisted setting, schema, library or queue field,
+  model ID, or data format changed. The export disclosure is session-only
+  presentation state.
+- Tested with the full suite (599 passed, 6 skipped), the offscreen desktop
+  smoke test, and the recorded layout, focus, contrast, export, 200-row, and
+  cancelled-scan evidence in `docs/UI_AUDIT.md`. The historical performance
+  gate is still not passed: one export timing metric remains outside its
+  threshold and is documented there rather than waived.
+
 ## [0.9.6] - 2026-12-03
 
 A security and reliability audit of the updater, exports, the local web UI,
