@@ -135,13 +135,19 @@ forever.
 
 ## CLI
 
-The same presets are available from the command line:
+The same presets are available from a separate command-line program:
 
 ```powershell
 clipper --input .\footage --export-preset shorts --reframe auto
 clipper --input .\footage --export-preset square --name-template "{game}_{index:02d}"
 clipper --input .\clip.mp4 --format shorts_hevc --reframe facecam
 ```
+
+`clipper` comes from installing the Python package from source. It is not part
+of the Windows installer or the portable zip, and neither package puts a
+command-line `clipper` on your PATH. The Windows app you get from those packages
+is the graphical Clipper.exe only, so run the CLI from a Python environment
+where you installed the package.
 
 `--reframe` accepts `auto`, `action`, `facecam`, `center`, or `none`.
 `--name-template` accepts the same tokens as the desktop app.

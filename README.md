@@ -48,6 +48,11 @@ and run `Clipper.exe`. Both packages include `BUILD_INFO.txt` with the version,
 full build commit, build date, platform, and tool versions; `Clipper.exe`
 reports 0.9.7 file and product versions in Windows Explorer.
 
+Both the installer and the portable zip ship the graphical Clipper.exe only.
+The `clipper` command line described in
+[docs/WORKFLOW_0.9.md](docs/WORKFLOW_0.9.md) comes from installing the Python
+package from source; it is not included in either Windows package.
+
 ### Requirements
 
 - Windows 10 or Windows 11, 64-bit
