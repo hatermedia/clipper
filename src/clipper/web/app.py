@@ -26,7 +26,7 @@ from ..config import (
     find_ffmpeg,
     normalize_server_url,
 )
-from ..ffmpeg import ffmpeg_version, make_thumbnail, nvenc_available
+from ..ffmpeg import entry_exists, ffmpeg_version, make_thumbnail, nvenc_available
 from ..models import AnalysisSummary
 from ..pipeline import (
     ExportCancelled,
@@ -106,21 +106,52 @@ def confine(path: str | Path, label: str = "Path") -> Path:
     raise HTTPException(403, f"{label} is outside the folders this server may use")
 
 
+def _resolved_output_folder(path: str | Path) -> Path:
+    """Resolve a folder the server will create and write into.
+
+    The export destination is a folder, so a link to an existing folder is
+    followed normally. An occupied name that is not a folder -- a file, or a
+    dangling symlink/junction -- is refused instead: resolving it would point
+    the later ``mkdir`` at a target the caller never validated, and the folder
+    would silently appear somewhere else.
+    """
+
+    candidate = Path(path).expanduser()
+    if entry_exists(candidate) and not candidate.is_dir():
+        raise ValueError("output folder is occupied by a file or link")
+    return candidate.resolve()
+
+
 def configured_output_dir() -> Path | None:
     """The server's default export folder, when CLIPPER_OUTPUT_DIR is usable.
 
-    The value must resolve inside CLIPPER_ROOTS; a conflicting setting is not
-    advertised anywhere so the API/UI fall back to the normal local default.
+    The value must resolve inside CLIPPER_ROOTS and be a usable folder; a
+    conflicting setting is not advertised anywhere so the API/UI fall back to
+    the normal local default.
     """
 
     raw = os.environ.get("CLIPPER_OUTPUT_DIR", "").strip()
     if not raw:
         return None
     try:
-        resolved = Path(raw).expanduser().resolve()
-    except (OSError, RuntimeError):
+        resolved = _resolved_output_folder(raw)
+    except (OSError, RuntimeError, ValueError):
         return None
     return resolved if within_allowed_roots(resolved) else None
+
+
+def confine_output_folder(path: str | Path, label: str = "Output folder") -> Path:
+    """Resolve and confine an export destination folder."""
+
+    try:
+        resolved = _resolved_output_folder(path)
+    except (OSError, RuntimeError):
+        raise HTTPException(400, f"{label} is not a valid path") from None
+    except ValueError:
+        raise HTTPException(400, f"{label} must be a folder") from None
+    if within_allowed_roots(resolved):
+        return resolved
+    raise HTTPException(403, f"{label} is outside the folders this server may use")
 
 
 def _confined_input(path: Path) -> Path:
@@ -434,7 +465,7 @@ def _run_export_job(job: Job, request: ExportRequest, summary: AnalysisSummary) 
         # Re-check the destination when the worker starts: roots may have
         # changed (or a link may have been swapped) since the request.
         try:
-            destination = confine(output, "Output folder")
+            destination = confine_output_folder(output)
         except HTTPException as exc:
             raise ClipperError(str(exc.detail)) from None
         prepared, dropped = _confined_export_summary(summary)
@@ -749,11 +780,13 @@ def export(request: ExportRequest) -> dict[str, str]:
         if default_raw and default_output is None:
             raise HTTPException(
                 400,
-                "CLIPPER_OUTPUT_DIR is outside the folders this server may use",
+                "CLIPPER_OUTPUT_DIR is not a usable folder inside the folders "
+                "this server may use",
             )
         output = str(default_output or "trimmed")
-    # Canonicalize the destination now and again when the worker starts.
-    confined_output = confine(output, "Output folder")
+    # Canonicalize the destination now and again when the worker starts. A
+    # dangling final entry is refused rather than followed.
+    confined_output = confine_output_folder(output)
     request = request.model_copy(update={"output": str(confined_output)})
 
     job = manager.create("export")

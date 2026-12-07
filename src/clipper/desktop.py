@@ -197,6 +197,7 @@ ROLE_INDEX = ROLE_PREVIEW + 4
 ROLE_NAME = ROLE_PREVIEW + 5
 ROLE_CLIP_ID = ROLE_PREVIEW + 6
 ROLE_ERROR = ROLE_PREVIEW + 7
+ROLE_CLIP = ROLE_PREVIEW + 8
 CONNECT_SERVER = "__connect_local_server__"
 SERVER_PREFIX = "server:"
 
@@ -407,6 +408,9 @@ class PendingVerifyWorker(QThread):
     this worker performs the single local read for a startup pass and follows
     it with one independent verification. Source/portable copies stop after
     the local read and never touch the network.
+
+    Verification only ever produces a prompt. It never installs: the user must
+    click **Restart and install**, on this launch or any other.
     """
 
     finished_with = Signal(object)
@@ -424,7 +428,6 @@ class PendingVerifyWorker(QThread):
             "release": None,
             "installer": None,
             "digest": "",
-            "automatic_allowed": False,
             "manual_allowed": False,
             "reason": "",
             "message": "",
@@ -453,6 +456,10 @@ class PendingVerifyWorker(QThread):
         try:
             trusted, canonical = verify_pending_update((release, installer))
             status = pending_update_status(trusted, canonical)
+            # Read the digest verification just registered in-process for these
+            # exact bytes. Never fall back to the mutable state file: an absent
+            # record means the bytes cannot be shown as trusted, so fail closed.
+            digest = verified_installer_digest(canonical) or ""
         except UpdateNotVerified as exc:
             # Transient (offline, rate limit, GitHub hiccup): keep the cached
             # download so the user can retry verification.
@@ -486,16 +493,31 @@ class PendingVerifyWorker(QThread):
             return
         if self.isInterruptionRequested():
             return
+        if not digest:
+            # Verification registered no trusted digest for these bytes, so the
+            # installer must not be exposed as launchable. Fail closed instead
+            # of offering a prompt whose click could only fail.
+            self.finished_with.emit(
+                self._payload(
+                    "definitive",
+                    release=trusted,
+                    message=(
+                        "The cached update could not be confirmed for this "
+                        "session. Download it again or open the release page."
+                    ),
+                )
+            )
+            return
         # Emit the canonical trusted tuple and the one status computed here.
-        # A failed private auto attempt is still "verified" with
-        # automatic_allowed=False, never a definitive verification failure.
+        # The digest was registered by verification for exactly these bytes, so
+        # the GUI never re-derives trust on its thread. Installation still needs
+        # an explicit click.
         self.finished_with.emit(
             self._payload(
                 "verified",
                 release=trusted,
                 installer=canonical,
-                digest=verified_installer_digest(canonical) or "",
-                automatic_allowed=bool(status.automatic_allowed),
+                digest=digest,
                 manual_allowed=bool(status.manual_allowed),
                 reason=str(status.reason or ""),
             )
@@ -2842,12 +2864,11 @@ class MainWindow(QMainWindow):
         # in-flight worker, so a stale queued signal can never act.
         self._update_generation = 0
         self._update_intent = ""
-        self._update_auto_launch = False
         # Token for the current verification pass; a stale worker payload is
         # ignored instead of clearing or acting on a newer one.
         self._update_pending_token = 0
-        # Reason shown for a verified-but-manual update (e.g. a failed private
-        # automatic attempt), so a later click does not lose it.
+        # Reason shown for a verified-but-manual update (e.g. a failed earlier
+        # attempt), so a later click does not lose it.
         self._update_reason = ""
         self._closing = False
         # Set while the background AI-release thread is stopping a bundled
@@ -3723,6 +3744,9 @@ class MainWindow(QMainWindow):
         self.tags_edit.textEdited.connect(lambda _text: self._mark_meta_dirty())
         tags_label.setBuddy(self.tags_edit)
         meta_row.addWidget(self.tags_edit)
+        # Nothing is selected yet, so neither field has a clip to save into.
+        self.note_edit.setEnabled(False)
+        self.tags_edit.setEnabled(False)
         evidence_layout.addLayout(meta_row)
         self.detail_tabs.addTab(evidence_page, "Why this clip?")
         self.detail_tabs.setTabToolTip(0, "Poster frame and inline player for the selected clip.")
@@ -4992,7 +5016,6 @@ class MainWindow(QMainWindow):
         self.update_installer = None
         self.update_digest = ""
         self._view_release_only = False
-        self._update_auto_launch = False
         self._update_intent = "download" if release.has_installer else "view"
         if release.has_installer:
             self.update_label.setText(
@@ -5039,7 +5062,7 @@ class MainWindow(QMainWindow):
                 open_release_page(release)
             return
         if self._update_intent == "reverify":
-            self._start_pending_verification(auto=False)
+            self._start_pending_verification(user_initiated=True)
             return
         if self.update_installer is not None:
             self._install_update()
@@ -5098,7 +5121,6 @@ class MainWindow(QMainWindow):
         release = self.update_release
         self.update_installer = Path(path)
         self.update_digest = str(digest or "")
-        self._update_auto_launch = False
         self._view_release_only = False
         self._update_intent = "install"
         version = release.version if release else ""
@@ -5145,11 +5167,15 @@ class MainWindow(QMainWindow):
         self.update_bar.hide()
 
     def _resume_pending_update(self) -> None:
-        """Start one background pass over a cached update, then apply it.
+        """Start one background pass over a cached update, then offer it.
 
         All local record reading (which hashes the installer) and all network
         verification happen inside :class:`PendingVerifyWorker`; the GUI only
         paints a progress state. A missing record leaves the window untouched.
+
+        A resumed update is never installed on launch. Verification only
+        produces the "Restart and install" prompt, which waits for an explicit
+        click, matching what README and docs/PUBLISHING.md promise.
         """
 
         if self._diagnostic or self._update_shutdown or self._closing:
@@ -5165,13 +5191,12 @@ class MainWindow(QMainWindow):
             # A current-session download or selected install wins over a cached
             # pending record; never override it with a stale startup result.
             return
-        self._start_pending_verification(auto=True)
+        self._start_pending_verification(user_initiated=False)
 
     def _show_pending_source_notice(self, release: ReleaseInfo) -> None:
         self.update_release = release
         self.update_installer = None
         self._view_release_only = True
-        self._update_auto_launch = False
         self._update_intent = "view"
         self.update_label.setText(
             f"Clipper {release.version} is downloaded and ready. This source or "
@@ -5182,8 +5207,13 @@ class MainWindow(QMainWindow):
         self.update_action.setEnabled(True)
         self.update_bar.show()
 
-    def _start_pending_verification(self, *, auto: bool) -> None:
-        """Start the worker pass; it owns the single local record read."""
+    def _start_pending_verification(self, *, user_initiated: bool) -> None:
+        """Start the worker pass; it owns the single local record read.
+
+        *user_initiated* only chooses whether the pass paints progress. The
+        startup pass stays silent so a missing record never flashes a banner
+        over a normal launch, and no pass ever installs by itself.
+        """
 
         if self._update_shutdown or self._closing:
             return
@@ -5192,16 +5222,12 @@ class MainWindow(QMainWindow):
             and self.pending_verify_worker.isRunning()
         ):
             return
-        self._update_auto_launch = bool(auto)
         self._update_intent = "pending"
         self._update_generation += 1
         generation = self._update_generation
         self._update_pending_token += 1
         token = self._update_pending_token
-        if not auto:
-            # A user-triggered retry deserves visible progress. The automatic
-            # startup check stays silent so a missing record never flashes a
-            # banner over a normal launch.
+        if user_initiated:
             self.update_label.setText("Checking the downloaded update…")
             self.update_action.setText("Verifying…")
             self.update_action.setEnabled(False)
@@ -5248,7 +5274,6 @@ class MainWindow(QMainWindow):
         installer = payload.get("installer")
         if kind == "none":
             # No cached update: leave the window exactly as it was.
-            self._update_auto_launch = False
             self._update_intent = ""
             self.update_action.setText("")
             self.update_action.setEnabled(True)
@@ -5276,7 +5301,6 @@ class MainWindow(QMainWindow):
             if not bool(payload.get("manual_allowed", True)):
                 self.update_installer = None
                 self._view_release_only = True
-                self._update_auto_launch = False
                 self._update_intent = "view"
                 self.update_label.setText(
                     f"Clipper {release.version} could not be confirmed. Open the "
@@ -5287,17 +5311,8 @@ class MainWindow(QMainWindow):
                 self.update_action.setEnabled(True)
                 self.update_bar.show()
                 return
-            if self._update_auto_launch and bool(payload.get("automatic_allowed")):
-                self._update_auto_launch = False
-                self.update_label.setText(
-                    f"Applying downloaded update - Clipper {release.version}. "
-                    "The app will restart."
-                )
-                self.update_bar.show()
-                self._install_update(auto=True)
-                return
-            # Verified, but automatic is disarmed (busy, a failed helper
-            # attempt, or a user retry). This is a working manual install.
+            # Verified. This only ever offers the install; verification never
+            # starts it, so a resumed update waits for an explicit click.
             self._show_pending_manual(release, str(payload.get("reason") or ""))
             return
         if kind == "transient":
@@ -5306,7 +5321,6 @@ class MainWindow(QMainWindow):
             self.update_release = release
             self.update_installer = None
             self.update_digest = ""
-            self._update_auto_launch = False
             self._update_intent = "reverify"
             self.update_label.setText(
                 f"Clipper {release.version} is downloaded, but it could not be "
@@ -5320,7 +5334,6 @@ class MainWindow(QMainWindow):
         # Definitive failure: never expose an untrusted installer path.
         self.update_installer = None
         self.update_digest = ""
-        self._update_auto_launch = False
         self._update_intent = "download"
         self._view_release_only = False
         self.update_release = release
@@ -5339,7 +5352,6 @@ class MainWindow(QMainWindow):
         self.update_release = release
         self.update_installer = None
         self.update_digest = ""
-        self._update_auto_launch = False
         self._update_intent = "reverify"
         self.update_label.setText(
             f"Clipper {release.version} is downloaded, but it is not confirmed yet."
@@ -5351,7 +5363,6 @@ class MainWindow(QMainWindow):
 
     def _show_pending_manual(self, release: ReleaseInfo, reason: str = "") -> None:
         self._update_intent = "install"
-        self._update_auto_launch = False
         self._update_reason = reason
         self.update_label.setText(
             f"Clipper {release.version} is downloaded and ready to install."
@@ -5364,34 +5375,21 @@ class MainWindow(QMainWindow):
             # Persistent, visible reason: no auto-close and no retry loop.
             self.status.setText(f"Update: {reason}")
 
-    def _can_auto_install(self) -> bool:
-        """Auto-apply only while the app is idle and not shutting down.
+    def _install_update(self) -> None:
+        """Install the verified update after an explicit click.
 
-        ``QApplication`` has no ``isActiveWindow``; that is a ``QWidget``
-        method, so a foreground check here would throw and silently disable
-        every automatic startup install.
+        There is deliberately no automatic variant: a downloaded update is only
+        ever applied because the user pressed **Restart and install**, on this
+        launch or any later one. Trust still comes from
+        :func:`clipper.update.launch_installer`, which re-hashes the bytes and
+        re-checks the digest the helper itself re-verifies before running it.
         """
 
-        if self._diagnostic or self._update_shutdown or self._closing:
-            return False
-        if self._busy():
-            return False
-        if self.queue_worker is not None:
-            return False
-        return True
-
-    def _install_update(self, auto: bool = False) -> None:
         release = self.update_release
         installer = self.update_installer
         if release is None or installer is None:
             return
         if self._update_shutdown:
-            return
-        if auto and not self._can_auto_install():
-            # Deferred queued actions only ever install a verified installer,
-            # and never while busy, background, or shutting down.
-            self._update_auto_launch = False
-            self._show_pending_manual(release, self._update_reason)
             return
         digest = self.update_digest or (verified_installer_digest(installer) or "")
         if not digest:
@@ -5415,13 +5413,8 @@ class MainWindow(QMainWindow):
             )
             open_release_page(release)
             return
-        self._update_auto_launch = False
         self.update_digest = digest
         if self._busy():
-            if auto:
-                # Never replace the app under an active job.
-                self._show_pending_manual(release, self._update_reason)
-                return
             if not ask_confirm(
                 self,
                 "Restart and install?",
@@ -5438,7 +5431,7 @@ class MainWindow(QMainWindow):
                 wait_pid=os.getpid(),
                 relaunch=True,
                 release=release,
-                automatic=bool(auto),
+                automatic=False,
             )
         except UpdateError as exc:
             reason = str(exc).strip() or "Could not start the installer."
@@ -6077,6 +6070,7 @@ class MainWindow(QMainWindow):
                 continue
             clip = clips[int(clip_index)]
             item.setData(0, ROLE_CLIP_ID, clip.id)
+            item.setData(0, ROLE_CLIP, clip)
             item.setCheckState(0, Qt.Checked if clip.keep else Qt.Unchecked)
             item.setToolTip(6, self._row_meta(clip))
             for column in self._MONO_COLUMNS:
@@ -6182,6 +6176,10 @@ class MainWindow(QMainWindow):
                 item.setData(0, ROLE_INDEX, index)
                 item.setData(0, ROLE_NAME, analysis.name)
                 item.setData(0, ROLE_CLIP_ID, clip.id)
+                # The live scan appends rows before the Library save assigns
+                # clip ids, so the row must also carry the clip itself; the
+                # evidence tab reads it directly while detection is running.
+                item.setData(0, ROLE_CLIP, clip)
                 for column in self._MONO_COLUMNS:
                     item.setFont(column, self._mono_font)
                 preview = _preview_for_clip(analysis, index)
@@ -6273,6 +6271,22 @@ class MainWindow(QMainWindow):
             except LibraryError as exc:
                 self.status.setText(f"Could not save clip decisions: {exc}")
         self._update_selection_label()
+
+    def _clip_for_item(self, item: QTreeWidgetItem | None) -> ClipWindow | None:
+        """Resolve the clip behind a row, id or not.
+
+        Live scan rows exist before the Library save mints clip ids, so the id
+        lookup alone answers ``None`` for every selection during detection.
+        The row carries its clip directly for that window; older rows fall back
+        to the id.
+        """
+
+        if item is None:
+            return None
+        clip = item.data(0, ROLE_CLIP)
+        if isinstance(clip, ClipWindow):
+            return clip
+        return self._clip_for_id(str(item.data(0, ROLE_CLIP_ID) or ""))
 
     def _clip_for_id(self, clip_id: str) -> ClipWindow | None:
         if not clip_id or self.summary is None:
@@ -6366,7 +6380,7 @@ class MainWindow(QMainWindow):
             float(end),
             str(poster) if poster else None,
         )
-        clip = self._clip_for_id(str(current.data(0, ROLE_CLIP_ID) or ""))
+        clip = self._clip_for_item(current)
         self._show_evidence(clip)
 
     def _show_failure(self, message: str) -> None:
@@ -6378,12 +6392,35 @@ class MainWindow(QMainWindow):
         self.note_edit.clear()
         self.tags_edit.clear()
         self._loading_meta = False
+        self._set_meta_editable(False)
         self.evidence.setHtml(
             f"<div style='color:{COLORS.danger}; font-weight:600; "
             f"margin-bottom:{SPACE.sm}px;'>Scan failed for this file</div>"
             f"<div style='color:{COLORS.secondary}; white-space:pre-wrap;'>"
             f"{html.escape(message)}</div>"
         )
+
+    def _set_meta_editable(self, editable: bool) -> None:
+        """Enable Note/Tags only when the clip can actually store them.
+
+        A live scan row has no clip id until the finished scan is saved to the
+        Library, so text entered then would be dropped on completion.
+        """
+
+        self.note_edit.setEnabled(editable)
+        self.tags_edit.setEnabled(editable)
+        note_tip = (
+            "Saved locally with this clip in the Library."
+            if editable
+            else "Available once detection finishes and the clip is saved."
+        )
+        tags_tip = (
+            "Saved locally. Use tags like funny, clutch, or to-post."
+            if editable
+            else "Available once detection finishes and the clip is saved."
+        )
+        self.note_edit.setToolTip(note_tip)
+        self.tags_edit.setToolTip(tags_tip)
 
     def _show_evidence(self, clip: ClipWindow | None) -> None:
         if self._meta_dirty and self._meta_clip_id and not self._loading_meta:
@@ -6399,6 +6436,7 @@ class MainWindow(QMainWindow):
             self.note_edit.clear()
             self.tags_edit.clear()
             self._loading_meta = False
+            self._set_meta_editable(False)
             return
         self._loading_meta = True
         self._meta_clip_id = clip.id
@@ -6406,6 +6444,7 @@ class MainWindow(QMainWindow):
         self.note_edit.setText(clip.note)
         self.tags_edit.setText(", ".join(clip.tags))
         self._loading_meta = False
+        self._set_meta_editable(bool(clip.id))
         self.evidence.setHtml(self._evidence_html(clip))
 
     def _mark_meta_dirty(self) -> None:
@@ -6743,7 +6782,7 @@ class MainWindow(QMainWindow):
                 f"Exported {completed} clip(s).{extra}"
             )
         self.open_folder.setEnabled(True)
-        self._show_evidence(self._clip_for_id(str(self.tree.currentItem().data(0, ROLE_CLIP_ID) or "")) if self.tree.currentItem() else None)
+        self._show_evidence(self._clip_for_item(self.tree.currentItem()))
 
     def _on_export_failed(self, message: str) -> None:
         self._set_running(False)
@@ -7158,7 +7197,6 @@ class MainWindow(QMainWindow):
                 pending_worker.terminate()
                 pending_worker.wait(1000)
             pending_worker.deleteLater()
-        self._update_auto_launch = False
         if self.update_installer is not None and not self._update_shutdown:
             cleanup_download(self.update_installer)
         model = self._current_ai_model()

@@ -20,10 +20,21 @@ def _read(path: Path) -> str:
 
 def test_installer_never_wipes_the_install_directory() -> None:
     nsi = _read(PACKAGING / "clipper.nsi")
-    assert not re.search(r'RMDir\s+/r\s+"\$INSTDIR"\s*$', nsi, re.IGNORECASE | re.MULTILINE)
-    assert 'RMDir /r "$INSTDIR\\_internal"' in nsi
-    assert 'RMDir /r "$INSTDIR\\bin"' in nsi
+    # No recursive removal of the install root, from any section.
+    assert not re.search(
+        r'RMDir\s+/r\s+"\$INSTDIR"\s*$', nsi, re.IGNORECASE | re.MULTILINE
+    )
+    # The folder itself is only ever removed non-recursively (i.e. when empty).
     assert 'RMDir "$INSTDIR"' in nsi
+    # _internal is removed by the link-refusing walker, never by a bare RMDir /r,
+    # because RMDir /r follows a junction and deletes the target's contents.
+    assert 'RMDir /r "$INSTDIR\\_internal"' not in nsi
+    assert 'RMDir /r "$INSTDIR\\bin"' not in nsi
+    assert 'RMDir /r "$INSTDIR\\licenses"' not in nsi
+    assert 'Push "$INSTDIR\\_internal"\n  ${CLEANUP_CALL}' in nsi.replace("\r\n", "\n")
+    # bin/ and licenses/ are cleaned file-by-file, then removed only if empty.
+    assert 'RMDir "$INSTDIR\\bin"' in nsi
+    assert 'RMDir "$INSTDIR\\licenses"' in nsi
     assert 'ReadRegStr $0 HKCU "Software\\Clipper" "InstallDir"' in nsi
 
 
@@ -147,10 +158,14 @@ def test_installer_does_not_treat_a_bare_clipper_exe_as_ownership() -> None:
         "close_clipper.ps1",
     ):
         assert marker in markers, marker
-    # Legacy folders without registry entries need the exe plus >= 2 markers.
+    # Legacy folders without registry entries need the exe plus >= 2 markers...
     assert "IntCmp $R9 2 resolve_proven resolve_done resolve_proven" in resolver
     truncated = resolver[resolver.index("resolve_markers:") :]
     assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 resolve_done' in truncated
+    # ...and the PyInstaller bundle marker, so notice file names alone are not
+    # enough evidence to treat an unrelated folder as Clipper's.
+    assert 'StrCmp $R6 "1" 0 resolve_done' in truncated
+    assert 'StrCpy $R6 "1"' in markers
     # Stray Uninstall.exe / _internal alone never establish ownership.
     assert 'IfFileExists "$INSTDIR\\Uninstall.exe"' not in resolver
 
@@ -166,9 +181,11 @@ def test_uninstall_refuses_bare_homonym_and_copied_uninstaller_folder() -> None:
     assert registry < owned
     # A registry proof must still point at exactly $INSTDIR.
     assert 'StrCmp $R7 "$INSTDIR" 0 un_verify_done' in verify
-    # Otherwise the folder must show the exe plus several Clipper markers.
+    # Otherwise the folder must show the exe plus several Clipper markers,
+    # including the PyInstaller bundle marker.
     assert "IntCmp $R9 2 un_verify_ok un_verify_done un_verify_ok" in verify
     assert 'IfFileExists "$INSTDIR\\Clipper.exe" 0 un_verify_done' in verify
+    assert 'StrCmp $R6 "1" 0 un_verify_done' in verify
     # A bare Uninstall.exe is not used as proof anywhere in the uninstaller.
     assert 'IfFileExists "$INSTDIR\\Uninstall.exe"' not in nsi[
         nsi.index('Section "Uninstall"') : nsi.rindex("SectionEnd")
@@ -183,18 +200,100 @@ def test_installer_reports_abort_in_silent_mode() -> None:
     assert "SetErrorLevel 2" in nsi
 
 
+def test_installer_refuses_unsafe_existing_destination_before_writing() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
+    check = section.index("Call CheckInstallTarget")
+    refuse = section.index('StrCmp $InstallTargetState "unsafe" target_refused')
+    # The refusal must precede every mutation: extraction, uninstaller write,
+    # shortcuts, and every registry write.
+    for token in (
+        'SetOutPath "$INSTDIR"',
+        'File /r "desktop-dist\\Clipper\\*.*"',
+        'WriteUninstaller',
+        'CreateShortCut',
+        'WriteRegStr',
+    ):
+        assert check < refuse < section.index(token), token
+    # A refusal must be an error in silent mode and leave the folder alone.
+    refused = section[refuse : section.index("close_ok:")]
+    assert "Abort" in refused
+    assert "SetErrorLevel 3" in refused
+    assert "IfSilent +2" in refused
+    assert "Delete" not in refused
+    assert "RMDir" not in refused
+
+
+def test_install_target_classification_covers_absent_owned_and_unsafe() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    check = _function_body(nsi, "Function CheckInstallTarget")
+    # Default is unsafe: a path must be positively proven safe.
+    assert check.index('StrCpy $InstallTargetState "unsafe"') < check.index(
+        'StrCpy $InstallTargetState "absent"'
+    )
+    # Reparse points are refused before either branch is considered.
+    links = check.index("!insertmacro TestManagedLinks")
+    assert links < check.index("chk_owned:")
+    assert links < check.index("chk_is_dir:")
+    # A non-directory install path is refused (only a missing path is "absent").
+    assert "IntCmp $R0 -1 chk_absent chk_done chk_done" in check
+    # An unowned folder is safe only while empty.
+    unowned = check[check.index("chk_is_dir:") : check.index("chk_owned:")]
+    assert "!insertmacro FolderHasEntries" in unowned
+    assert "StrCmp $R4 \"1\" chk_done" in unowned
+
+
+def test_recursive_cleanup_refuses_reparse_points() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    body = _macro_body(nsi, "!macro DeleteTreeSafeBody")
+    # The root is checked before enumeration, so a link root is never walked.
+    root_check = body.index("dts_root_link:")
+    first_find = body.index('FindFirst $R6 $R7')
+    assert root_check < first_find
+    assert 'RMDir "$R5"\n  Goto dts_root_gone' in body.replace("\r\n", "\n")
+    # Descendants are checked too: a link is unlinked, never recursed into.
+    assert "dts_unlink:" in body
+    unlink = body[body.index("dts_unlink:") : body.index("dts_notlink:")]
+    assert 'RMDir "$R5\\$R7"' in unlink
+    assert "Call" not in unlink
+    # Both installer and uninstaller copies exist, sharing one body.
+    assert "Function DeleteTreeSafe" in nsi
+    assert "Function un.DeleteTreeSafe" in nsi
+    assert nsi.count('!insertmacro DeleteTreeSafeBody ') == 2
+
+
 def test_installer_deletes_only_clipper_owned_payload() -> None:
     nsi = _read(PACKAGING / "clipper.nsi")
-    assert not re.search(r'RMDir\s+/r\s+"\$INSTDIR"\s*$', nsi, re.IGNORECASE | re.MULTILINE)
+    assert not re.search(
+        r'RMDir\s+/r\s+"\$INSTDIR"\s*$', nsi, re.IGNORECASE | re.MULTILINE
+    )
     section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
-    cleanup_start = section.index("StrCmp $OwnedInstallDir \"1\" 0 cleanup_done")
+    # Cleanup is gated on the verified target state, not a raw ownership flag.
+    cleanup_start = section.index('StrCmp $InstallTargetState "owned" 0 cleanup_done')
     cleanup_end = section.index("cleanup_done:")
     assert cleanup_start < section.index('Delete "$INSTDIR\\Clipper.exe"') < cleanup_end
+    # The gate is set before any write and refuses unsafe destinations outright.
+    assert section.index("Call CheckInstallTarget") < section.index(
+        'StrCmp $InstallTargetState "unsafe" target_refused'
+    ) < section.index("SetOutPath")
     for path in ("_internal", "bin", "licenses"):
-        assert f'RMDir /r "$INSTDIR\\{path}"' in section[cleanup_start:cleanup_end]
+        assert f'RMDir /r "$INSTDIR\\{path}"' not in section[cleanup_start:cleanup_end], path
+    cleanup = section[cleanup_start:cleanup_end]
+    assert '!insertmacro CleanManagedSubdirs install "Call DeleteTreeSafe"' in cleanup
+    # bin/ and licenses/ are cleaned by known payload file names only, never by
+    # removing the folders recursively.
+    cleaner = _macro_body(nsi, "!macro CleanManagedSubdirs")
+    for name in ("bin\\ffmpeg.exe", "bin\\ffprobe.exe", "licenses\\MIT.txt"):
+        assert name in cleaner, name
+    assert 'RMDir "$INSTDIR\\bin"' in cleaner
+    assert 'RMDir "$INSTDIR\\licenses"' in cleaner
+    assert 'RMDir /r' not in cleaner
     uninstall = nsi[nsi.index('Section "Uninstall"') : nsi.rindex("SectionEnd")]
     assert "Call un.VerifyOwnedInstallDir" in uninstall
     assert 'StrCmp $0 "1" un_owned' in uninstall
+    # The uninstaller also refuses to recurse into _internal.
+    assert 'RMDir /r "$INSTDIR\\_internal"' not in uninstall
+    assert '!insertmacro CleanManagedSubdirs uninstall ' in uninstall
 
 
 def test_close_helper_requires_exact_executable_path_identity() -> None:

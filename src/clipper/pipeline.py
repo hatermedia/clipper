@@ -25,6 +25,7 @@ from .detect.visual import analyze_visual_tracks
 from .gpu import VramError
 from .ffmpeg import (
     FFmpegError,
+    entry_exists,
     extract_audio,
     last_proxy_backend,
     make_proxy,
@@ -478,13 +479,17 @@ def _unique_path(path: Path) -> Path:
     This search is advisory only: another export may create the same name
     afterwards. ``render_clip`` publishes with an atomic no-clobber claim and
     returns the actual ``_2``/``_3`` path it won, so this race is harmless.
+
+    "Free" means no directory entry occupies the name. ``Path.exists`` follows
+    a final symlink/junction, so a dangling entry would look free while every
+    publish attempt is guaranteed to lose; ask ``os.path.lexists`` instead.
     """
 
-    if not path.exists():
+    if not entry_exists(path):
         return path
     for index in range(2, 1000):
         candidate = path.with_name(f"{path.stem}_{index}{path.suffix}")
-        if not candidate.exists():
+        if not entry_exists(candidate):
             return candidate
     raise ClipperError(f"Could not find a free filename for {path.name}")
 
@@ -534,7 +539,17 @@ def export_analysis(
 
     configure_cpu_limits(threads)
     bins = find_ffmpeg()
-    destination = Path(output_dir).expanduser().resolve()
+    destination = Path(output_dir).expanduser()
+    # Refuse an occupied destination that is not a folder before resolving it:
+    # ``resolve`` follows a dangling link/junction, and the ``mkdir`` below
+    # would then create the target somewhere the caller never validated. A real
+    # folder (or a link to one) keeps its existing behavior; a missing folder
+    # is created as before.
+    if entry_exists(destination) and not destination.is_dir():
+        raise ClipperError(
+            f"Output folder is not a usable folder: {destination.name or destination}"
+        )
+    destination = destination.resolve()
     destination.mkdir(parents=True, exist_ok=True)
 
     if export_preset is None:

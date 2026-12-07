@@ -569,6 +569,7 @@ def _run_update(argv: list[str]) -> int:
             check_for_update,
             download_installer,
             launch_installer,
+            verified_installer_digest,
         )
 
         release = check_for_update()
@@ -651,9 +652,21 @@ def _run_update(argv: list[str]) -> int:
         return 1
     print("\r  download complete; SHA-256 verified.          ")
     print(f"  {installer}")
+    # The detached helper gets the verified release and its digest, and the
+    # helper re-hashes the file immediately before running it. Without this the
+    # CLI launch would be an unbound no-digest handoff.
+    digest = verified_installer_digest(installer) or ""
+    if not digest:
+        print(
+            "The downloaded installer has no verified digest for this session; "
+            "refusing to run it.",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"  SHA-256: {digest}")
     try:
         relaunch = bool(getattr(sys, "frozen", False))
-        launch_installer(installer, relaunch=relaunch)
+        launch_installer(installer, relaunch=relaunch, release=release)
     except UpdateError as exc:
         print(f"Could not start the installer: {exc}", file=sys.stderr)
         return 1

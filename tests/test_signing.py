@@ -101,6 +101,11 @@ def _release(payload: bytes, *, signed: bool) -> update.ReleaseInfo:
 
 def _setup(monkeypatch, payload: bytes, signature: bytes | None) -> None:
     sums = f"{hashlib.sha256(payload).hexdigest()}  ClipperSetup-9.9.9.exe\n"
+    # These tests cover signature and publisher policy, not canonical lookup:
+    # the pinned-API record is the one the test already supplies.
+    monkeypatch.setattr(
+        update, "trusted_release", lambda release, timeout=10.0: release
+    )
     monkeypatch.setattr(update, "_fetch_text", lambda *a, **k: sums)
     monkeypatch.setattr(
         update,

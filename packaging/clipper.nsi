@@ -56,10 +56,14 @@ VIAddVersionKey "LegalCopyright" "MIT licensed"
 ; $OldInstallDir/$OldInstallExe identify a previous Clipper install that may
 ; have processes to close. $OwnedInstallDir records whether $INSTDIR is really
 ; a Clipper folder, so clean-up never touches a broadly user-chosen directory.
+; $InstallTargetState is "owned" (a proven Clipper folder), "absent" (nothing
+; there yet, or an empty folder) or "unsafe" (an existing non-empty folder that
+; Clipper cannot prove it owns). Only "owned" and "absent" may be written to.
 Var OldInstallDir
 Var OldInstallExe
 Var OwnedInstallDir
 Var CloseResult
+Var InstallTargetState
 
 ; A directory counts as Clipper's only when its ownership is proven. Nothing
 ; here treats a bare "Clipper.exe" file name as proof: a user may have chosen
@@ -101,12 +105,17 @@ ${PREFIX}_regdone:
 ; $R9 = number of distinct Clipper-only markers inside $INSTDIR. These file
 ; names ship with Clipper and not with unrelated applications, so they are
 ; meaningful ownership evidence when no registry entry survives.
+; $R6 is set to "1" when the PyInstaller bundle marker is present. Notice files
+; alone are weak evidence (two files with common names), so callers also require
+; this bundle marker before treating a folder as a legacy Clipper install.
 !macro CountClipperMarkers PREFIX
   StrCpy $R9 "0"
+  StrCpy $R6 "0"
   IfFileExists "$INSTDIR\_internal\clipper\assets\game_titles.json" 0 +2
     IntOp $R9 $R9 + 1
-  IfFileExists "$INSTDIR\_internal\clipper\__init__.py" 0 +2
+  IfFileExists "$INSTDIR\_internal\clipper\__init__.py" 0 +3
     IntOp $R9 $R9 + 1
+    StrCpy $R6 "1"
   IfFileExists "$INSTDIR\COPYING.GPLv3.txt" 0 +2
     IntOp $R9 $R9 + 1
   IfFileExists "$INSTDIR\FFMPEG_NOTICE.txt" 0 +2
@@ -114,6 +123,231 @@ ${PREFIX}_regdone:
   IfFileExists "$INSTDIR\close_clipper.ps1" 0 +2
     IntOp $R9 $R9 + 1
 !macroend
+
+; $R4 = "1" when $INSTDIR exists and already holds anything other than "." and
+; "..", else "0". IfFileExists "$dir\*.*" is true even for an empty folder and
+; FindFirst returns "." for both empty and missing folders, so neither is an
+; emptiness test on its own: pair the FindFirst result with an existence check.
+!macro FolderHasEntries PREFIX
+  StrCpy $R4 "0"
+  IfFileExists "$INSTDIR\." ${PREFIX}_scan ${PREFIX}_done
+${PREFIX}_scan:
+  FindFirst $R5 $R6 "$INSTDIR\*.*"
+${PREFIX}_loop:
+  StrCmp $R6 "" ${PREFIX}_end
+  StrCmp $R6 "." ${PREFIX}_next
+  StrCmp $R6 ".." ${PREFIX}_next
+  StrCpy $R4 "1"
+  Goto ${PREFIX}_end
+${PREFIX}_next:
+  FindNext $R5 $R6
+  Goto ${PREFIX}_loop
+${PREFIX}_end:
+  FindClose $R5
+${PREFIX}_done:
+!macroend
+
+; Sets $R3 to "1" when the given path exists and is a reparse point
+; (junction/symlink), else "0". RMDir /r follows a junction and deletes the
+; linked folder's contents (verified with NSIS 3.11), so no recursive removal may
+; ever be applied to a link or to a tree containing one.
+!macro TestReparsePoint PATH PREFIX
+  StrCpy $R3 "0"
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}")i.R0'
+  IntCmp $R0 -1 ${PREFIX}_done ${PREFIX}_check ${PREFIX}_check
+${PREFIX}_check:
+  IntOp $R0 $R0 & 0x400
+  IntCmp $R0 0 ${PREFIX}_done
+  StrCpy $R3 "1"
+${PREFIX}_done:
+!macroend
+
+; Sets $R3 to "1" when the path exists and is a real directory (not a file).
+!macro TestIsDirectory PATH PREFIX
+  StrCpy $R3 "0"
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}")i.R0'
+  IntCmp $R0 -1 ${PREFIX}_done ${PREFIX}_check ${PREFIX}_check
+${PREFIX}_check:
+  IntOp $R0 $R0 & 0x10
+  IntCmp $R0 0 ${PREFIX}_done
+  StrCpy $R3 "1"
+${PREFIX}_done:
+!macroend
+
+; $R3 = "1" when the install root or any payload-managed subfolder is a reparse
+; point, else "0". Covers the owned branch, where a redirected root would send
+; both extraction and clean-up into an unrelated folder.
+!macro TestManagedLinks PREFIX
+  !insertmacro TestReparsePoint "$INSTDIR" ${PREFIX}root
+  StrCmp $R3 "1" ${PREFIX}_done
+  !insertmacro TestReparsePoint "$INSTDIR\_internal" ${PREFIX}a
+  StrCmp $R3 "1" ${PREFIX}_done
+  !insertmacro TestReparsePoint "$INSTDIR\bin" ${PREFIX}b
+  StrCmp $R3 "1" ${PREFIX}_done
+  !insertmacro TestReparsePoint "$INSTDIR\licenses" ${PREFIX}c
+${PREFIX}_done:
+!macroend
+
+; Removes the small, name-stable parts of the payload without recursing, so a
+; file a user put in bin/ or licenses/ survives an upgrade and an uninstall.
+; Both folders are then removed only if they are now empty (RMDir is not
+; recursive).
+;
+; _internal is a PyInstaller bundle whose file list changes every release, so it
+; cannot be cleaned file-by-file. It is instead removed by DeleteTreeSafe, which
+; unlinks any nested junction/symlink rather than recursing through it: a
+; plain RMDir /r there would delete the contents of whatever folder a link
+; pointed at (verified with NSIS 3.11).
+;
+; Known limit: a non-Clipper file a user placed *inside* _internal is removed
+; with the bundle. There is no per-release ownership manifest to separate them,
+; so _internal is treated as payload. Unrelated files at the install root and in
+; bin/ and licenses/ are preserved.
+!macro CleanManagedSubdirs PREFIX CLEANUP_CALL
+  Delete "$INSTDIR\bin\ffmpeg.exe"
+  Delete "$INSTDIR\bin\ffprobe.exe"
+  ; RMDir is non-recursive: it only succeeds when the folder is now empty, so a
+  ; file or link a user left inside bin/ keeps both it and the folder intact.
+  RMDir "$INSTDIR\bin"
+  Delete "$INSTDIR\licenses\Apache-2.0.txt"
+  Delete "$INSTDIR\licenses\BSD-3-Clause.txt"
+  Delete "$INSTDIR\licenses\CC-BY-SA-4.0.txt"
+  Delete "$INSTDIR\licenses\LGPL-3.0.txt"
+  Delete "$INSTDIR\licenses\MIT.txt"
+  Delete "$INSTDIR\licenses\MPL-2.0.txt"
+  RMDir "$INSTDIR\licenses"
+  ; A *_internal* that is itself a link is unlinked by DeleteTreeSafe's own
+  ; reparse check at its root, so no separate pre-check is needed here.
+  Push "$INSTDIR\_internal"
+  ${CLEANUP_CALL}
+!macroend
+
+; Recursively removes the folder whose path is pushed on the stack, refusing to
+; follow reparse points: a link is unlinked with RMDir (no /r) and its target is
+; left untouched. Children are enumerated completely before any deletion,
+; because deleting during FindNext is undefined.
+;
+; Stack contract (verified with NSIS 3.11): the caller Push'es the path; this
+; function Exch'es it once on entry and once on exit. The argument slot is never
+; popped, and every register pushed in between is popped before returning.
+;
+; Two copies exist because an uninstall section may only Call un.* functions;
+; the shared body macro keeps them from drifting apart.
+!macro DeleteTreeSafeBody FUNC
+  Exch $R5
+  Push $R6
+  Push $R7
+  Push $R8
+  ; The root must be checked before any enumeration: FindFirst through a link
+  ; would list the target folder's children and delete them.
+  System::Call 'kernel32::GetFileAttributesW(w "$R5")i.R8'
+  IntCmp $R8 -1 dts_root_gone dts_root_exam dts_root_exam
+dts_root_exam:
+  IntOp $R8 $R8 & 0x400
+  IntCmp $R8 0 dts_root_real dts_root_link dts_root_link
+dts_root_link:
+  ; Unlink the link itself. Its target is not ours to touch.
+  RMDir "$R5"
+  Goto dts_root_gone
+dts_root_real:
+  Push "@@DTS_END@@"
+  FindFirst $R6 $R7 "$R5\*.*"
+dts_collect:
+  StrCmp $R7 "" dts_collected
+  StrCmp $R7 "." dts_next
+  StrCmp $R7 ".." dts_next
+  Push $R7
+dts_next:
+  FindNext $R6 $R7
+  Goto dts_collect
+dts_collected:
+  FindClose $R6
+dts_take:
+  Pop $R7
+  StrCmp $R7 "@@DTS_END@@" dts_done
+  System::Call 'kernel32::GetFileAttributesW(w "$R5\$R7")i.R8'
+  IntCmp $R8 -1 dts_take dts_exam dts_exam
+dts_exam:
+  IntOp $R8 $R8 & 0x400
+  IntCmp $R8 0 dts_notlink dts_unlink dts_unlink
+dts_unlink:
+  RMDir "$R5\$R7"
+  Goto dts_take
+dts_notlink:
+  System::Call 'kernel32::GetFileAttributesW(w "$R5\$R7")i.R8'
+  IntOp $R8 $R8 & 0x10
+  IntCmp $R8 0 dts_file dts_dir dts_dir
+dts_file:
+  Delete "$R5\$R7"
+  Goto dts_take
+dts_dir:
+  Push "$R5\$R7"
+  Call ${FUNC}
+  Goto dts_take
+dts_done:
+  RMDir "$R5"
+dts_root_gone:
+  Pop $R8
+  Pop $R7
+  Pop $R6
+  Exch $R5
+!macroend
+
+Function DeleteTreeSafe
+  !insertmacro DeleteTreeSafeBody DeleteTreeSafe
+FunctionEnd
+
+Function un.DeleteTreeSafe
+  !insertmacro DeleteTreeSafeBody un.DeleteTreeSafe
+FunctionEnd
+
+; Sets $InstallTargetState by combining ownership proof with the folder's
+; contents. This is the gate that stops Setup writing payload into, and later
+; recursively deleting, an unrelated non-empty folder that happens to be the
+; install target (for example an explicit /D path, or a folder a user picked).
+;
+; Runs before SetOutPath/File and before any registry write, so a refused target
+; is left byte-for-byte untouched.
+;
+; States:
+;   owned   a proven Clipper folder: upgrade in place
+;   absent  nothing at that path yet, or an empty folder: fresh install
+;   unsafe  a path Clipper cannot safely install into (existing non-empty folder
+;           it does not own, a regular file, or a reparse point anywhere in the
+;           payload layout)
+Function CheckInstallTarget
+  StrCpy $InstallTargetState "unsafe"
+  ; A reparse point is refused in both branches. On an owned root a link would
+  ; send extraction and the clean-up walk into an unrelated folder; on an
+  ; unowned root it would do the same while also escaping ownership proof.
+  !insertmacro TestManagedLinks chklinks
+  StrCmp $R3 "1" chk_done
+  ; An existing Clipper registry/marker proof is the only thing that makes a
+  ; populated folder writable.
+  StrCmp $OwnedInstallDir "1" chk_owned
+  !insertmacro TestIsDirectory "$INSTDIR" chkisdir
+  StrCmp $R3 "1" chk_is_dir
+  ; Not a directory: either nothing is there (safe) or a file is in the way.
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR")i.R0'
+  IntCmp $R0 -1 chk_absent chk_done chk_done
+chk_is_dir:
+  ; An unowned folder is only safe while empty.
+  !insertmacro FolderHasEntries chkempty
+  StrCmp $R4 "1" chk_done
+chk_absent:
+  StrCpy $InstallTargetState "absent"
+  Goto chk_done
+chk_owned:
+  !insertmacro FolderHasEntries chkowned
+  ; An owned folder with content is a normal upgrade. An owned but empty folder
+  ; (payload already gone) is treated as a fresh install.
+  StrCmp $R4 "1" chk_owned_ok
+  StrCpy $InstallTargetState "absent"
+  Goto chk_done
+chk_owned_ok:
+  StrCpy $InstallTargetState "owned"
+chk_done:
+FunctionEnd
 
 Function .onInit
   ; Prefer the Add/Remove Programs location when it is real: the primary key
@@ -143,9 +377,11 @@ Function ResolveOldInstall
   StrCpy $OwnedInstallDir "1"
   Return
 resolve_markers:
-  ; No usable registry entry (legacy layout or cleaned keys). Require several
-  ; Clipper markers and the executable; a lone Clipper.exe is not ownership.
+  ; No usable registry entry (legacy layout or cleaned keys). Require the
+  ; PyInstaller bundle marker, several Clipper markers and the executable; a
+  ; lone Clipper.exe, or a couple of common notice file names, is not ownership.
   !insertmacro CountClipperMarkers resolve
+  StrCmp $R6 "1" 0 resolve_done
   IntCmp $R9 2 resolve_proven resolve_done resolve_proven
 resolve_proven:
   IfFileExists "$INSTDIR\Clipper.exe" 0 resolve_done
@@ -194,6 +430,12 @@ FunctionEnd
 Section "Clipper" SecMain
   SetShellVarContext current
   Call ResolveOldInstall
+  ; Refuse an existing non-empty folder that Clipper cannot prove it owns. This
+  ; is checked before the close helper and before any write, so pointing Setup
+  ; at an unrelated folder (for example with /D) changes nothing there. The
+  ; folder is never marked owned and later recursed into.
+  Call CheckInstallTarget
+  StrCmp $InstallTargetState "unsafe" target_refused
   Call CloseClipper
   StrCmp $CloseResult "0" close_ok
   ; Abort before touching files or registry entries: an upgrade over a running
@@ -203,13 +445,18 @@ Section "Clipper" SecMain
   IfSilent +2
   MessageBox MB_OK|MB_ICONSTOP "Clipper is still running and could not be closed automatically. Close Clipper, then run Setup again. No files were changed." /SD IDOK
   Abort
+target_refused:
+  DetailPrint "Setup stopped: $INSTDIR is not a confirmed Clipper installation and is not empty."
+  SetErrorLevel 3
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "$INSTDIR already contains other files, and it is not a confirmed Clipper installation. Setup did not change anything there. Choose an empty folder or uninstall the other software first." /SD IDOK
+  Abort
 close_ok:
   SetOutPath "$INSTDIR"
 
-  ; Remove only known Clipper-owned files/directories, and only when this is
-  ; an existing Clipper install. Never wipe a user-chosen install directory
-  ; recursively.
-  StrCmp $OwnedInstallDir "1" 0 cleanup_done
+  ; Remove only known Clipper-owned payload, and only when this is an existing
+  ; Clipper install. Never wipe a user-chosen install directory recursively.
+  StrCmp $InstallTargetState "owned" 0 cleanup_done
   Delete "$INSTDIR\Clipper.exe"
   Delete "$INSTDIR\Uninstall.exe"
   Delete "$INSTDIR\LICENSE"
@@ -219,9 +466,10 @@ close_ok:
   Delete "$INSTDIR\FFMPEG_NOTICE.txt"
   Delete "$INSTDIR\COPYING.GPLv3.txt"
   Delete "$INSTDIR\close_clipper.ps1"
-  RMDir /r "$INSTDIR\_internal"
-  RMDir /r "$INSTDIR\bin"
-  RMDir /r "$INSTDIR\licenses"
+  ; Managed subfolders were verified as real folders (not links) above. Cleaning
+  ; known payload paths instead of removing the folders preserves unrelated
+  ; files a user may have put beside the app.
+  !insertmacro CleanManagedSubdirs install "Call DeleteTreeSafe"
 
 cleanup_done:
   File /r "desktop-dist\Clipper\*.*"
@@ -279,10 +527,12 @@ Function un.VerifyOwnedInstallDir
   StrCpy $0 "1"
   Return
 un_verify_markers:
-  ; Legacy/no-registry install: require the executable plus several Clipper
-  ; markers, so an unrelated Clipper.exe in a user-chosen folder is refused.
+  ; Legacy/no-registry install: require the executable, the PyInstaller bundle
+  ; marker and several Clipper markers, so an unrelated Clipper.exe in a
+  ; user-chosen folder - or a folder sharing only notice file names - is refused.
   IfFileExists "$INSTDIR\Clipper.exe" 0 un_verify_done
   !insertmacro CountClipperMarkers unverify
+  StrCmp $R6 "1" 0 un_verify_done
   IntCmp $R9 2 un_verify_ok un_verify_done un_verify_ok
 un_verify_ok:
   StrCpy $0 "1"
@@ -349,8 +599,9 @@ un_close_ok:
   Delete "$INSTDIR\FFMPEG_NOTICE.txt"
   Delete "$INSTDIR\COPYING.GPLv3.txt"
   Delete "$INSTDIR\close_clipper.ps1"
-  RMDir /r "$INSTDIR\_internal"
-  RMDir /r "$INSTDIR\bin"
-  RMDir /r "$INSTDIR\licenses"
+  ; Same payload-scoped removal as the installer: known files are deleted, a
+  ; file added by the user beside them stays, and a reparse point is unlinked
+  ; instead of being walked into. The folder itself is only removed when empty.
+  !insertmacro CleanManagedSubdirs uninstall "Call un.DeleteTreeSafe"
   RMDir "$INSTDIR"
 SectionEnd

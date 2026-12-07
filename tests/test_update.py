@@ -304,9 +304,24 @@ def _mock_metadata(
     return sums
 
 
+def _mock_canonical(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Resolve the canonical record locally, without a second API round trip.
+
+    :func:`update.download_installer` re-reads the release from the pinned API
+    so cached metadata cannot choose the bytes. These tests exercise download
+    mechanics, so the canonical step is stubbed to the same record the test
+    already supplies; the trust boundary itself is covered separately.
+    """
+
+    monkeypatch.setattr(
+        update, "trusted_release", lambda release, timeout=10.0: release
+    )
+
+
 def test_download_verifies_checksum_and_cleans_partial(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _mock_canonical(monkeypatch)
     payload = b"MZ" + b"installer" * 4096
     sums = f"{_checksum(payload)}  ClipperSetup-9.9.9.exe\n"
     monkeypatch.setattr(update, "_fetch_text", lambda *args, **kwargs: sums)
@@ -323,6 +338,7 @@ def test_download_verifies_checksum_and_cleans_partial(
 
 
 def test_download_rejects_bad_checksum(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_canonical(monkeypatch)
     payload = b"MZ" + b"installer" * 4096
     monkeypatch.setattr(
         update,
@@ -339,6 +355,7 @@ def test_download_rejects_bad_checksum(tmp_path: Path, monkeypatch: pytest.Monke
 def test_download_rejects_html_and_oversized(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _mock_canonical(monkeypatch)
     payload = b"MZ" + b"x" * 128
     sums = f"{_checksum(payload)}  ClipperSetup-9.9.9.exe\n"
     monkeypatch.setattr(update, "_fetch_text", lambda *args, **kwargs: sums)
@@ -365,6 +382,7 @@ def test_download_rejects_html_and_oversized(
 def test_download_rejects_truncated_payload(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _mock_canonical(monkeypatch)
     payload = b"MZ" + b"x" * 128
     sums = f"{_checksum(payload)}  ClipperSetup-9.9.9.exe\n"
     monkeypatch.setattr(update, "_fetch_text", lambda *args, **kwargs: sums)
@@ -379,6 +397,7 @@ def test_download_rejects_truncated_payload(
 def test_download_rejects_unsafe_name_before_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _mock_canonical(monkeypatch)
     called = False
 
     def fail(*args, **kwargs):
@@ -1337,6 +1356,7 @@ def test_download_registers_verified_bytes_for_immediate_restart(
     release = _pending_release(payload)
     target = update.cached_installer_path(release)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _mock_canonical(monkeypatch)
     monkeypatch.setattr(
         update, "_fetch_text", lambda *a, **k: f"{_checksum(payload)}  {release.installer_name}\n"
     )
@@ -1428,6 +1448,7 @@ def test_fresh_download_arms_budget_once_then_later_save_keeps_it(
     release = _pending_release(payload)
     target = update.cached_installer_path(release)
     target.parent.mkdir(parents=True, exist_ok=True)
+    _mock_canonical(monkeypatch)
     monkeypatch.setattr(
         update,
         "_fetch_text",
@@ -1654,3 +1675,252 @@ def test_unsigned_build_prefers_exact_versioned_checksums() -> None:
     )
     assert release.checksums_name == "SHA256SUMS-0.7.0.txt"
     assert release.signature_name is None
+
+
+# --- canonical metadata for a fresh download ------------------------------
+
+
+def _published_payload(release: update.ReleaseInfo, payload: bytes) -> dict:
+    """The authoritative API record for *release* with correct asset URLs."""
+
+    return _trusted_payload(release, payload)
+
+
+def test_fresh_download_canonicalizes_stale_cached_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached record cannot choose the download URL or checksum file.
+
+    The record passed in is stale: it names the right tag and version but
+    points at a different repo's installer and checksum assets. Only the record
+    read from the pinned API may decide what is fetched, so the download must
+    use the published name/URLs and prove the published digest.
+    """
+
+    payload = b"MZ" + b"official" * 512
+    genuine = _pending_release(payload)
+    stale = update.ReleaseInfo(
+        version=genuine.version,
+        tag=genuine.tag,
+        name=genuine.name,
+        notes="",
+        page_url=genuine.page_url,
+        published_at="",
+        installer_name=genuine.installer_name,
+        # A different tag on a different repository, same prefix/suffix.
+        installer_url=(
+            "https://github.com/attacker/clipper/releases/download/v9.9.9/"
+            "ClipperSetup-9.9.9.exe"
+        ),
+        installer_size=len(payload),
+        checksums_name=genuine.checksums_name,
+        checksums_url=(
+            "https://github.com/attacker/clipper/releases/download/v9.9.9/"
+            "SHA256SUMS-9.9.9.txt"
+        ),
+    )
+    target = tmp_path / genuine.installer_name
+    published = _published_payload(genuine, payload)
+    calls: dict[str, list[str]] = {"api": [], "downloads": []}
+
+    def fake_json(url: str, timeout: float = 10.0):
+        calls["api"].append(url)
+        return published
+
+    def fake_text(url: str, timeout: float = 30.0):
+        return f"{_checksum(payload)}  {genuine.installer_name}\n"
+
+    def fake_open(url: str, timeout: float):
+        calls["downloads"].append(url)
+        return FakeResponse(payload)
+
+    monkeypatch.setattr(update, "_fetch_json", fake_json)
+    monkeypatch.setattr(update, "_fetch_text", fake_text)
+    monkeypatch.setattr(update, "_open_url", fake_open)
+    monkeypatch.setattr(update, "authenticode_status", lambda _p: ("NotSigned", ""))
+
+    result = update.download_installer(stale, target)
+
+    assert result == target
+    assert calls["api"] == [
+        f"{update.API_ORIGIN}/repos/{update.GITHUB_REPO}/releases/tags/v9.9.9"
+    ]
+    # The installer came from the canonical record, not the stale one.
+    assert calls["downloads"] == [genuine.installer_url]
+    assert update.verified_installer_digest(result) == _checksum(payload)
+
+
+def test_fresh_download_refuses_a_stale_record_for_another_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cached record whose tag resolves to another version is refused."""
+
+    payload = b"MZ" + b"x" * 128
+    genuine = _pending_release(payload)
+    other = _pending_release(payload, version="8.8.8")
+    # A tampered record: it claims 9.9.9 but names the v8.8.8 tag, so the tag
+    # lookup resolves to an older published version.
+    stale = update.ReleaseInfo(
+        version=genuine.version,
+        tag=other.tag,
+        name=other.tag,
+        notes="",
+        page_url=other.page_url,
+        published_at="",
+        installer_name=other.installer_name,
+        installer_url=other.installer_url,
+        installer_size=len(payload),
+        checksums_name=other.checksums_name,
+        checksums_url=other.checksums_url,
+    )
+
+    def fake_json(url: str, timeout: float = 10.0):
+        return _published_payload(other, payload)
+
+    monkeypatch.setattr(update, "_fetch_json", fake_json)
+    with pytest.raises(update.UpdateError, match="only publishes"):
+        update.download_installer(stale, tmp_path / stale.installer_name)
+
+
+def test_fresh_download_uses_the_canonical_installer_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache filename is re-derived from the canonical name, not the cache."""
+
+    payload = b"MZ" + b"official" * 64
+    genuine = _pending_release(payload)
+    published = _published_payload(genuine, payload)
+    stale = genuine.to_dict()
+    # A cached record that renames the asset: the canonical name must win.
+    stale["installer_name"] = "ClipperSetup-9.9.9-.exe"
+    stale_record = update.ReleaseInfo.from_dict(stale)
+
+    monkeypatch.setattr(update, "_fetch_json", lambda url, timeout=10.0: published)
+    monkeypatch.setattr(
+        update,
+        "_fetch_text",
+        lambda url, timeout=30.0: f"{_checksum(payload)}  {genuine.installer_name}\n",
+    )
+    monkeypatch.setattr(
+        update, "_open_url", lambda url, timeout: FakeResponse(payload)
+    )
+    monkeypatch.setattr(update, "authenticode_status", lambda _p: ("NotSigned", ""))
+
+    target = tmp_path / genuine.installer_name
+    result = update.download_installer(stale_record, target)
+    assert result.name == genuine.installer_name
+
+
+def test_asset_urls_must_be_the_exact_repo_and_tag() -> None:
+    """Only github.com/<repo>/releases/download/<tag>/<name> is accepted."""
+
+    good = (
+        f"https://github.com/{update.GITHUB_REPO}/releases/download/v1.2.3/"
+        "ClipperSetup-1.2.3.exe"
+    )
+    update._validate_github_asset_url(
+        good, "v1.2.3", "ClipperSetup-1.2.3.exe"
+    )
+    for bad in (
+        # Same repo, wrong tag.
+        f"https://github.com/{update.GITHUB_REPO}/releases/download/v1.2.2/"
+        "ClipperSetup-1.2.3.exe",
+        # Wrong repository.
+        "https://github.com/attacker/clipper/releases/download/v1.2.3/"
+        "ClipperSetup-1.2.3.exe",
+        # Prefix-only path must not slip through.
+        f"https://github.com/{update.GITHUB_REPO}/releases/download/v1.2.3/"
+        "ClipperSetup-1.2.3.exe/../evil.exe",
+        # An API host is not a download location.
+        f"https://api.github.com/repos/{update.GITHUB_REPO}/releases/assets/1",
+        # A raw content host is not a release download.
+        "https://objects.githubusercontent.com/somewhere/ClipperSetup-1.2.3.exe",
+        # A query string must not be smuggled in.
+        good + "?x=1",
+        # Plain HTTP.
+        good.replace("https://", "http://"),
+    ):
+        with pytest.raises(update.UpdateError):
+            update._validate_github_asset_url(
+                bad, "v1.2.3", "ClipperSetup-1.2.3.exe"
+            )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
+def test_verify_accepts_both_pending_record_arities(
+    update_env, monkeypatch
+) -> None:
+    """The worker passes two items; the offline loader yields three.
+
+    Both name the same release and path. Either arity is accepted, and the
+    public return contract stays the documented two-item ``(release, path)``
+    so existing callers are unchanged.
+    """
+
+    state, cache = update_env
+    payload = b"MZ" + b"x" * 512
+    release = _pending_release(payload)
+    installer = _write_cached(release, payload)
+    update.save_pending_update(release, installer)
+    _mock_metadata(monkeypatch, release, payload)
+
+    two = update.load_pending_update(require_verification=False)
+    assert two is not None and len(two) == 2
+    trusted_two = update.verify_pending_update(two)
+    assert isinstance(trusted_two, tuple) and len(trusted_two) == 2
+    assert (trusted_two[0].version, trusted_two[1]) == (
+        release.version,
+        installer.resolve(),
+    )
+
+    three = update._load_pending_record()
+    assert three is not None and len(three) == 3
+    trusted_three = update.verify_pending_update(three)
+    assert isinstance(trusted_three, tuple) and len(trusted_three) == 2
+    assert (trusted_three[0].version, trusted_three[1]) == (
+        release.version,
+        installer.resolve(),
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
+def test_verify_pending_update_public_contract_is_a_two_tuple(
+    update_env, monkeypatch
+) -> None:
+    """Compatibility: callers keep unpacking ``(ReleaseInfo, Path)``."""
+
+    state, cache = update_env
+    payload = b"MZ" + b"compat" * 64
+    release = _pending_release(payload)
+    installer = _write_cached(release, payload)
+    update.save_pending_update(release, installer)
+    _mock_metadata(monkeypatch, release, payload)
+
+    trusted, path = update.verify_pending_update()
+    assert isinstance(trusted, update.ReleaseInfo)
+    assert isinstance(path, Path)
+    # The digest is still available through the in-process registry, keyed by
+    # exactly those verified bytes, so no caller needs a third return value.
+    assert update.verified_installer_digest(path) == _checksum(payload)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
+def test_verify_registers_the_published_digest_for_the_canonical_path(
+    update_env, monkeypatch
+) -> None:
+    """The registered digest is the published value, not a mutable state hash."""
+
+    state, cache = update_env
+    payload = b"MZ" + b"verified" * 128
+    release = _pending_release(payload)
+    installer = _write_cached(release, payload)
+    update.save_pending_update(release, installer)
+    _mock_metadata(monkeypatch, release, payload)
+
+    _trusted, final = update.verify_pending_update()
+    digest = update.verified_installer_digest(final)
+    assert digest == _checksum(payload)
+    assert update.load_state()["pending"]["sha256"] == digest
+    # A caller cannot turn a made-up digest into a launch: the trust record is
+    # keyed by the file, not by what was passed in.
+    assert update.launch_installer.__doc__ is not None

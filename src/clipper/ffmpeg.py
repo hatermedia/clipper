@@ -57,6 +57,36 @@ def _temp_sibling(path: Path) -> Path:
     return path.with_name(f".{path.stem}.{os.urandom(8).hex()}.part{path.suffix}")
 
 
+def entry_exists(path: Path | str) -> bool:
+    """True when any directory entry occupies *path*, dangling links included.
+
+    ``Path.exists`` follows the final component, so a dangling symlink or a
+    directory junction whose target is missing reads as free even though
+    publishing there is guaranteed to fail (or to resolve somewhere else).
+    Allocation decisions must ask whether the *name* is taken, not whether it
+    currently opens.
+    """
+
+    return os.path.lexists(os.fspath(path))
+
+
+def output_entry(path: Path | str) -> Path:
+    """Canonicalize *path*'s parent and keep its basename as a new entry.
+
+    Only the destination folder is trusted. Resolving the whole path would
+    follow a pre-existing final symlink/junction to a different directory, and
+    the later ``mkdir``/publish would then run there instead of inside the
+    folder the caller validated. The final component is always treated as a
+    name about to be claimed, never as a path to re-resolve.
+    """
+
+    candidate = Path(path).expanduser()
+    if not candidate.name or candidate.name in {".", ".."}:
+        # A drive root, ``/`` or dot path has no entry to claim; it is a folder.
+        return candidate.resolve()
+    return candidate.parent.resolve() / candidate.name
+
+
 def _terminate_owned(proc: subprocess.Popen, grace: float = 2.0) -> None:
     """Terminate one child we spawned, escalating to kill; never use a raw PID."""
 
@@ -257,7 +287,7 @@ def publish_unique(
     filename search bound.
     """
 
-    base = Path(final)
+    base = output_entry(final)
     last_error: OSError | None = None
     for index in range(1, max(2, int(limit))):
         candidate = (
@@ -286,7 +316,7 @@ def private_output_path(final: Path | str) -> Path:
     any other job's output. Callers publish it with :func:`atomic_publish`.
     """
 
-    out = Path(final)
+    out = output_entry(final)
     out.parent.mkdir(parents=True, exist_ok=True)
     return _temp_sibling(out)
 
@@ -325,11 +355,22 @@ def atomic_publish(temp: Path | str, final: Path | str) -> Path:
     * POSIX: ``os.link`` is an atomic no-clobber publish. Filesystems that do
       not support hard links fall back to an exclusive create + copy, which is
       still no-clobber but not atomic.
+
+    The destination parent is canonicalized and the basename is kept as a new
+    entry (see :func:`output_entry`), so a dangling link or junction at the
+    final name can never redirect the publish outside the validated folder.
     """
 
     src = Path(temp)
-    dst = Path(final)
+    dst = output_entry(final)
     dst.parent.mkdir(parents=True, exist_ok=True)
+    # Check the name first: Windows refuses some occupied destinations (a
+    # dangling junction, a directory) with PermissionError/bare OSError rather
+    # than the documented FileExistsError, and callers must see one collision
+    # signal so they can move to the next ``_2`` name. The claim below is still
+    # the real no-clobber decision.
+    if entry_exists(dst):
+        raise FileExistsError(str(dst))
     if os.name == "nt":
         os.rename(src, dst)
         return dst
@@ -794,7 +835,9 @@ def render_clip(
 
     bins = _bins(bins)
     src = Path(input_path).expanduser().resolve()
-    out = Path(output_path).expanduser().resolve()
+    # Only the folder is re-resolved; the basename stays a name to claim. A
+    # dangling link at the final name must not redirect the render elsewhere.
+    out = output_entry(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     duration = max(0.05, clip.end - clip.start)
     resolved_encoder = resolve_encoder(encoder, bins)

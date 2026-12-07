@@ -4,7 +4,9 @@ The desktop build is installed per-user by an NSIS installer. Auto-update is
 deliberately small and auditable: ask GitHub for the latest release, download
 the installer over HTTPS, verify its SHA-256 against the release checksums,
 then hand the installer to a detached helper that waits for Clipper to exit,
-installs silently, and relaunches the app.
+installs silently, and relaunches the app. Downloading and verifying never
+installs on its own: the user clicks **Restart and install**, on this launch or
+a later one.
 
 No third-party update framework, no background service, no admin rights.
 """
@@ -917,8 +919,8 @@ def load_pending_update(
     :func:`download_installer`) has established a trusted digest for the
     current bytes in *this process*; pass ``require_verification=False`` to
     only inspect the cached record (the GUI should then call
-    :func:`verify_pending_update` on a worker thread before offering an
-    automatic install).
+    :func:`verify_pending_update` on a worker thread before offering the
+    install prompt).
     """
 
     loaded = _load_pending_record()
@@ -957,22 +959,27 @@ def _clear_pending_download() -> None:
 
 
 def _validate_github_asset_url(url: str, tag: str, name: str) -> None:
-    """Require a release asset to be served by GitHub for this repo and tag."""
+    """Require an asset to be this repository's exact download URL for *tag*.
+
+    GitHub serves every published release asset from one fixed path on
+    ``github.com``. Only that exact URL is accepted: API hosts and raw content
+    hosts are refused, and there is no prefix match, so a cached record cannot
+    point the updater at bytes the repository owner did not publish under this
+    tag.
+    """
 
     _validate_https_url(url)
     parsed = urllib.parse.urlparse(str(url))
     host = (parsed.hostname or "").lower()
-    if host == "github.com":
-        prefix = f"/{GITHUB_REPO}/releases/download/{tag}/"
-        path = urllib.parse.unquote(parsed.path)
-        if not path.startswith(prefix) or path[len(prefix) :] != name:
-            raise UpdateError(
-                "GitHub metadata pointed at an unexpected release asset path."
-            )
-        return
-    if host == "api.github.com" or host.endswith(".githubusercontent.com"):
-        return
-    raise UpdateError("Release assets must be served by GitHub.")
+    if host != "github.com" or parsed.params or parsed.query or parsed.fragment:
+        raise UpdateError(
+            "Release assets must be served by GitHub for this repository."
+        )
+    expected = f"/{GITHUB_REPO}/releases/download/{tag}/{name}"
+    if urllib.parse.unquote(parsed.path) != expected:
+        raise UpdateError(
+            "GitHub metadata pointed at an unexpected release asset path."
+        )
 
 
 def _require_bound_assets(release: ReleaseInfo) -> None:
@@ -989,6 +996,10 @@ def _require_bound_assets(release: ReleaseInfo) -> None:
         _validate_github_asset_url(
             release.signature_url or "", tag, release.signature_name or ""
         )
+
+
+# Releases in this process are only ever read from the fixed GitHub API origin.
+# Nothing from a cached record is used to build an API or asset URL.
 
 
 def fetch_release_by_tag(tag: str, timeout: float = 10.0) -> ReleaseInfo:
@@ -1018,6 +1029,26 @@ def fetch_release_by_tag(tag: str, timeout: float = 10.0) -> ReleaseInfo:
     release = _release_from_payload(payload)
     _require_bound_assets(release)
     return release
+
+
+def trusted_release(release: ReleaseInfo, timeout: float = 10.0) -> ReleaseInfo:
+    """Return the authoritative record for *release* before any download.
+
+    A :class:`ReleaseInfo` can come from a cached check result or from a caller,
+    so its asset URLs, names, and sizes are not independent proof. This resolves
+    the same tag from the pinned Clipper repository API and refuses unless that
+    published record names the same version. Every download then takes its
+    installer, checksums, and signature from the returned record, never from the
+    one supplied, so stale or tampered metadata cannot choose the bytes.
+    """
+
+    trusted = fetch_release_by_tag(release.tag or f"v{release.version}", timeout)
+    if parse_version(trusted.version) != parse_version(release.version):
+        raise UpdateError(
+            f"The update is for {release.version}, but GitHub only publishes "
+            f"Clipper {trusted.version} under {trusted.tag}."
+        )
+    return trusted
 
 
 def _adopt_verified_installer(
@@ -1056,17 +1087,29 @@ def _rewrite_pending_installer(
 
 
 def verify_pending_update(
-    pending: tuple[ReleaseInfo, Path] | None = None, *, timeout: float = 30.0
+    pending: tuple[ReleaseInfo, Path] | tuple[ReleaseInfo, Path, str] | None = None,
+    *,
+    timeout: float = 30.0,
 ) -> tuple[ReleaseInfo, Path]:
     """Re-verify a cached pending installer against trusted release metadata.
 
-    This is the only entry point allowed to authorize an automatic install. It
-    performs network I/O and must therefore run on a worker thread, never the
-    GUI thread. It looks the release up by tag on the fixed GitHub API origin
+    This is the only entry point allowed to authorize an install. It performs
+    network I/O and must therefore run on a worker thread, never the GUI
+    thread. It looks the release up by tag on the fixed GitHub API origin
     (never a URL from mutable state), takes the installer name from the trusted
     metadata, re-downloads the published/signed checksums, and compares their
     SHA-256 with the cached file. Unsigned releases are accepted only when this
     build does not enforce a release key, matching :func:`download_installer`.
+
+    *pending* is either the two-item tuple returned by
+    :func:`load_pending_update` or the three-item record from the offline
+    loader; both name the same release and path, so either arity is accepted.
+
+    The return value stays ``(release, canonical path)``. On success the
+    verified digest is registered in-process for exactly those bytes, so a
+    caller that wants it calls :func:`verified_installer_digest` on the
+    returned path instead of trusting a digest passed alongside the record.
+    :func:`launch_installer` still re-hashes the file itself.
 
     On success the installer is registered in-process (the on-disk hash alone
     is not treated as proof). Transient failures raise
@@ -1076,7 +1119,10 @@ def verify_pending_update(
     record = pending if pending is not None else _load_pending_record()
     if record is None:
         raise UpdateError("No pending update download was found.")
-    release, path, _current_digest = record
+    if len(record) == 2:
+        release, path = record  # type: ignore[misc]
+    else:
+        release, path, _current_digest = record  # type: ignore[misc]
     try:
         trusted = fetch_release_by_tag(release.tag or f"v{release.version}", timeout)
     except UpdateError as exc:
@@ -1410,8 +1456,15 @@ def download_installer(
     progress: DownloadProgress | None = None,
     timeout: float = 60.0,
 ) -> Path:
-    """Download and SHA-256 verify the release installer."""
+    """Download and SHA-256 verify the release installer.
 
+    The installer, checksums, and signature are all taken from the authoritative
+    record for this tag (see :func:`trusted_release`), so a cached or
+    caller-supplied :class:`ReleaseInfo` cannot redirect the download or supply
+    its own checksum file.
+    """
+
+    release = trusted_release(release, timeout)
     if not release.has_installer:
         raise UpdateError(
             "This release has no Windows installer. Download it from "
@@ -1946,15 +1999,17 @@ def launch_installer(
 ) -> Path:
     """Install silently after this process exits, then optionally relaunch.
 
-    Existing callers keep the original behaviour: the path must be a Clipper
-    download inside the update cache or a unique ``clipper-update-*`` temp
-    directory, and no digest is involved. A release-bound call (``release=``)
-    requires that *this process* already verified the file via
-    :func:`verify_pending_update` or :func:`download_installer`; the bytes are
-    re-hashed here, and again by the helper immediately before
-    ``Start-Process``. There is deliberately no parameter to supply a digest.
-    Each handoff is persisted as an attempt before the helper starts, and the
-    helper's durable result disarms further automatic retries.
+    Every call is a user-approved handoff: something asked to install, and this
+    never fires on its own at launch. Existing callers keep the original
+    behaviour: the path must be a Clipper download inside the update cache or a
+    unique ``clipper-update-*`` temp directory, and no digest is involved. A
+    release-bound call (``release=``) requires that *this process* already
+    verified the file via :func:`verify_pending_update` or
+    :func:`download_installer`; the bytes are re-hashed here, and again by the
+    helper immediately before ``Start-Process``. There is deliberately no
+    parameter to supply a digest. Each handoff is persisted as an attempt before
+    the helper starts, and the helper's durable result disarms further automatic
+    retries for the dormant ``automatic=True`` route.
 
     Returns the helper script path (useful for diagnostics and tests).
     """

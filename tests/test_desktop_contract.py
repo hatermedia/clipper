@@ -201,6 +201,89 @@ def test_failed_files_show_the_full_reason() -> None:
     assert "Scan failed for this file" in failure
 
 
+def test_live_scan_rows_show_evidence_before_clip_ids_exist(qapp) -> None:
+    """A row appended mid-scan must fill 'Why this clip?' right away.
+
+    Clip ids are minted when the finished scan is saved to the Library, so a
+    live row has no id while detection runs. The evidence tab looks up the
+    selected clip through the row, not through that id, or every selection
+    during a scan showed the empty placeholder.
+    """
+
+    import shutil
+
+    import clipper.desktop as desktop
+    from clipper.models import ClipWindow, FileAnalysis, MediaInfo
+
+    window = desktop.MainWindow(diagnostic=True)
+    folder = window._diagnostic_dir
+    try:
+        clip = ClipWindow(
+            start=10.0,
+            end=25.0,
+            peak=15.0,
+            score=0.82,
+            reason="AI round (HUD): VICTORY",
+            evidence={
+                "kind": "round",
+                "model": "lfm3-omni",
+                "confidence": 0.82,
+                "director": "VICTORY banner is visible",
+                "transcript": [
+                    {"start": 12.0, "text": "no way", "tags": "LAUGH"},
+                ],
+                "hud": [{"time": 14.0, "text": "VICTORY"}],
+            },
+        )
+        analysis = FileAnalysis(
+            path="C:/footage/match.mp4",
+            name="match.mp4",
+            info=MediaInfo(path="C:/footage/match.mp4", duration=120.0),
+            clips=[clip],
+            previews=[""],
+        )
+        # The live path: no summary yet, ids not assigned yet.
+        window._append_analysis(analysis)
+        current = window.tree.currentItem()
+        assert current is not None
+        assert current.data(0, desktop.ROLE_CLIP_ID) == ""
+        assert window.summary is None
+        assert window._clip_for_item(current) is clip
+        text = window.evidence.toPlainText()
+        assert "Select a clip to see the transcript" not in text
+        assert "AI round (HUD): VICTORY" in text
+        assert "VICTORY banner is visible" in text
+        assert "no way" in text
+        # No id yet, so a note could not be saved: the fields stay closed.
+        assert window.note_edit.isEnabled() is False
+        assert window.tags_edit.isEnabled() is False
+        # Selecting again keeps the panel populated.
+        window.tree.setCurrentItem(current)
+        assert "Select a clip" not in window.evidence.toPlainText()
+
+        # The finished scan mints ids; the same row now saves notes.
+        clip.id = "clip-1"
+        window.summary = desktop.AnalysisSummary(
+            files=[analysis], input_path="C:/footage", scan_id="scan-1"
+        )
+        window.library_scan_id = "scan-1"
+        window._show_preview(current)
+        assert window.note_edit.isEnabled() is True
+        assert window.tags_edit.isEnabled() is True
+        # A failure row and the empty state both close the fields again.
+        window._show_failure("AI director failed")
+        assert window.note_edit.isEnabled() is False
+        window._show_evidence(None)
+        assert window.note_edit.isEnabled() is False
+        assert window.tags_edit.isEnabled() is False
+    finally:
+        window._diagnostic_dir = None
+        window.close()
+        window.deleteLater()
+        if folder is not None:
+            shutil.rmtree(folder, ignore_errors=True)
+
+
 def test_failed_scans_are_not_marked_as_seen() -> None:
     source = inspect.getsource(MainWindow._on_queue_done)
     assert "and not analysis.error" in source
@@ -235,34 +318,41 @@ def test_ai_model_picker_only_lists_bundled_and_local_server_models() -> None:
     assert "SERVER_PREFIX" in source
 
 
-def test_startup_auto_applies_a_verified_pending_update() -> None:
+def test_startup_resume_verifies_but_never_auto_installs() -> None:
     source = inspect.getsource(MainWindow._resume_pending_update)
     # The GUI never reads or hashes the record; it only starts the worker.
     assert "load_pending_update" not in source
-    assert "_start_pending_verification(auto=True)" in source
+    assert "_start_pending_verification(user_initiated=False)" in source
+    assert "auto=True" not in source
     worker = inspect.getsource(PendingVerifyWorker)
     assert "load_pending_update(require_verification=False)" in worker
     assert "verify_pending_update" in worker
+    # A verification result is only ever a prompt; the worker never installs.
+    assert "launch_installer" not in worker
+    assert "_install_update" not in worker
 
 
-def test_startup_auto_apply_defers_when_busy() -> None:
-    source = inspect.getsource(MainWindow._can_auto_install)
-    assert "_busy()" in source
-    assert "_update_shutdown" in source
-    assert "_closing" in source
+def test_gui_install_always_requires_an_explicit_click() -> None:
     install = inspect.getsource(MainWindow._install_update)
-    assert "_can_auto_install()" in install
-    assert "_show_pending_manual" in install
+    # No ``auto`` parameter and no automatic branch: every install is a click.
+    assert "auto" not in install.split(":")[0]
+    assert "automatic=False" in install
+    assert "automatic=bool(" not in install
+    source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
+    assert "_can_auto_install" not in source
+    assert "_update_auto_launch" not in source
+    # Startup resume asks for a silent pass, never an install.
+    assert "_start_pending_verification(user_initiated=False)" in source
 
 
 def test_mid_session_download_still_requires_a_click() -> None:
     source = inspect.getsource(MainWindow._download_ready)
     assert '"Restart and install"' in source
-    assert "_update_auto_launch = False" in source
     # download_installer already registers freshness; a second new_download=True
     # here would reset the retry budget twice.
     assert "save_pending_update(release, path, verified=True)" in source
     assert "new_download=True" not in source
+    assert "_install_update(" not in source
     later = inspect.getsource(MainWindow._update_later)
     assert "save_pending_update" not in later
     assert "update_bar.hide()" in later
@@ -783,7 +873,6 @@ def _fake_window(monkeypatch, *, installed: bool, busy: bool = False):
     fake = SimpleNamespace(
         _diagnostic=False,
         _update_shutdown=False,
-        _update_auto_launch=False,
         _update_intent="",
         _view_release_only=False,
         _manual_update_check=False,
@@ -816,7 +905,6 @@ def _fake_window(monkeypatch, *, installed: bool, busy: bool = False):
     )
     # Bind only the window methods under test; they run unmodified.
     for name in (
-        "_can_auto_install",
         "_show_pending_source_notice",
         "_show_pending_manual",
         "_show_pending_unconfirmed",
@@ -855,45 +943,33 @@ def _pending_worker(monkeypatch, **kwargs):
     return desktop.PendingVerifyWorker(generation=0, token=0)
 
 
-def test_can_auto_install_works_with_a_real_qapplication(qapp, monkeypatch) -> None:
+def test_install_update_binds_the_release_and_never_auto_installs(
+    qapp, monkeypatch, tmp_path: Path
+) -> None:
     import clipper.desktop as desktop
 
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
-    # Real predicate with a real QApplication: this previously threw on
-    # QApplication.isActiveWindow() and silently disabled auto-apply.
+    calls.clear()
+    release = _release()
+    installer = tmp_path / release.installer_name
+    fake.update_release = release
+    fake.update_installer = installer
+    fake.update_digest = "a" * 64
     assert desktop.QApplication.instance() is qapp
-    assert MainWindow._can_auto_install(fake) is True
-    fake._update_shutdown = True
-    assert MainWindow._can_auto_install(fake) is False
-    fake._update_shutdown = False
-    fake._closing = True
-    assert MainWindow._can_auto_install(fake) is False
+    MainWindow._install_update(fake)
+    launches = [item for item in calls if item[0] == "launch"]
+    assert len(launches) == 1
+    assert launches[0][2]["release"] is release
+    assert launches[0][2]["automatic"] is False
+    assert fake._update_shutdown is True
 
 
-def test_can_auto_install_avoids_the_invalid_qapplication_predicate() -> None:
-    source = inspect.getsource(MainWindow._can_auto_install)
-    # Only the explanatory docstring may mention it; no call may remain.
+def test_install_update_has_no_automatic_variant() -> None:
+    signature = inspect.signature(MainWindow._install_update)
+    assert "auto" not in signature.parameters
+    source = inspect.getsource(MainWindow._install_update)
     assert ".isActiveWindow(" not in source
-    assert "app.isActiveWindow" not in source
-
-
-def test_main_window_instance_can_auto_install(qapp) -> None:
-    import shutil
-
-    import clipper.desktop as desktop
-
-    # A genuine MainWindow (diagnostic so it touches no real state) must not
-    # raise from the predicate.
-    window = desktop.MainWindow(diagnostic=True)
-    folder = window._diagnostic_dir
-    try:
-        assert MainWindow._can_auto_install(window) in (True, False)
-    finally:
-        window._diagnostic_dir = None
-        window.close()
-        window.deleteLater()
-        if folder is not None:
-            shutil.rmtree(folder, ignore_errors=True)
+    assert "automatic=False" in source
 
 
 def test_worker_reads_local_record_and_emits_canonical_trusted_tuple(
@@ -924,6 +1000,7 @@ def test_worker_reads_local_record_and_emits_canonical_trusted_tuple(
         "pending_update_status",
         lambda release, installer: _status(release, installer, automatic=True),
     )
+    # The digest is read from the in-process registry for the canonical path.
     monkeypatch.setattr(desktop, "verified_installer_digest", lambda path: "a" * 64)
 
     payload = _run_worker(desktop.PendingVerifyWorker(generation=4, token=9))[0]
@@ -934,10 +1011,11 @@ def test_worker_reads_local_record_and_emits_canonical_trusted_tuple(
     # Canonical trusted metadata/path, never the stale supplied ones.
     assert payload["release"] is trusted
     assert payload["installer"] == canonical
-    assert payload["automatic_allowed"] is True
+    assert payload["digest"] == "a" * 64
+    assert "automatic_allowed" not in payload
 
 
-def test_worker_exhausted_auto_budget_stays_verified_manual(
+def test_worker_reports_the_verified_digest_and_a_manual_path(
     monkeypatch, tmp_path: Path
 ) -> None:
     import clipper.desktop as desktop
@@ -951,7 +1029,7 @@ def test_worker_exhausted_auto_budget_stays_verified_manual(
         desktop, "verify_pending_update", lambda pending: (release, installer)
     )
     monkeypatch.setattr(desktop, "is_installed_build", lambda: True)
-    reason = "Automatic install did not complete; choose Restart and install."
+    reason = "A previous install attempt failed."
     monkeypatch.setattr(
         desktop,
         "pending_update_status",
@@ -962,11 +1040,42 @@ def test_worker_exhausted_auto_budget_stays_verified_manual(
     monkeypatch.setattr(desktop, "verified_installer_digest", lambda path: "b" * 64)
 
     payload = _run_worker(desktop.PendingVerifyWorker(generation=1, token=1))[0]
-    # Not "manual"/"definitive": success with automatic disarmed.
+    # Not "manual"/"definitive": success that only offers a click.
     assert payload["kind"] == "verified"
-    assert payload["automatic_allowed"] is False
     assert payload["manual_allowed"] is True
     assert payload["reason"] == reason
+    assert payload["digest"] == "b" * 64
+
+
+def test_worker_fails_closed_when_no_digest_is_registered(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """No in-process trust record means no launchable prompt, not a fake one."""
+
+    import clipper.desktop as desktop
+
+    release = _release()
+    installer = tmp_path / release.installer_name
+    monkeypatch.setattr(
+        desktop, "load_pending_update", lambda **kwargs: (release, installer)
+    )
+    monkeypatch.setattr(
+        desktop, "verify_pending_update", lambda pending: (release, installer)
+    )
+    monkeypatch.setattr(desktop, "is_installed_build", lambda: True)
+    monkeypatch.setattr(
+        desktop,
+        "pending_update_status",
+        lambda release, installer: _status(release, installer, automatic=True),
+    )
+    # Nothing was registered for these bytes: the digest read returns None.
+    monkeypatch.setattr(desktop, "verified_installer_digest", lambda path: None)
+
+    payload = _run_worker(desktop.PendingVerifyWorker(generation=1, token=1))[0]
+    assert payload["kind"] == "definitive"
+    assert payload["installer"] is None
+    assert payload["digest"] == ""
+    assert "could not be confirmed" in payload["message"]
 
 
 def test_worker_no_record_is_harmless(monkeypatch) -> None:
@@ -1027,7 +1136,7 @@ def test_worker_maps_transient_and_definitive_errors(monkeypatch) -> None:
 
 
 def _wire_startup(monkeypatch, tmp_path: Path, *, installed: bool, busy: bool,
-                  automatic: bool, reason: str = "", digest: str = "c" * 64):
+                  reason: str = "", digest: str = "c" * 64, manual: bool = True):
     """Patch updater I/O and run the real worker, then route its payload."""
 
     import clipper.desktop as desktop
@@ -1045,51 +1154,78 @@ def _wire_startup(monkeypatch, tmp_path: Path, *, installed: bool, busy: bool,
         desktop,
         "pending_update_status",
         lambda release, installer: _status(
-            release, installer, automatic=automatic, reason=reason
+            release, installer, automatic=False, reason=reason, manual=manual
         ),
     )
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=installed, busy=busy)
     tokens["digest"] = digest
     calls.clear()
     payloads = _run_worker(desktop.PendingVerifyWorker(generation=0, token=0))
-    fake._update_auto_launch = True  # a startup pass asks for automatic
     _deliver(fake, payloads)
     return fake, calls, state, release, canonical
 
 
-def test_startup_worker_verifies_then_auto_launches(
+def test_startup_worker_verifies_but_only_offers_the_install(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """A resumed update is verified and offered, never installed on launch."""
+
     fake, calls, state, release, canonical = _wire_startup(
-        monkeypatch, tmp_path, installed=True, busy=False, automatic=True
+        monkeypatch, tmp_path, installed=True, busy=False
     )
+    assert not any(item[0] == "launch" for item in calls)
+    assert fake.update_installer == canonical
+    assert fake._update_shutdown is False
+    assert "Restart and install" in state["action"]
+    clicks = dict(token=0)
+    # The explicit click is the only thing that starts the installer, and it is
+    # always a manual handoff.
+    fake._update_intent = "install"
+    MainWindow._update_action_clicked(fake)
     launches = [item for item in calls if item[0] == "launch"]
     assert len(launches) == 1
     assert launches[0][1] == str(canonical)
-    assert launches[0][2]["automatic"] is True
+    assert launches[0][2]["automatic"] is False
     assert launches[0][2]["release"] is release
     assert fake._update_shutdown is True
+    del clicks
 
 
-def test_startup_worker_defers_auto_when_busy(monkeypatch, tmp_path: Path) -> None:
+def test_startup_worker_offers_manual_install_when_busy(
+    monkeypatch, tmp_path: Path
+) -> None:
     fake, calls, state, release, canonical = _wire_startup(
-        monkeypatch, tmp_path, installed=True, busy=True, automatic=True
+        monkeypatch, tmp_path, installed=True, busy=True
     )
     assert not any(item[0] == "launch" for item in calls)
     assert "Restart and install" in state["action"]
     assert fake._update_shutdown is False
 
 
-def test_verified_but_auto_disarmed_routes_to_manual_with_reason(
+def test_verified_update_with_no_manual_path_offers_the_release_page(
     monkeypatch, tmp_path: Path
 ) -> None:
-    reason = "Automatic install did not complete; choose Restart and install."
     fake, calls, state, release, canonical = _wire_startup(
         monkeypatch,
         tmp_path,
         installed=True,
         busy=False,
-        automatic=False,
+        manual=False,
+    )
+    assert not any(item[0] == "launch" for item in calls)
+    assert "View release" in state["action"]
+    assert fake.update_installer is None
+
+
+def test_verified_update_with_a_failed_attempt_keeps_its_reason(
+    monkeypatch, tmp_path: Path
+) -> None:
+    reason = "A previous install attempt failed."
+    fake, calls, state, release, canonical = _wire_startup(
+        monkeypatch,
+        tmp_path,
+        installed=True,
+        busy=False,
         reason=reason,
     )
     assert not any(item[0] == "launch" for item in calls)
@@ -1120,7 +1256,6 @@ def test_transient_failure_keeps_record_but_never_arms_launch(
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()
     payloads = _run_worker(desktop.PendingVerifyWorker(generation=0, token=0))
-    fake._update_auto_launch = True
     _deliver(fake, payloads)
 
     assert fake.update_installer is None  # never a launchable unverified path
@@ -1167,7 +1302,7 @@ def test_portable_worker_result_offers_view_release_only(
     monkeypatch, tmp_path: Path
 ) -> None:
     fake, calls, state, release, canonical = _wire_startup(
-        monkeypatch, tmp_path, installed=False, busy=False, automatic=True
+        monkeypatch, tmp_path, installed=False, busy=False
     )
     assert fake.update_installer is None
     assert fake._view_release_only is True
@@ -1202,12 +1337,10 @@ def test_stale_worker_payload_is_ignored(monkeypatch, tmp_path: Path) -> None:
         "release": release,
         "installer": tmp_path / release.installer_name,
         "digest": "f" * 64,
-        "automatic_allowed": True,
         "manual_allowed": True,
         "reason": "",
         "message": "",
     }
-    fake._update_auto_launch = True
     MainWindow._pending_verified(fake, payload, 5, 3)
     assert fake.update_installer is None
     assert calls == []
@@ -1241,9 +1374,12 @@ def test_startup_resume_does_not_read_or_hash_on_the_gui(monkeypatch) -> None:
         lambda **kwargs: reads.append("gui-read") or None,
     )
     started: list[bool] = []
-    fake._start_pending_verification = lambda *, auto: started.append(auto)
+    fake._start_pending_verification = (
+        lambda *, user_initiated: started.append(user_initiated)
+    )
     MainWindow._resume_pending_update(fake)
-    assert started == [True]
+    # A silent startup pass: progress is not painted, and nothing installs.
+    assert started == [False]
     assert reads == []  # the worker owns the single local read
 
 
@@ -1252,9 +1388,12 @@ def test_retry_button_starts_a_user_verification_pass(monkeypatch) -> None:
     calls.clear()
     fake._update_intent = "reverify"
     started: list[bool] = []
-    fake._start_pending_verification = lambda *, auto: started.append(auto)
+    fake._start_pending_verification = (
+        lambda *, user_initiated: started.append(user_initiated)
+    )
     MainWindow._update_action_clicked(fake)
-    assert started == [False]
+    # A user click paints progress.
+    assert started == [True]
 
 # ------------------------------------------------------------------ export
 def test_export_worker_surfaces_cancelled_result_with_finished_clips(
@@ -1325,6 +1464,7 @@ def test_cancelled_export_reports_finished_clips_and_keeps_history(
             record_exports=lambda scan_id, items: recorded.append(list(items))
         ),
         _clip_for_id=lambda clip_id: None,
+        _clip_for_item=lambda item: None,
         export_status=NS(setText=lambda value: exported.append(value)),
         open_folder=NS(setEnabled=lambda value: None),
         tree=NS(currentItem=lambda: None),
@@ -1356,7 +1496,7 @@ def test_manual_install_while_busy_prompts_and_declining_is_safe(monkeypatch) ->
     fake.update_installer = Path("C:/cache/ClipperSetup-9.9.9.exe")
     fake.update_digest = "f" * 64
     # The confirm stub returns False, so the update must stay pending.
-    MainWindow._install_update(fake, auto=False)
+    MainWindow._install_update(fake)
     confirms = [item for item in calls if item[0] == "confirm"]
     assert confirms, "a running job must be confirmed before restarting"
     assert not any(item[0] == "launch" for item in calls)
@@ -1365,24 +1505,21 @@ def test_manual_install_while_busy_prompts_and_declining_is_safe(monkeypatch) ->
     assert "Restart and install" in state["action"]
 
 
-def test_auto_install_while_busy_never_closes(monkeypatch) -> None:
+def test_declining_the_busy_confirm_keeps_the_install_pending(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True, busy=True)
     calls.clear()
     release = _release()
     fake.update_release = release
     fake.update_installer = Path("C:/cache/ClipperSetup-9.9.9.exe")
     fake.update_digest = "a" * 64
-    MainWindow._install_update(fake, auto=True)
+    MainWindow._install_update(fake)
     assert not any(item[0] == "launch" for item in calls)
     assert not any(item[0] == "close" for item in calls)
     assert fake._update_shutdown is False
-
-
 def test_pending_verify_worker_never_launches_after_shutdown(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()
     fake._update_shutdown = True
-    fake._update_auto_launch = True
     fake.update_release = _release()
     payload = {
         "kind": "verified",
@@ -1391,7 +1528,6 @@ def test_pending_verify_worker_never_launches_after_shutdown(monkeypatch) -> Non
         "release": _release(),
         "installer": Path("C:/cache/ClipperSetup-9.9.9.exe"),
         "digest": "a" * 64,
-        "automatic_allowed": True,
         "manual_allowed": True,
         "reason": "",
         "message": "",
@@ -1448,7 +1584,6 @@ def test_queued_verify_signal_cannot_act_while_closing(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()
     fake._closing = True
-    fake._update_auto_launch = True
     fake.update_release = _release()
     fake.update_installer = Path("C:/cache/ClipperSetup-9.9.9.exe")
     fake.update_digest = "a" * 64
@@ -1459,7 +1594,6 @@ def test_queued_verify_signal_cannot_act_while_closing(monkeypatch) -> None:
         "release": _release(),
         "installer": fake.update_installer,
         "digest": "a" * 64,
-        "automatic_allowed": True,
         "manual_allowed": True,
         "reason": "",
         "message": "",
