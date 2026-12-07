@@ -4,6 +4,58 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.8] - 2026-12-08
+
+A Windows hardening release. Setup refuses install targets it cannot prove it
+owns and no longer follows links during removal, the updater re-verifies a
+release before it can be installed, and web export destinations are confined
+to folders. No new models and no data migration.
+
+### Security
+
+- Setup classifies its destination before writing anything: a proven Clipper
+  folder, a missing or empty folder, or one it refuses. An existing non-empty
+  folder that Clipper cannot prove it owns is refused, as is a regular file at
+  the install path. A lone `Clipper.exe` or a couple of common notice file
+  names is no longer treated as proof of ownership.
+- A junction or symlink at the install root or in `_internal`, `bin`, or
+  `licenses` is refused instead of followed, and recursive cleanup unlinks a
+  nested link rather than deleting whatever it pointed at.
+- Uninstall and upgrade remove the payload by name, keeping unrelated files at
+  the install root and in `bin\` and `licenses\`. A file placed inside
+  `_internal` is still removed with the bundle, because that tree changes every
+  release.
+- The updater re-reads the release from the fixed GitHub API record before
+  downloading and again before installing, and refuses a cached record that
+  names a different version. Release asset addresses must be exactly this
+  repository's download address for the tag.
+- An installer is only offered when the session already holds a verified
+  SHA-256 for exactly those bytes, and the helper re-checks that hash
+  immediately before running it. The command-line path uses the same digest.
+
+### Changed
+
+- Installing an update always requires the **Restart and install** click; a
+  downloaded update is never applied on its own at launch.
+
+### Fixed
+
+- A web export destination that is an occupied name (a file or a dangling
+  link) is refused instead of resolved, and the destination is re-checked when
+  the export worker starts, so an export cannot land outside the validated
+  folder.
+- Selecting a clip during a live scan shows its **Why this clip?** evidence
+  instead of an empty panel, because live rows now carry their clip before the
+  library assigns ids.
+
+### Notes
+
+- Windows x64. The installer and release checksums remain unsigned; this build
+  ships no release key, so unsigned checksums are still accepted.
+- No data migration: no persisted setting, library or queue field, model ID, or
+  data format changed. Detection presets, the CLI, and the local web UI keep
+  their existing contracts.
+
 ## [0.9.7] - 2026-12-07
 
 A desktop workspace redesign. The clip list and preview are now the main
