@@ -628,10 +628,15 @@ def verify_checksums_signature(
 ) -> bool:
     from .signing import parse_signature, verify
 
-    try:
-        signature = parse_signature(signature_text)
-    except ValueError:
-        return False
+    if isinstance(signature_text, bytes) and len(signature_text) == 64:
+        # A raw binary Ed25519 signature, as some signing tools emit. Treating it
+        # as text would fail to parse and wrongly report "not signed".
+        signature = signature_text
+    else:
+        try:
+            signature = parse_signature(signature_text)
+        except ValueError:
+            return False
     for key in UPDATE_PUBLIC_KEYS if keys is None else keys:
         try:
             public = bytes.fromhex(key.strip())
@@ -642,9 +647,15 @@ def verify_checksums_signature(
     return False
 
 
-def _require_signature(release: "ReleaseInfo", checksums: bytes, timeout: float) -> None:
+def _require_signature(release: "ReleaseInfo", checksums: bytes, timeout: float) -> bytes:
+    """Verify the checksum signature and return the exact signature bytes.
+
+    Returning the bytes lets the caller hand the runner precisely what it
+    validated, so the runner never re-fetches something that could differ.
+    """
+
     if not signature_enforced():
-        return
+        return b""
     if not release.has_signature:
         raise UpdateError(
             "This release has no checksum signature, so Clipper will not install "
@@ -658,10 +669,20 @@ def _require_signature(release: "ReleaseInfo", checksums: bytes, timeout: float)
             "The release checksums are not signed by the Clipper release key; "
             "refusing to install."
         )
+    return signature_text
 
 
 def _trusted_checksums_text(release: "ReleaseInfo", timeout: float = 30.0) -> str:
     """Download release checksums and enforce the configured signature policy."""
+
+    text, _signature = _trusted_checksums_capture(release, timeout)
+    return text
+
+
+def _trusted_checksums_capture(
+    release: "ReleaseInfo", timeout: float = 30.0
+) -> tuple[str, bytes]:
+    """Return the checksums text and the signature bytes that validated it."""
 
     if not release.has_checksums:
         raise UpdateError(
@@ -670,8 +691,8 @@ def _trusted_checksums_text(release: "ReleaseInfo", timeout: float = 30.0) -> st
         )
     text = _fetch_text(release.checksums_url or "", timeout=timeout)
     # Release checksum files are ASCII, so these are the exact signed bytes.
-    _require_signature(release, text.encode("utf-8"), timeout)
-    return text
+    signature = _require_signature(release, text.encode("utf-8"), timeout)
+    return text, signature
 
 
 def _trusted_installer_checksum(release: "ReleaseInfo", timeout: float = 30.0) -> str:
@@ -1404,6 +1425,13 @@ class CompactPlan:
     envelope: dict[str, Any] | None = None
     plan_summary: dict[str, Any] | None = None
     payload_bytes: int = 0
+    # The exact signed bytes this plan was validated against. The runner must
+    # re-verify against these, not against anything re-fetched or re-derived, so
+    # a later network response cannot change what gets installed.
+    signed_manifest_bytes: bytes = b""
+    signed_checksums_bytes: bytes = b""
+    signed_signature_bytes: bytes = b""
+    signed_envelope_bytes: bytes = b""
 
     def report(self) -> dict[str, Any]:
         return {
@@ -1518,7 +1546,7 @@ def plan_compact_update(
         base_manifest_bytes = _fetch_bytes(
             trusted.payload_base_manifest_url or "", timeout, MAX_MANIFEST_BYTES
         )
-        checksums_text = _trusted_checksums_text(trusted, timeout)
+        checksums_text, signature_bytes = _trusted_checksums_capture(trusted, timeout)
     except UpdateError:
         return CompactPlan(False, "compact_metadata_unavailable")
 
@@ -1578,6 +1606,10 @@ def plan_compact_update(
         envelope=envelope,
         plan_summary=plan.summary(),
         payload_bytes=payload_size,
+        signed_manifest_bytes=base_manifest_bytes,
+        signed_checksums_bytes=checksums_text.encode("utf-8"),
+        signed_signature_bytes=signature_bytes,
+        signed_envelope_bytes=envelope_bytes,
     )
 
 

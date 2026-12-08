@@ -124,7 +124,11 @@ def verify_signed_manifest(
     signature_bytes = _read_bounded(inputs.signature_path, MAX_SIGNATURE_BYTES)
 
     try:
-        signature = parse_signature(signature_bytes.decode("ascii", errors="replace"))
+        if len(signature_bytes) == 64:
+            # A raw binary Ed25519 signature, as the staging step stores it.
+            signature = signature_bytes
+        else:
+            signature = parse_signature(signature_bytes.decode("ascii", errors="replace"))
     except ValueError as exc:
         raise RecoveryTrustError("release signature is not parseable") from exc
 
@@ -154,6 +158,94 @@ def verify_signed_manifest(
         return load_manifest_bytes(manifest_bytes)
     except ManifestError as exc:
         raise RecoveryTrustError("manifest is malformed") from exc
+
+
+def verify_signed_envelope(
+    inputs: "TrustedInputs",
+    envelope_path: Path,
+    public_keys: Iterable[str],
+) -> dict:
+    """Verify a compact envelope and return the target manifest it carries.
+
+    The compact scheme signs the *envelope*, not a standalone target manifest.
+    This confirms:
+
+    * the envelope bytes are listed in the signed checksums;
+    * the checksums are validly signed by a pinned key;
+    * the embedded target manifest matches the digest the envelope records.
+
+    Any failure raises :class:`RecoveryTrustError`; there is no fallback.
+    """
+
+    keys = tuple(k.strip() for k in public_keys if str(k).strip())
+    if not keys:
+        raise RecoveryTrustError("no trusted public key is configured")
+
+    envelope_path = Path(envelope_path)
+    if not envelope_path.is_file() or _is_reparse(envelope_path):
+        raise RecoveryTrustError("envelope is missing or is a reparse point")
+
+    for path in (inputs.checksums_path, inputs.signature_path):
+        if not path.is_file():
+            raise RecoveryTrustError(f"missing trusted input: {path.name}")
+        if _is_reparse(path):
+            raise RecoveryTrustError(f"trusted input is a reparse point: {path.name}")
+
+    envelope_bytes = _read_bounded(envelope_path, MAX_MANIFEST_BYTES)
+    checksums_bytes = _read_bounded(inputs.checksums_path, MAX_CHECKSUMS_BYTES)
+    signature_bytes = _read_bounded(inputs.signature_path, MAX_SIGNATURE_BYTES)
+
+    if len(signature_bytes) == 64:
+        signature = signature_bytes
+    else:
+        try:
+            signature = parse_signature(signature_bytes.decode("ascii", errors="replace"))
+        except ValueError as exc:
+            raise RecoveryTrustError("release signature is not parseable") from exc
+
+    signed_ok = False
+    for key in keys:
+        try:
+            public = bytes.fromhex(key)
+        except ValueError:
+            continue
+        if len(public) != 32:
+            continue
+        if verify_ed25519(public, checksums_bytes, signature):
+            signed_ok = True
+            break
+    if not signed_ok:
+        raise RecoveryTrustError("checksums are not signed by a trusted key")
+
+    listing = parse_checksums(checksums_bytes.decode("utf-8", errors="replace"))
+    expected = listing.get(envelope_path.name.lower())
+    if not expected:
+        raise RecoveryTrustError("envelope is not listed in the signed checksums")
+    if hashlib.sha256(envelope_bytes).hexdigest() != expected:
+        raise RecoveryTrustError("envelope does not match its signed digest")
+
+    try:
+        envelope = json.loads(envelope_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RecoveryTrustError("envelope is malformed") from exc
+    if not isinstance(envelope, dict):
+        raise RecoveryTrustError("envelope is malformed")
+
+    embedded = envelope.get("target_manifest")
+    if not isinstance(embedded, dict):
+        raise RecoveryTrustError("envelope has no target manifest")
+    try:
+        from .update_manifest import manifest_digest, load_manifest_bytes
+        embedded_digest = manifest_digest(embedded)
+        if embedded_digest != envelope.get("target_manifest_sha256"):
+            raise RecoveryTrustError("envelope target manifest digest does not match")
+        # Re-validate through the canonical loader so this is the same shape the
+        # rest of the recovery path trusts.
+        return load_manifest_bytes(
+            json.dumps(embedded, sort_keys=True).encode("utf-8")
+        )
+    except ManifestError as exc:
+        raise RecoveryTrustError("envelope target manifest is malformed") from exc
 
 
 def verify_backup_matches_manifest(

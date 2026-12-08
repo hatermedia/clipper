@@ -195,6 +195,22 @@ def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
     )
 
 
+def _install_has_provenance(install_dir: Path) -> bool:
+    """True when *install_dir* carries a real BUILD_INFO naming a version.
+
+    The tree being replaced must be identifiable as a Clipper install of a known
+    version, so an arbitrary folder is never silently adopted as the known-good
+    old version and then backed up.
+    """
+
+    info = Path(install_dir) / "BUILD_INFO.txt"
+    try:
+        first = info.read_text(encoding="utf-8", errors="replace").splitlines()[0]
+    except (OSError, IndexError):
+        return False
+    return first.strip().lower().startswith("clipper ") and len(first.strip()) > len("Clipper ")
+
+
 def _wait_for_exit(pid: int, timeout: float) -> bool:
     """Return True when *pid* is gone, False on timeout. Never signals it."""
 
@@ -228,19 +244,23 @@ def apply_staged_update(
 ) -> dict:
     """Swap a verified staged tree into place, after last-moment verification.
 
-    This is the actual install step. It is deliberately separate from recovery:
+    This is the actual install step. It is deliberately separate from recovery and
+    never trusts the mutable journal for planning:
 
-    * it requires a staged tree whose manifest matches a signature-verified
-      checksums file, using the same pinned keys as recovery;
-    * it re-verifies immediately before the first rename, so a stage that changed
-      after the offer cannot be installed;
-    * it waits for the running app to exit, so the install directory is never
+    * it reads the signed manifest, checksums, and signature from the transaction
+      root and verifies them against the pinned keys, before and after the wait;
+    * it never calls the journal-driven repair path during planning;
+    * it waits for the running app to exit, so the install directory is not
       replaced while Clipper is using it;
+    * after the wait it re-verifies the stage again and re-binds the exact
+      intended version, so files changed during the wait cannot slip through;
+    * it requires the current install to carry real provenance (a BUILD_INFO
+      naming a version) before treating it as the known-good old tree;
     * it never deletes: the previous tree becomes the journaled backup, and an
       interrupted swap is recovered by the independent `recover` path.
 
     With ``apply=False`` it performs all validation and returns the plan, which is
-    what the desktop uses to decide whether to offer the button at all.
+    what the desktop uses to decide whether to show the button.
     """
 
     from clipper.update_activate import (
@@ -248,46 +268,49 @@ def apply_staged_update(
         ActivationBlocked,
         ActivationError,
         activate,
-        recover_interrupted_activation,
     )
     from clipper.update_recovery import (
         default_inputs,
         verify_backup_matches_manifest,
-        verify_signed_manifest,
+        verify_signed_envelope,
     )
 
     staging_root = config.transaction_root / "staged"
     if not staging_root.is_dir():
         raise EntryError("no staged update is available to apply")
 
-    journal_path = config.transaction_root / "activation.json"
-    if journal_path.is_file():
-        # Resolve anything in flight before starting a new transaction.
-        recover_interrupted_activation(config.transaction_root)
-
-    # The expected version comes from the staged manifest's sibling file, not the
-    # journal: a committed journal is cleared during recovery, and the trust
-    # anchor must be the signed manifest rather than mutable state.
-    version = None
-    for candidate in config.transaction_root.glob("ClipperManifest-*.json"):
-        version = candidate.stem.split("-", 1)[1]
+    # Trust chain for a compact update:
+    #   1. the signed checksums list the envelope (and the base manifest);
+    #   2. the envelope carries the target manifest and its digest;
+    #   3. the staged tree must match that target manifest.
+    # The runner therefore verifies the envelope, not a "target manifest file",
+    # because the compact scheme never signs a standalone target manifest.
+    envelope_path = None
+    for candidate in config.transaction_root.glob("ClipperPayload-*.json"):
+        envelope_path = candidate
         break
-    if version is None and journal_path.is_file():
-        try:
-            journal = json.loads(journal_path.read_text(encoding="utf-8-sig"))
-            version = str(journal.get("version") or "") or None
-        except (OSError, ValueError):
-            version = None
-    if version is None:
-        raise EntryError("no signed manifest is present in the transaction root")
+    if envelope_path is None:
+        raise EntryError("no signed envelope is present in the transaction root")
+    version = envelope_path.stem.split("-", 1)[1]
 
     inputs = default_inputs(config.transaction_root, version)
-    manifest = verify_signed_manifest(inputs, config.public_keys)
-    verified = verify_backup_matches_manifest(staging_root, manifest, allow_extra=True)
+    try:
+        target_manifest = verify_signed_envelope(inputs, envelope_path, config.public_keys)
+    except Exception as exc:  # noqa: BLE001 - surface trust failures as EntryError
+        raise EntryError(f"staged update failed verification: {exc}") from exc
+    if str(target_manifest.get("version")) != version:
+        raise EntryError("envelope target manifest version does not match its filename")
+
+    try:
+        verified = verify_backup_matches_manifest(
+            staging_root, target_manifest, allow_extra=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise EntryError(f"staged tree does not match the signed manifest: {exc}") from exc
 
     plan = {
         "action": "activate",
-        "version": manifest.get("version"),
+        "version": version,
         "verified_files": verified,
         "staging_root": str(staging_root),
         "install_dir": str(config.install_dir),
@@ -296,18 +319,31 @@ def apply_staged_update(
     if not apply:
         return plan
 
-    # Last-moment validation already happened above; now wait for the app to exit
-    # before touching the install directory.
+    # Wait for the app to exit, then re-verify: the stage or the envelope could
+    # have changed in the window between planning and the swap.
     if not _wait_for_exit(wait_pid, wait_timeout):
         raise EntryError("Clipper did not exit; refusing to replace the install")
 
-    backup_dir = config.transaction_root / f"backup-{version}"
+    try:
+        target_manifest = verify_signed_envelope(inputs, envelope_path, config.public_keys)
+        if str(target_manifest.get("version")) != version:
+            raise EntryError("signed envelope changed while waiting; refusing to install")
+        verify_backup_matches_manifest(staging_root, target_manifest, allow_extra=False)
+    except EntryError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise EntryError(f"staged update changed while waiting: {exc}") from exc
+    # The tree being replaced must look like a real install, so we do not treat an
+    # arbitrary folder as the known-good old version.
+    if not _install_has_provenance(config.install_dir):
+        raise EntryError("the current install has no version provenance; refusing")
+
     try:
         result = activate(
             config.install_dir,
             staging_root,
-            manifest,
-            version=str(manifest.get("version") or version),
+            target_manifest,
+            version=version,
             base_version="",
             state_root=config.transaction_root,
         )

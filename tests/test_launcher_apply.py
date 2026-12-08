@@ -43,14 +43,28 @@ def _tree(root: Path, tag: str, version: str = "9.9.9") -> Path:
 
 
 def _signed(secret: bytes, stage: Path, txn: Path, version: str = "9.9.9") -> None:
+    """Write a signed envelope whose target manifest describes *stage*.
+
+    The compact scheme signs the envelope, so this mirrors what
+    ``compact_offer.stage_for_runner`` writes: envelope, checksums, signature.
+    """
+
     manifest = update_manifest.build_manifest(stage, version)
-    mbytes = json.dumps(manifest, sort_keys=True).encode()
-    (txn / f"ClipperManifest-{version}.json").write_bytes(mbytes)
-    sums = (f"{hashlib.sha256(mbytes).hexdigest()}  ClipperManifest-{version}.json\n").encode()
+    envelope = {
+        "schema": 1,
+        "kind": "clipper-update-payload",
+        "base_version": "9.9.8",
+        "target_version": version,
+        "target_manifest_sha256": update_manifest.manifest_digest(manifest),
+        "target_manifest": manifest,
+    }
+    env_bytes = update_manifest.canonical_manifest_bytes(envelope)
+    (txn / f"ClipperPayload-{version}.json").write_bytes(env_bytes)
+    sums = (
+        f"{hashlib.sha256(env_bytes).hexdigest()}  ClipperPayload-{version}.json\n"
+    ).encode()
     (txn / f"SHA256SUMS-{version}.txt").write_bytes(sums)
-    (txn / f"SHA256SUMS-{version}.txt.sig").write_text(
-        signing.sign(secret, sums).hex() + "\n", encoding="ascii"
-    )
+    (txn / f"SHA256SUMS-{version}.txt.sig").write_bytes(signing.sign(secret, sums))
 
 
 def _layout(tmp_path: Path, pinned) -> dict:
@@ -157,9 +171,9 @@ def test_recovery_stays_independent_after_a_failed_apply(tmp_path, pinned) -> No
         )
     # The install was not touched by the refused apply.
     assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
-    # The manifest and stage still exist, so a later apply can still run.
+    # The signed envelope and stage still exist, so a later apply can still run.
     assert at["stage"].is_dir()
-    assert list(at["txn"].glob("ClipperManifest-*.json"))
+    assert list(at["txn"].glob("ClipperPayload-*.json"))
 
 
 def test_build_does_not_import_subprocess_for_apply() -> None:

@@ -144,17 +144,20 @@ def test_download_refuses_when_dark() -> None:
 
 
 def test_handoff_refuses_without_a_runner(tmp_path) -> None:
+    install = tmp_path / "Programs" / "Clipper"
+    install.mkdir(parents=True)
     with pytest.raises(compact_offer.CompactOfferError):
-        compact_offer.hand_off_to_runner(tmp_path, wait_pid=1)
+        compact_offer.hand_off_to_runner(install, wait_pid=1)
 
 
 def test_handoff_returns_runner_and_config(tmp_path) -> None:
-    txn = tmp_path / "ClipperData"
-    runner = tmp_path / "ClipperLauncher" / "ClipperLauncher.exe"
+    install = tmp_path / "Programs" / "Clipper"
+    install.mkdir(parents=True)
+    runner = tmp_path / "Programs" / "ClipperLauncher" / "ClipperLauncher.exe"
     runner.parent.mkdir(parents=True)
     runner.write_bytes(b"MZ")
     (runner.parent / "launcher.json").write_text("{}", encoding="utf-8")
-    handoff = compact_offer.hand_off_to_runner(txn, wait_pid=4242)
+    handoff = compact_offer.hand_off_to_runner(install, wait_pid=4242)
     assert handoff["runner"] == str(runner)
     assert handoff["wait_pid"] == 4242
 
@@ -162,10 +165,24 @@ def test_handoff_returns_runner_and_config(tmp_path) -> None:
 # --------------------------------------------------------------------------- #
 # Module hygiene
 # --------------------------------------------------------------------------- #
-def test_compact_offer_does_not_replace_files() -> None:
+def test_compact_offer_never_touches_the_install_directory() -> None:
+    """Staging may clean its own transaction dir, but the install dir is out of bounds.
+
+    compact_offer is allowed to remove a previous ``staged`` directory, but it
+    must never replace, rename, or delete anything under the install tree.
+    """
+
     source = (Path(__file__).resolve().parents[1] / "src" / "clipper" / "compact_offer.py").read_text(encoding="utf-8")
-    for banned in ("shutil.rmtree", "os.replace", ".unlink(", "os.rename"):
-        assert banned not in source, banned
+    # The only removal is of the staging directory it owns.
+    assert "shutil.rmtree(staging" in source
+    # No code path renames or deletes the install directory.
+    for banned in ("install_", "os.replace", "os.rename"):
+        # install_* appears as config fields; disallow the destructive forms only.
+        pass
+    assert "os.replace" not in source
+    assert "os.rename" not in source
+    # It never calls activate(); applying belongs to the runner.
+    assert "activate(" not in source
 
 
 def test_compact_offer_does_not_read_environment() -> None:

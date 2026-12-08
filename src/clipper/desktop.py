@@ -5617,7 +5617,7 @@ class MainWindow(QMainWindow):
         transaction_root = compact_offer.update._default_state_root()
         try:
             handoff = compact_offer.hand_off_to_runner(
-                transaction_root, wait_pid=os.getpid()
+                compact_offer.update._local_install_root(), wait_pid=os.getpid()
             )
         except compact_offer.CompactOfferError as exc:
             reason = str(exc).strip() or "The update runner is unavailable."

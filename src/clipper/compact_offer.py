@@ -1,4 +1,4 @@
-"""Desktop-facing helper for the compact update offer.
+﻿"""Desktop-facing helper for the compact update offer.
 
 Keeps the GUI thin. This module only *describes* whether a compact update is
 available and, on an explicit user action, hands off to the stable runner. It
@@ -56,10 +56,19 @@ class CompactOffer:
         )
 
 
-def runner_path(transaction_root: Path) -> Path | None:
-    """The stable runner that lives outside the payload tree, if provisioned."""
+def runner_path(install_root: Path | None = None) -> Path | None:
+    """The stable runner that lives beside the install root, if provisioned.
 
-    candidate = Path(transaction_root).parent / "ClipperLauncher" / "ClipperLauncher.exe"
+    NSIS places it at ``GetParent($INSTDIR)\\ClipperLauncher``, i.e. a sibling of
+    the install directory, not a sibling of the per-user data directory. Deriving
+    it from the transaction root was wrong and pointed at a path the installer
+    never creates.
+    """
+
+    root = Path(install_root) if install_root is not None else update._local_install_root()
+    if root is None:
+        return None
+    candidate = Path(root).parent / "ClipperLauncher" / "ClipperLauncher.exe"
     return candidate if candidate.is_file() else None
 
 
@@ -83,7 +92,7 @@ def build_offer(release: update.ReleaseInfo | None) -> CompactOffer | None:
     if install_root is None:
         return None
     transaction_root = update._default_state_root()
-    if runner_path(transaction_root) is None:
+    if runner_path(install_root) is None:
         return None
 
     try:
@@ -128,7 +137,7 @@ def download_offer(
         raise CompactOfferError(f"compact update is not eligible: {plan.reason}")
 
     archive = update.download_compact_payload(plan, progress=progress, timeout=timeout)
-    return archive, plan.summary()
+    return archive, dict(plan.plan_summary or {})
 
 
 def stage_for_runner(
@@ -136,34 +145,73 @@ def stage_for_runner(
     archive: Path,
     transaction_root: Path,
 ) -> dict:
-    """Stage the verified archive into the runner's transaction root.
+    """Stage the verified archive into a layout the runner can actually consume.
 
-    This only writes under ``transaction_root``; the install directory is never
-    touched. The runner's ``apply`` command performs the swap after the app exits.
+    Everything lands directly under ``transaction_root``:
+
+    * ``staged/`` holds the reconstructed tree;
+    * ``ClipperManifest-<version>.json`` is the exact signed manifest bytes;
+    * ``SHA256SUMS-<version>.txt`` and its ``.sig`` are the exact signed bytes;
+    * ``ClipperPayload-<version>.json`` is the signed envelope, which carries the
+      target manifest digest.
+
+    ``stage_payload`` does not emit any of those on its own, so without this the
+    runner would find a stage but no trust anchor. The install directory is never
+    touched.
     """
 
     plan = update.plan_compact_update(release)
     if not plan.eligible:
         raise CompactOfferError(f"compact update is not eligible: {plan.reason}")
+    if not plan.signed_manifest_bytes or not plan.signed_signature_bytes:
+        raise CompactOfferError("the plan has no signed materials to stage")
 
-    work_root = update.update_activate.prepare_activation_root(
-        update._local_install_root(),
-        release.version,
-        state_root=transaction_root,
-    )
+    from . import update_activate
+
+    transaction_root = Path(transaction_root)
+    staging = transaction_root / "staged"
+
     try:
-        result = update.stage_compact_update(plan, archive, work_root)
+        # Stage under the transaction root; stage_payload creates a random
+        # ``staged-*`` child there, which we then move to the exact path.
+        result = update.stage_compact_update(plan, archive, transaction_root)
     except (ManifestError, update.UpdateError) as exc:
         raise CompactOfferError(str(exc)) from exc
+
+    import shutil
+    built = Path(result.staging_root)
+    if built != staging:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        built.replace(staging)
+
+    version = str(plan.release.version if plan.release else release.version)
+    # Write the signed chain the runner verifies against: manifest, checksums,
+    # signature, envelope. These are the exact bytes the plan validated.
+    (transaction_root / f"ClipperManifest-{version}.json").write_bytes(
+        plan.signed_manifest_bytes
+    )
+    (transaction_root / f"SHA256SUMS-{version}.txt").write_bytes(
+        plan.signed_checksums_bytes
+    )
+    (transaction_root / f"SHA256SUMS-{version}.txt.sig").write_bytes(
+        plan.signed_signature_bytes
+    )
+    if plan.signed_envelope_bytes:
+        (transaction_root / f"ClipperPayload-{version}.json").write_bytes(
+            plan.signed_envelope_bytes
+        )
+
     return {
         "staging_root": str(result.staging_root),
         "verified_files": result.verified_files,
         "complete": result.complete,
+        "version": version,
     }
 
 
 def hand_off_to_runner(
-    transaction_root: Path,
+    install_root: Path,
     *,
     wait_pid: int,
     launcher: Path | None = None,
@@ -175,7 +223,7 @@ def hand_off_to_runner(
     the install directory; it only asks for a handoff.
     """
 
-    exe = launcher or runner_path(transaction_root)
+    exe = launcher or runner_path(install_root)
     if exe is None:
         raise CompactOfferError("the stable runner is not provisioned")
     config = exe.parent / "launcher.json"
@@ -205,7 +253,7 @@ def describe_blockers(release: update.ReleaseInfo | None) -> dict:
     if install_root is None:
         return {"available": False, "reason": "not_installed"}
     transaction_root = update._default_state_root()
-    if runner_path(transaction_root) is None:
+    if runner_path(install_root) is None:
         return {
             "available": False,
             "reason": "no_runner",
@@ -219,3 +267,4 @@ def describe_blockers(release: update.ReleaseInfo | None) -> dict:
     except (TypeError, ValueError):
         payload = {}
     return {"available": True, "reason": "eligible", "plan": payload}
+
