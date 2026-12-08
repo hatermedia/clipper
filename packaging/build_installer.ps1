@@ -3,7 +3,10 @@ param(
     [switch]$SkipBuild,
     # Offline Ed25519 release key (packaging\sign_release.py keygen). When set,
     # SHA256SUMS-<version>.txt.sig is written for upload with the release.
-    [string]$SigningKey = ""
+    [string]$SigningKey = "",
+    # Emit the compact-update base manifest from the exact tree NSIS packages.
+    # Off by default: enabling it adds an asset, it does not change the installer.
+    [switch]$EmitCompactManifest
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,6 +85,21 @@ if (-not (Test-Path $Makensis)) {
 }
 
 New-Item -ItemType Directory -Force $Release | Out-Null
+
+# Emit the compact-update base manifest from the exact tree NSIS is about to
+# package, before makensis runs. The manifest lists payload files only; files
+# NSIS generates at install time (Uninstall.exe) are excluded. This must happen
+# in the same build as the installer so the manifest describes the exact bytes
+# users receive, without relying on reproducible rebuilds.
+if ($EmitCompactManifest) {
+    $ManifestPath = Join-Path $Release "ClipperManifest-$Version.json"
+    Write-Host "Writing compact payload manifest $ManifestPath ..." -ForegroundColor Cyan
+    & $Python (Join-Path $PSScriptRoot "check_payload_parity.py") manifest `
+        --dist $AppDir --version $Version --out $ManifestPath
+    if ($LASTEXITCODE -ne 0) { throw "Compact payload manifest generation failed" }
+    if (-not (Test-Path $ManifestPath)) { throw "Manifest was not written: $ManifestPath" }
+}
+
 Set-Location $PSScriptRoot
 Write-Host "Building ClipperSetup-$Version.exe ..." -ForegroundColor Cyan
 & $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "clipper.nsi"

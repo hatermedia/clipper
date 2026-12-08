@@ -1788,7 +1788,19 @@ def _default_state_root() -> Path:
 
 
 def recover_pending_activation() -> str:
-    """Resolve an interrupted compact activation at launch. Safe and cheap.
+    """Resolve an interrupted compact activation. Safe and cheap.
+
+    NOT wired into the desktop app or any launcher on purpose. Recovery is only
+    sound when something runs while the install directory may be empty; the app
+    itself lives in that directory, so during the dangerous window there is no
+    Clipper executable to call this. Wiring it into ``Clipper.desktop.main``
+    would cover only the benign cases and would create a false sense that
+    interruption is handled.
+
+    It remains as the single documented entry point for a future always-available
+    caller (a stable supervisor or an installer/OS hook). Until that exists, a
+    compact activation must not be enabled in a shipped build; see
+    ``ACTIVATION-DESIGN.md``.
 
     Returns the recovery outcome so a caller can log it. Never raises: a broken
     journal must not stop Clipper from starting.
