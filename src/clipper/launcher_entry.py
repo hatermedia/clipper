@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -168,14 +169,22 @@ def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
 
     from clipper.update_recovery import default_inputs, recover as _recover
 
-    version = "0.9.8"
-    try:
-        journal = json.loads(
-            (config.transaction_root / "activation.json").read_text(encoding="utf-8-sig")
-        )
-        version = str(journal.get("version") or version)
-    except (OSError, ValueError):
-        pass
+    # The signed manifest filename carries the version; prefer it over the journal
+    # so a cleared or edited journal cannot point at the wrong trust anchor.
+    version = None
+    for candidate in config.transaction_root.glob("ClipperManifest-*.json"):
+        version = candidate.stem.split("-", 1)[1]
+        break
+    if version is None:
+        journal_path = config.transaction_root / "activation.json"
+        if journal_path.is_file():
+            try:
+                journal = json.loads(journal_path.read_text(encoding="utf-8-sig"))
+                version = str(journal.get("version") or "") or None
+            except (OSError, ValueError):
+                version = None
+    if version is None:
+        raise EntryError("no signed manifest is present in the transaction root")
 
     return _recover(
         install_dir=config.install_dir,
@@ -184,6 +193,130 @@ def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
         public_keys=config.public_keys,
         apply=apply,
     )
+
+
+def _wait_for_exit(pid: int, timeout: float) -> bool:
+    """Return True when *pid* is gone, False on timeout. Never signals it."""
+
+    import time
+
+    if pid <= 0:
+        return True
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except (OSError, ProcessLookupError):
+            return True
+        except PermissionError:
+            # Alive but not ours to signal; keep waiting.
+            pass
+        time.sleep(0.25)
+    try:
+        os.kill(pid, 0)
+    except (OSError, ProcessLookupError):
+        return True
+    return False
+
+
+def apply_staged_update(
+    config: ProvisionedConfig,
+    *,
+    wait_pid: int = 0,
+    wait_timeout: float = 120.0,
+    apply: bool = True,
+) -> dict:
+    """Swap a verified staged tree into place, after last-moment verification.
+
+    This is the actual install step. It is deliberately separate from recovery:
+
+    * it requires a staged tree whose manifest matches a signature-verified
+      checksums file, using the same pinned keys as recovery;
+    * it re-verifies immediately before the first rename, so a stage that changed
+      after the offer cannot be installed;
+    * it waits for the running app to exit, so the install directory is never
+      replaced while Clipper is using it;
+    * it never deletes: the previous tree becomes the journaled backup, and an
+      interrupted swap is recovered by the independent `recover` path.
+
+    With ``apply=False`` it performs all validation and returns the plan, which is
+    what the desktop uses to decide whether to offer the button at all.
+    """
+
+    from clipper.update_activate import (
+        STATE_COMMITTED,
+        ActivationBlocked,
+        ActivationError,
+        activate,
+        recover_interrupted_activation,
+    )
+    from clipper.update_recovery import (
+        default_inputs,
+        verify_backup_matches_manifest,
+        verify_signed_manifest,
+    )
+
+    staging_root = config.transaction_root / "staged"
+    if not staging_root.is_dir():
+        raise EntryError("no staged update is available to apply")
+
+    journal_path = config.transaction_root / "activation.json"
+    if journal_path.is_file():
+        # Resolve anything in flight before starting a new transaction.
+        recover_interrupted_activation(config.transaction_root)
+
+    # The expected version comes from the staged manifest's sibling file, not the
+    # journal: a committed journal is cleared during recovery, and the trust
+    # anchor must be the signed manifest rather than mutable state.
+    version = None
+    for candidate in config.transaction_root.glob("ClipperManifest-*.json"):
+        version = candidate.stem.split("-", 1)[1]
+        break
+    if version is None and journal_path.is_file():
+        try:
+            journal = json.loads(journal_path.read_text(encoding="utf-8-sig"))
+            version = str(journal.get("version") or "") or None
+        except (OSError, ValueError):
+            version = None
+    if version is None:
+        raise EntryError("no signed manifest is present in the transaction root")
+
+    inputs = default_inputs(config.transaction_root, version)
+    manifest = verify_signed_manifest(inputs, config.public_keys)
+    verified = verify_backup_matches_manifest(staging_root, manifest, allow_extra=True)
+
+    plan = {
+        "action": "activate",
+        "version": manifest.get("version"),
+        "verified_files": verified,
+        "staging_root": str(staging_root),
+        "install_dir": str(config.install_dir),
+        "applied": False,
+    }
+    if not apply:
+        return plan
+
+    # Last-moment validation already happened above; now wait for the app to exit
+    # before touching the install directory.
+    if not _wait_for_exit(wait_pid, wait_timeout):
+        raise EntryError("Clipper did not exit; refusing to replace the install")
+
+    backup_dir = config.transaction_root / f"backup-{version}"
+    try:
+        result = activate(
+            config.install_dir,
+            staging_root,
+            manifest,
+            version=str(manifest.get("version") or version),
+            base_version="",
+            state_root=config.transaction_root,
+        )
+    except (ActivationError, ActivationBlocked) as exc:
+        raise EntryError(str(exc)) from exc
+
+    plan["applied"] = result.state == STATE_COMMITTED
+    plan["state"] = result.state
+    return plan
 
 
 def route(config: ProvisionedConfig, *, argv: list[str] | None = None) -> dict:
@@ -233,6 +366,11 @@ def main(argv: list[str] | None = None) -> int:
     rec = sub.add_parser("recover")
     rec.add_argument("--apply", action="store_true")
 
+    app = sub.add_parser("apply")
+    app.add_argument("--wait-pid", type=int, default=0)
+    app.add_argument("--plan-only", action="store_true",
+                     help="validate and report; do not replace anything")
+
     args = parser.parse_args(argv)
 
     def emit(payload: dict, code: int) -> int:
@@ -249,6 +387,15 @@ def main(argv: list[str] | None = None) -> int:
             result = recover(config, apply=bool(args.apply))
             return emit({"recovered": True, **{
                 k: result.get(k) for k in ("action", "applied", "verified_files", "manifest_version")
+            }}, 0)
+        if args.command == "apply":
+            result = apply_staged_update(
+                config,
+                wait_pid=int(args.wait_pid),
+                apply=not bool(args.plan_only),
+            )
+            return emit({"applied": bool(result.get("applied")), **{
+                k: result.get(k) for k in ("version", "verified_files", "state")
             }}, 0)
         if args.command == "launch":
             return launch(config, argv=list(getattr(args, "app_args", []) or []))
