@@ -1,13 +1,11 @@
-# Build the separately stable ClipperLauncher recovery/launch entry point.
+# Build the stable launcher: a small frozen executable plus its entry point.
 #
-# DEMONSTRATOR BUILD ONLY. This script is not called by build_installer.ps1 or
-# by the release workflow, and the output is not installed, registered, or
-# published. It exists so the launcher can be built and exercised locally.
+# It is a separate onedir bundle that contains its own Python runtime, so it does
+# not import anything from the Clipper install payload. That is the property that
+# makes it survive an install-directory outage.
 #
-# Uses the .NET Framework C# compiler that ships with Windows, so no SDK, no
-# NuGet package, and no network access are required. The result is a single
-# self-contained PE that depends only on .NET Framework (a system component),
-# which keeps its DLL search surface empty.
+# This is an experimental packaging step. It is not called by release.yml and it
+# does not modify the production installer.
 
 param(
     [string]$OutputDir = "",
@@ -16,47 +14,76 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Here = $PSScriptRoot
-$Source = Join-Path $Here "ClipperLauncher.cs"
+# This script lives in packaging\launcher, so the repository root is two levels up.
+$Root = Split-Path -Parent (Split-Path -Parent $Here)
+$Python = Join-Path $Root ".venv\Scripts\python.exe"
+if (-not (Test-Path $Python)) {
+    # This worktree may not own a venv; fall back to the shared release venv,
+    # which sits beside this worktree under the same parent directory.
+    $sibling = Join-Path (Split-Path -Parent $Root) "clipper-rc-0.9.8\.venv\Scripts\python.exe"
+    if ($env:CLIPPER_LAUNCHER_PYTHON) {
+        $Python = $env:CLIPPER_LAUNCHER_PYTHON
+    }
+    elseif (Test-Path $sibling) {
+        $Python = $sibling
+    }
+}
 
+if (-not (Test-Path $Python)) {
+    throw "Python venv not found at $Python"
+}
 if (-not $OutputDir) {
     $OutputDir = Join-Path $Here "bin"
 }
 
-$Candidates = @(
-    (Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"),
-    (Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\csc.exe")
-)
-$Csc = $Candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
-if (-not $Csc) {
-    throw "The .NET Framework C# compiler (csc.exe v4) was not found."
-}
-if (-not (Test-Path $Source)) {
-    throw "Launcher source not found: $Source"
-}
-
+$Work = Join-Path $OutputDir "build"
+$Dist = Join-Path $OutputDir "dist"
 New-Item -ItemType Directory -Force $OutputDir | Out-Null
-$Out = Join-Path $OutputDir "ClipperLauncher.exe"
+Remove-Item -Recurse -Force $Dist, $Work -ErrorAction SilentlyContinue
 
-# /target:winexe keeps a console window from flashing for GUI users; the
-# launcher writes nothing to stdout in that mode, which is intended.
-& $Csc /nologo /target:winexe /optimize+ /platform:anycpu `
-    /reference:System.Web.Extensions.dll `
-    /out:$Out $Source
+$Entry = Join-Path $Here "launcher_main.py"
+if (-not (Test-Path $Entry)) {
+    throw "Launcher entry script not found: $Entry"
+}
+
+$Args = @(
+    "--noconfirm", "--clean", "--onedir", "--console",
+    "--name", "ClipperLauncher",
+    "--distpath", $Dist,
+    "--workpath", $Work,
+    "--specpath", $Work,
+    "--paths", (Join-Path $Root "src"),
+    "--hidden-import", "clipper.update_recovery",
+    "--hidden-import", "clipper.update_manifest",
+    "--hidden-import", "clipper.update",
+    "--hidden-import", "clipper.signing",
+    "--exclude-module", "PySide6",
+    "--exclude-module", "numpy",
+    "--exclude-module", "scipy",
+    "--exclude-module", "cv2",
+    "--exclude-module", "onnxruntime",
+    "--exclude-module", "av",
+    "--exclude-module", "fastapi",
+    "--exclude-module", "uvicorn",
+    $Entry
+)
+
+& $Python -m PyInstaller @Args
 if ($LASTEXITCODE -ne 0) {
-    throw "Launcher compilation failed with exit code $LASTEXITCODE"
-}
-if (-not (Test-Path $Out)) {
-    throw "Launcher was not produced: $Out"
+    throw "PyInstaller failed with exit code $LASTEXITCODE"
 }
 
-$Info = Get-Item $Out
+$Exe = Join-Path $Dist "ClipperLauncher\ClipperLauncher.exe"
+if (-not (Test-Path $Exe)) {
+    throw "Launcher executable was not produced: $Exe"
+}
+
+$Size = [math]::Round(((Get-ChildItem (Split-Path $Exe) -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
 if (-not $Quiet) {
-    Write-Host ("Built {0} ({1:N0} bytes)" -f $Info.FullName, $Info.Length) -ForegroundColor Green
-    Write-Host "Not installed, registered, or published. Demonstrator artifact only."
+    Write-Host ("Launcher bundle: {0} ({1} MB)" -f $Exe, $Size) -ForegroundColor Green
 }
-
 [pscustomobject]@{
-    Path = $Info.FullName
-    Bytes = $Info.Length
-    Sha256 = (Get-FileHash $Info.FullName -Algorithm SHA256).Hash.ToLower()
+    Exe = $Exe
+    BundleDir = Split-Path $Exe
+    SizeMB = $Size
 }

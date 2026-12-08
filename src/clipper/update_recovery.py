@@ -338,8 +338,15 @@ def _load_journal(transaction_root: Path) -> dict:
     if _is_reparse(path):
         raise RecoveryRefused("activation journal is a reparse point")
     try:
-        value = json.loads(_read_bounded(path, MAX_MANIFEST_BYTES).decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = _read_bounded(path, MAX_MANIFEST_BYTES)
+    except RecoveryRefused:
+        raise
+    # PowerShell's Set-Content -Encoding UTF8 emits a BOM. Accept it rather than
+    # treating a correctly formed journal as corrupt.
+    text = raw.decode("utf-8-sig", errors="strict")
+    try:
+        value = json.loads(text)
+    except json.JSONDecodeError as exc:
         raise RecoveryRefused("activation journal is malformed") from exc
     if not isinstance(value, dict) or value.get("schema") != 1:
         raise RecoveryRefused("activation journal has an unsupported schema")

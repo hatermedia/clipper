@@ -1,4 +1,4 @@
-; Clipper native Windows installer (per-user, no admin)
+﻿; Clipper native Windows installer (per-user, no admin)
 Unicode true
 !include "MUI2.nsh"
 
@@ -476,11 +476,44 @@ cleanup_done:
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+!ifdef STABLE_LAUNCHER_DIR
+  ; Experimental stable entry. It lives in its own folder beside the payload so
+  ; an interrupted swap of $INSTDIR cannot remove the recoverer. The config is
+  ; provisioned here, not read from the payload tree or the environment.
+  CreateDirectory "${STABLE_LAUNCHER_DIR}"
+  ; Stage the launcher bundle inside the install tree first, then move it to its
+  ; own folder at run time. SetOutPath with an absolute target would bake the
+  ; build machine's path into the installer, so the source is always relative.
+  SetOutPath "$INSTDIR\_launcher_stage"
+  File /r "${STABLE_LAUNCHER_DIR_SRC}\*.*"
+  SetOutPath "$INSTDIR"
+  FileOpen $0 "${STABLE_LAUNCHER_DIR}\launcher.json" w
+  FileWrite $0 '{$\r$\n'
+  FileWrite $0 '  "schema": 1,$\r$\n'
+  FileWrite $0 '  "install_dir": "${INSTDIR}",$\r$\n'
+  FileWrite $0 '  "transaction_root": "${TRANSACTION_ROOT}",$\r$\n'
+  FileWrite $0 '  "exe_name": "Clipper.exe",$\r$\n'
+  FileWrite $0 '  "recovery_enabled": ${RECOVERY_ENABLED},$\r$\n'
+  FileWrite $0 '  "public_keys": [${PUBLIC_KEYS_JSON}]$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileClose $0
+  ; Move the staged bundle to its own folder, outside the payload tree. It must
+  ; not live inside $INSTDIR, or an interrupted swap would remove the recoverer.
+  CreateDirectory "${STABLE_LAUNCHER_DIR}"
+  CopyFiles /SILENT "$INSTDIR\_launcher_stage\*.*" "${STABLE_LAUNCHER_DIR}"
+  RMDir /r "$INSTDIR\_launcher_stage"
+  CreateShortCut "$SMPROGRAMS\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe" "route"
+  CreateShortCut "$DESKTOP\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe" "route"
+!else
   CreateShortCut "$SMPROGRAMS\Clipper.lnk" "$INSTDIR\${APPEXE}"
   CreateShortCut "$DESKTOP\Clipper.lnk" "$INSTDIR\${APPEXE}"
+!endif
 
   WriteRegStr HKCU "Software\Clipper" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Clipper" "Version" "${VERSION}"
+!ifdef STABLE_LAUNCHER_DIR
+  WriteRegStr HKCU "Software\Clipper" "StableLauncherDir" "${STABLE_LAUNCHER_DIR}"
+!endif
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe" "" "$INSTDIR\${APPEXE}"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper" "DisplayName" "Clipper"
@@ -585,6 +618,15 @@ un_close_ok:
   Sleep 1000
   Delete "$DESKTOP\Clipper.lnk"
   Delete "$SMPROGRAMS\Clipper.lnk"
+!ifdef STABLE_LAUNCHER_DIR
+  ; Remove the stable entry only from the exact folder this installer created.
+  ; Never recurse: the launcher folder is ours, but a non-recursive removal keeps
+  ; a stray user file from being destroyed.
+  Delete "${STABLE_LAUNCHER_DIR}\launcher.json"
+  Delete "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe"
+  RMDir /r "${STABLE_LAUNCHER_DIR}\_internal"
+  RMDir "${STABLE_LAUNCHER_DIR}"
+!endif
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"
   DeleteRegKey HKCU "Software\Clipper"
@@ -605,3 +647,4 @@ un_close_ok:
   !insertmacro CleanManagedSubdirs uninstall "Call un.DeleteTreeSafe"
   RMDir "$INSTDIR"
 SectionEnd
+

@@ -6,7 +6,13 @@ param(
     [string]$SigningKey = "",
     # Emit the compact-update base manifest from the exact tree NSIS packages.
     # Off by default: enabling it adds an asset, it does not change the installer.
-    [switch]$EmitCompactManifest
+    [switch]$EmitCompactManifest,
+    # Experimental: install the frozen stable launcher and point shortcuts at it.
+    # Off by default, so a normal release build is byte-identical to today's.
+    [string]$StableLauncherSource = "",
+    [string]$TransactionRoot = "",
+    [switch]$EnableRecovery,
+    [string[]]$RecoveryPublicKeys = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -102,9 +108,24 @@ if ($EmitCompactManifest) {
 
 Set-Location $PSScriptRoot
 Write-Host "Building ClipperSetup-$Version.exe ..." -ForegroundColor Cyan
-& $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "clipper.nsi"
+$MsiArgs = @("/V2", "/DVERSION=$Version", "/DVI_VERSION=$ViVersion")
+if ($StableLauncherSource) {
+    if (-not (Test-Path (Join-Path $StableLauncherSource "ClipperLauncher.exe"))) {
+        throw "Stable launcher source does not contain ClipperLauncher.exe: $StableLauncherSource"
+    }
+    $RootKey = Join-Path $Release "StableLauncher"
+    $TxRoot = if ($TransactionRoot) { $TransactionRoot } else { "$LOCALAPPDATA\Clipper" }
+    $RecoveryEnabled = if ($EnableRecovery) { "true" } else { "false" }
+    $KeysJson = ($RecoveryPublicKeys | ForEach-Object { "`"$_`"" }) -join ", "
+    $MsiArgs += "/DSTABLE_LAUNCHER_DIR=$RootKey"
+    $MsiArgs += "/DSTABLE_LAUNCHER_DIR_SRC=$StableLauncherSource"
+    $MsiArgs += "/DTRANSACTION_ROOT=$TxRoot"
+    $MsiArgs += "/DRECOVERY_ENABLED=$RecoveryEnabled"
+    $MsiArgs += "/DPUBLIC_KEYS_JSON=$KeysJson"
+    Write-Host "Provisioning stable launcher from $StableLauncherSource" -ForegroundColor Cyan
+}
+& $Makensis @MsiArgs "clipper.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
-
 $Setup = Join-Path $Release "ClipperSetup-$Version.exe"
 if (-not (Test-Path $Setup)) { throw "Installer not found: $Setup" }
 
