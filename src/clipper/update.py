@@ -1747,10 +1747,13 @@ def run_compact_update(
         raise CompactUpdateUnavailable("Not an installed build.")
 
     if not activate_now:
+        mapping_root = (
+            Path(state_root) if state_root is not None else _default_state_root()
+        )
         work_root = update_activate.prepare_activation_root(
             root,
             candidate.release.version,
-            state_root=Path(state_root) if state_root is not None else None,
+            state_root=mapping_root,
         )
         return stage_compact_update(candidate, archive, work_root)
 

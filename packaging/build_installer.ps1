@@ -122,6 +122,14 @@ foreach ($name in @(
     if (Test-Path $artifact) { $Artifacts += $artifact }
 }
 $Sums = Join-Path $Release "SHA256SUMS.txt"
+# When the compact manifest is emitted, the release job must also prune any stale
+# signature: a .sig made for an earlier checksum file would otherwise look
+# current next to a rewritten SHA256SUMS-<version>.txt.
+$VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
+if ($EmitCompactManifest) {
+    Remove-Item -LiteralPath "$VersionedSums.sig" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "$Sums.sig" -ErrorAction SilentlyContinue
+}
 $Names = @($Artifacts | ForEach-Object { Split-Path $_ -Leaf })
 $Lines = @()
 if (Test-Path $Sums) {
@@ -147,6 +155,21 @@ foreach ($artifact in $Artifacts) {
 Set-Content -Path $Sums -Value $Lines -Encoding ascii
 $VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
 Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
+if ($EmitCompactManifest) {
+    # The payload manifest is a release artifact in its own right: list it
+    # explicitly so the signed checksums describe it, then re-sign.
+    $ManifestPath = Join-Path $Release "ClipperManifest-$Version.json"
+    if (-not (Test-Path $ManifestPath)) {
+        throw "Compact manifest was not generated, so it cannot be listed: $ManifestPath"
+    }
+    $ManifestHash = (Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLower()
+    $ManifestName = Split-Path $ManifestPath -Leaf
+    $Lines = @($Lines | Where-Object { $_ -notmatch ("\s+" + [regex]::Escape($ManifestName) + "$") })
+    $Lines += "$ManifestHash  $ManifestName"
+    Set-Content -Path $Sums -Value $Lines -Encoding ascii
+    Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
+    Write-Host "Listed compact manifest: $ManifestName $ManifestHash" -ForegroundColor DarkGray
+}
 if ($SigningKey) {
     & $Python (Join-Path $PSScriptRoot "sign_release.py") sign $VersionedSums --key $SigningKey
     if ($LASTEXITCODE -ne 0) { throw "Signing $VersionedSums failed" }

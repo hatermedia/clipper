@@ -49,12 +49,33 @@ def test_manifest_emission_is_opt_in() -> None:
     assert "$EmitCompactManifest = $true" not in script
 
 
-def test_manifest_filename_is_versioned_and_matched_by_checksums() -> None:
+def test_manifest_is_listed_in_checksums_and_signature_is_pruned() -> None:
+    """Optional emission must not leave a stale .sig or an unlisted artifact."""
+
     script = _read("build_installer.ps1")
-    assert "ClipperManifest-$Version.json" in script
-    checksums = _read("checksums.ps1")
-    # checksums.ps1 includes any release file whose name contains the version.
-    assert '_ -like "*$Version*"' in checksums.replace("$_.Name -like", "_ -like")
+    # A stale signature for a rewritten sums file is removed before re-signing.
+    assert 'Remove-Item -LiteralPath "$VersionedSums.sig"' in script
+    assert 'Remove-Item -LiteralPath "$Sums.sig"' in script
+    # The manifest is added to both checksum files explicitly.
+    assert "$ManifestHash  $ManifestName" in script
+    assert "Listed compact manifest" in script
+
+
+def test_manifest_missing_at_checksum_time_fails_the_build() -> None:
+    script = _read("build_installer.ps1")
+    assert "so it cannot be listed" in script
+    # The throw statement guards the missing-manifest case.
+    marker = script.index("so it cannot be listed")
+    preceding = script[max(0, marker - 400):marker]
+    assert "throw" in preceding
+
+
+def test_checksums_still_cover_installer_and_zip() -> None:
+    """The manifest addition must not drop the primary artifacts."""
+
+    script = _read("build_installer.ps1")
+    assert "$Artifacts = @($Setup)" in script
+    assert '$Portable = Join-Path $Release "clipper-$Version-windows-x64-native.zip"' in script
 
 
 def test_manifest_generation_fails_the_build_on_error() -> None:
