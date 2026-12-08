@@ -1,4 +1,4 @@
-"""Frozen stable entry for Clipper launch and interrupted-update recovery.
+﻿"""Frozen stable entry for Clipper launch and interrupted-update recovery.
 
 This module is compiled into its own small executable that lives OUTSIDE the
 install payload tree, so it keeps working when the install directory itself is
@@ -75,7 +75,8 @@ def load_config(path: Path | None = None) -> ProvisionedConfig:
     if not path.is_file():
         raise EntryError(f"launcher config not found: {path}")
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        # PowerShell Set-Content -Encoding UTF8 writes a BOM; accept it.
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise EntryError(f"launcher config is unreadable: {path}") from exc
     if not isinstance(raw, dict) or raw.get("schema") != 1:
@@ -145,7 +146,7 @@ def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
     version = "0.9.8"
     try:
         journal = json.loads(
-            (config.transaction_root / "activation.json").read_text(encoding="utf-8")
+            (config.transaction_root / "activation.json").read_text(encoding="utf-8-sig")
         )
         version = str(journal.get("version") or version)
     except (OSError, ValueError):
@@ -234,3 +235,4 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # recovery errors and anything unexpected
         return emit({"error": f"{type(exc).__name__}: {exc}"}, 2)
     return 0
+

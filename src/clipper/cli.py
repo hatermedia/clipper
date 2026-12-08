@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import argparse
 import json
@@ -691,7 +691,7 @@ def _run_recover(argv: list[str]) -> int:
         journal = txn / "activation.json"
         if journal.is_file():
             try:
-                version = str(json.loads(journal.read_text(encoding="utf-8")).get("version") or version)
+                version = str(json.loads(journal.read_text(encoding="utf-8-sig")).get("version") or version)
             except (OSError, ValueError):
                 pass
         result = recover(
@@ -913,3 +913,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

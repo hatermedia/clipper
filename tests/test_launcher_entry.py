@@ -103,6 +103,19 @@ def test_config_accepts_a_well_formed_key(tmp_path: Path, keypair) -> None:
     assert config.public_keys == (keypair[1],)
 
 
+def test_config_accepts_a_utf8_bom(tmp_path: Path, keypair) -> None:
+    """PowerShell Set-Content -Encoding UTF8 emits a BOM; it must still load."""
+
+    path = tmp_path / "launcher.json"
+    body = json.dumps({
+        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "recovery_enabled": True, "public_keys": [keypair[1]],
+    })
+    path.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
+    config = launcher_entry.load_config(path)
+    assert config.recovery_enabled is True
+
+
 # --------------------------------------------------------------------------- #
 # Routing
 # --------------------------------------------------------------------------- #
