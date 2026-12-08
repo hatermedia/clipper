@@ -5627,13 +5627,17 @@ class MainWindow(QMainWindow):
 
         try:
             # The runner is a separate process with its own pinned keys. It waits
-            # for this PID, re-verifies the staged tree, and only then swaps.
+            # for this PID, re-verifies the staged tree, swaps, and only then
+            # starts the updated app exactly once. Passing --relaunch is what
+            # makes "Restart and install" actually restart: without it this
+            # process closes and no app opens again.
             subprocess.Popen(
                 [
                     handoff["runner"],
                     "--config", handoff["config"],
                     "--json", "apply",
                     "--wait-pid", str(handoff["wait_pid"]),
+                    "--relaunch",
                 ],
                 close_fds=True,
             )

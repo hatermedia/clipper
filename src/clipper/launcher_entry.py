@@ -211,6 +211,33 @@ def _install_has_provenance(install_dir: Path) -> bool:
     return first.strip().lower().startswith("clipper ") and len(first.strip()) > len("Clipper ")
 
 
+def _pid_alive(pid: int) -> bool:
+    """True only when *pid* names a live process. Never signals it.
+
+    ``os.kill(pid, 0)`` is the portable liveness probe, but Windows reports two
+    very different failures through it:
+
+    * a missing process raises ``OSError`` (``ERROR_INVALID_PARAMETER``);
+    * a live process this process may not open raises ``PermissionError``.
+
+    ``PermissionError`` subclasses ``OSError``, so the "alive but not ours" case
+    must be caught FIRST. Otherwise an access-denied running app is misread as
+    exited and the install gets replaced underneath it, which is exactly the
+    failure this wait exists to prevent.
+    """
+
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except PermissionError:
+        # Alive, just not something we are allowed to open or signal.
+        return True
+    except OSError:
+        return False
+    return True
+
+
 def _wait_for_exit(pid: int, timeout: float) -> bool:
     """Return True when *pid* is gone, False on timeout. Never signals it."""
 
@@ -220,19 +247,68 @@ def _wait_for_exit(pid: int, timeout: float) -> bool:
         return True
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        try:
-            os.kill(pid, 0)
-        except (OSError, ProcessLookupError):
+        if not _pid_alive(pid):
             return True
-        except PermissionError:
-            # Alive but not ours to signal; keep waiting.
-            pass
         time.sleep(0.25)
+    return not _pid_alive(pid)
+
+
+def _spawn_app(config: ProvisionedConfig) -> bool:
+    """Start the installed app detached. Returns False when it cannot start.
+
+    Used only after an activation has been verified, so this can never run an
+    unverified tree. It does not wait: the caller is the short-lived runner, not
+    the app's parent for the rest of the session.
+    """
+
+    exe = config.exe_path
+    if not exe.is_file():
+        return False
     try:
-        os.kill(pid, 0)
-    except (OSError, ProcessLookupError):
-        return True
-    return False
+        subprocess.Popen(
+            [str(exe)],
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
+        )
+    except OSError:
+        return False
+    return True
+
+
+def _authenticated_base_manifest(config: ProvisionedConfig, envelope: dict) -> dict:
+    """Return the signed manifest that describes the tree being replaced.
+
+    The compact scheme authenticates the *target* payload through the signed
+    envelope. The old tree needs the same treatment before it becomes the
+    rollback backup, so this binds it to the base digest and version the signed
+    envelope records. A tree that does not match is never adopted as the
+    known-good old version.
+    """
+
+    from clipper.update_manifest import (
+        ManifestError,
+        load_manifest_bytes,
+        manifest_digest,
+    )
+
+    expected_digest = str(envelope.get("base_manifest_sha256") or "")
+    base_version = str(envelope.get("base_version") or "")
+    if not expected_digest or not base_version:
+        raise EntryError("the signed update does not name the old version it replaces")
+
+    for candidate in sorted(config.transaction_root.glob("ClipperManifest-*.json")):
+        try:
+            manifest = load_manifest_bytes(candidate.read_bytes())
+        except (OSError, ManifestError):
+            continue
+        if str(manifest.get("version")) != base_version:
+            continue
+        if manifest_digest(manifest) != expected_digest:
+            continue
+        return manifest
+    raise EntryError(
+        "the signed manifest for the old version is missing or does not match"
+    )
 
 
 def apply_staged_update(
@@ -241,11 +317,13 @@ def apply_staged_update(
     wait_pid: int = 0,
     wait_timeout: float = 120.0,
     apply: bool = True,
+    relaunch: bool = False,
 ) -> dict:
-    """Swap a verified staged tree into place, after last-moment verification.
+    """Swap a verified staged tree into place, then restart the verified app.
 
-    This is the actual install step. It is deliberately separate from recovery and
-    never trusts the mutable journal for planning:
+    This is the actual install step behind "Restart and install". It is
+    deliberately separate from recovery and never trusts the mutable journal for
+    planning:
 
     * it reads the signed manifest, checksums, and signature from the transaction
       root and verifies them against the pinned keys, before and after the wait;
@@ -255,9 +333,16 @@ def apply_staged_update(
     * after the wait it re-verifies the stage again and re-binds the exact
       intended version, so files changed during the wait cannot slip through;
     * it requires the current install to carry real provenance (a BUILD_INFO
-      naming a version) before treating it as the known-good old tree;
+      naming a version) and to match the signed manifest for the old version
+      before treating it as the known-good old tree;
     * it never deletes: the previous tree becomes the journaled backup, and an
       interrupted swap is recovered by the independent `recover` path.
+
+    With ``relaunch=True`` it starts the newly installed app exactly once, but
+    only after activation committed and the live tree verifies against the signed
+    target manifest. A swap that fails simply leaves the old app in place, so the
+    user can launch it again; a commit whose relaunch cannot start is reported so
+    the caller can tell the user to open Clipper themselves.
 
     With ``apply=False`` it performs all validation and returns the plan, which is
     what the desktop uses to decide whether to show the button.
@@ -315,6 +400,7 @@ def apply_staged_update(
         "staging_root": str(staging_root),
         "install_dir": str(config.install_dir),
         "applied": False,
+        "relaunched": False,
     }
     if not apply:
         return plan
@@ -325,18 +411,36 @@ def apply_staged_update(
         raise EntryError("Clipper did not exit; refusing to replace the install")
 
     try:
+        envelope_bytes = envelope_path.read_bytes()
         target_manifest = verify_signed_envelope(inputs, envelope_path, config.public_keys)
         if str(target_manifest.get("version")) != version:
             raise EntryError("signed envelope changed while waiting; refusing to install")
         verify_backup_matches_manifest(staging_root, target_manifest, allow_extra=False)
+        # Parse the exact bytes that were just verified, and refuse if the file
+        # changed underneath the check, so the base it names cannot be swapped in
+        # the gap between verification and planning.
+        if envelope_path.read_bytes() != envelope_bytes:
+            raise EntryError("signed envelope changed while waiting; refusing to install")
+        envelope = json.loads(envelope_bytes.decode("utf-8"))
     except EntryError:
         raise
     except Exception as exc:  # noqa: BLE001
         raise EntryError(f"staged update changed while waiting: {exc}") from exc
+
     # The tree being replaced must look like a real install, so we do not treat an
-    # arbitrary folder as the known-good old version.
+    # arbitrary folder as the known-good old version, and it must match the signed
+    # old-version manifest the envelope authenticated.
     if not _install_has_provenance(config.install_dir):
         raise EntryError("the current install has no version provenance; refusing")
+    base_manifest = _authenticated_base_manifest(config, envelope)
+    try:
+        base_verified = verify_backup_matches_manifest(
+            config.install_dir, base_manifest, allow_extra=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise EntryError(
+            f"the current install does not match its signed manifest: {exc}"
+        ) from exc
 
     try:
         result = activate(
@@ -344,14 +448,34 @@ def apply_staged_update(
             staging_root,
             target_manifest,
             version=version,
-            base_version="",
+            base_version=str(base_manifest.get("version") or ""),
             state_root=config.transaction_root,
         )
     except (ActivationError, ActivationBlocked) as exc:
+        # Activation restores the old tree before raising, so the previous app is
+        # intact and can simply be launched again: no relaunch here.
         raise EntryError(str(exc)) from exc
 
     plan["applied"] = result.state == STATE_COMMITTED
     plan["state"] = result.state
+    plan["base_verified_files"] = base_verified
+    if not plan["applied"]:
+        return plan
+
+    # Prove the live tree is the signed target before starting anything. This is
+    # the last gate between "committed" and "run it".
+    try:
+        verify_backup_matches_manifest(
+            config.install_dir, target_manifest, allow_extra=True
+        )
+    except Exception as exc:  # noqa: BLE001
+        plan["relaunch_error"] = f"committed tree failed verification: {exc}"
+        return plan
+
+    if relaunch:
+        plan["relaunched"] = _spawn_app(config)
+        if not plan["relaunched"]:
+            plan["relaunch_error"] = "the updated app could not be started"
     return plan
 
 
@@ -404,6 +528,8 @@ def main(argv: list[str] | None = None) -> int:
 
     app = sub.add_parser("apply")
     app.add_argument("--wait-pid", type=int, default=0)
+    app.add_argument("--relaunch", action="store_true",
+                     help="start the updated app once after a verified commit")
     app.add_argument("--plan-only", action="store_true",
                      help="validate and report; do not replace anything")
 
@@ -429,10 +555,19 @@ def main(argv: list[str] | None = None) -> int:
                 config,
                 wait_pid=int(args.wait_pid),
                 apply=not bool(args.plan_only),
+                relaunch=bool(args.relaunch) and not bool(args.plan_only),
             )
-            return emit({"applied": bool(result.get("applied")), **{
-                k: result.get(k) for k in ("version", "verified_files", "state")
-            }}, 0)
+            # A committed swap that could not relaunch is still an installed
+            # update, but the user must be told to open Clipper themselves, so
+            # that case exits non-zero with a clear reason instead of looking
+            # like a silent no-op.
+            relaunch_error = result.get("relaunch_error")
+            payload = {"applied": bool(result.get("applied")), **{
+                k: result.get(k) for k in ("version", "verified_files", "state", "relaunched")
+            }}
+            if relaunch_error:
+                payload["relaunch_error"] = relaunch_error
+            return emit(payload, 3 if relaunch_error and result.get("applied") else 0)
         if args.command == "launch":
             return launch(config, argv=list(getattr(args, "app_args", []) or []))
         if args.command == "route":

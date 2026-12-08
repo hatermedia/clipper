@@ -1516,6 +1516,79 @@ def test_declining_the_busy_confirm_keeps_the_install_pending(monkeypatch) -> No
     assert not any(item[0] == "launch" for item in calls)
     assert not any(item[0] == "close" for item in calls)
     assert fake._update_shutdown is False
+
+
+def _compact_fake(monkeypatch, *, staged: bool = True):
+    """A fake window wired for the compact Restart-and-install handoff."""
+
+    from types import SimpleNamespace
+
+    import clipper.desktop as desktop
+
+    fake, calls, state, _tokens = _fake_window(monkeypatch, installed=True)
+    spawned: list[list[str]] = []
+
+    handoff = {
+        "runner": "C:/Programs/ClipperLauncher/ClipperLauncher.exe",
+        "config": "C:/Programs/ClipperLauncher/launcher.json",
+        "wait_pid": 4242,
+    }
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "hand_off_to_runner",
+        lambda *args, **kwargs: handoff,
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer.update,
+        "_default_state_root",
+        lambda: Path("C:/ClipperData"),
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer.update,
+        "_local_install_root",
+        lambda: Path("C:/Programs/Clipper"),
+    )
+    monkeypatch.setattr(
+        desktop,
+        "subprocess",
+        SimpleNamespace(
+            Popen=lambda cmd, **kwargs: (
+                spawned.append(list(cmd)) or SimpleNamespace(pid=1)
+            )
+        ),
+    )
+    monkeypatch.setattr(desktop, "os", SimpleNamespace(getpid=lambda: 4242))
+    fake._compact_staged = {"version": "9.9.9"} if staged else {}
+    fake._compact_failed = lambda message, generation: calls.append(
+        ("compact_failed", message)
+    )
+    setattr(fake, "_install_compact", MainWindow._install_compact.__get__(fake))
+    return fake, calls, state, spawned
+
+
+def test_compact_install_hands_off_with_relaunch_so_the_app_reopens(monkeypatch) -> None:
+    """The runner must be told to restart; otherwise the app closes and stays closed."""
+
+    fake, calls, state, spawned = _compact_fake(monkeypatch)
+    MainWindow._install_compact(fake, _release())
+    assert len(spawned) == 1, "the runner must be started exactly once"
+    command = spawned[0]
+    assert command[0].endswith("ClipperLauncher.exe")
+    assert "apply" in command
+    assert "--wait-pid" in command and "4242" in command
+    assert "--relaunch" in command, "the handoff must ask the runner to restart the app"
+    assert fake._update_shutdown is True
+    # The window is only closed on a timer so the label can paint first.
+    assert any(item[0] == "enabled" and item[1] is False for item in calls)
+
+
+def test_compact_install_without_a_staged_tree_never_starts_the_runner(monkeypatch) -> None:
+    fake, calls, state, spawned = _compact_fake(monkeypatch, staged=False)
+    MainWindow._install_compact(fake, _release())
+    assert spawned == []
+    assert any(item[0] == "compact_failed" for item in calls)
+
+
 def test_pending_verify_worker_never_launches_after_shutdown(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()

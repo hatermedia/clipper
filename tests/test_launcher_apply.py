@@ -42,19 +42,36 @@ def _tree(root: Path, tag: str, version: str = "9.9.9") -> Path:
     return root
 
 
-def _signed(secret: bytes, stage: Path, txn: Path, version: str = "9.9.9") -> None:
+def _signed(
+    secret: bytes,
+    stage: Path,
+    txn: Path,
+    version: str = "9.9.9",
+    *,
+    base_dir: Path | None = None,
+    base_version: str = "9.9.8",
+) -> None:
     """Write a signed envelope whose target manifest describes *stage*.
 
     The compact scheme signs the envelope, so this mirrors what
     ``compact_offer.stage_for_runner`` writes: envelope, checksums, signature.
+    It also writes the signed base manifest, because the runner authenticates the
+    tree it is about to replace against it before creating a backup.
     """
 
     manifest = update_manifest.build_manifest(stage, version)
+    base_manifest = update_manifest.build_manifest(
+        base_dir if base_dir is not None else Path(stage).parents[1] / "Programs" / "Clipper",
+        base_version,
+    )
+    base_bytes = update_manifest.canonical_manifest_bytes(base_manifest)
+    (txn / f"ClipperManifest-{base_version}.json").write_bytes(base_bytes)
     envelope = {
         "schema": 1,
         "kind": "clipper-update-payload",
-        "base_version": "9.9.8",
+        "base_version": base_version,
         "target_version": version,
+        "base_manifest_sha256": update_manifest.manifest_digest(base_manifest),
         "target_manifest_sha256": update_manifest.manifest_digest(manifest),
         "target_manifest": manifest,
     }
@@ -62,6 +79,7 @@ def _signed(secret: bytes, stage: Path, txn: Path, version: str = "9.9.9") -> No
     (txn / f"ClipperPayload-{version}.json").write_bytes(env_bytes)
     sums = (
         f"{hashlib.sha256(env_bytes).hexdigest()}  ClipperPayload-{version}.json\n"
+        f"{hashlib.sha256(base_bytes).hexdigest()}  ClipperManifest-{base_version}.json\n"
     ).encode()
     (txn / f"SHA256SUMS-{version}.txt").write_bytes(sums)
     (txn / f"SHA256SUMS-{version}.txt.sig").write_bytes(signing.sign(secret, sums))
@@ -75,7 +93,7 @@ def _layout(tmp_path: Path, pinned) -> dict:
     txn.mkdir()
     stage = txn / "staged"
     _tree(stage, "new", "9.9.9")
-    _signed(secret, stage, txn)
+    _signed(secret, stage, txn, base_dir=install)
     (txn / "activation.json").write_bytes(json.dumps({
         "schema": 1, "version": "9.9.9", "base_version": "9.9.8",
         "target_manifest_sha256": "0" * 64,
@@ -176,12 +194,257 @@ def test_recovery_stays_independent_after_a_failed_apply(tmp_path, pinned) -> No
     assert list(at["txn"].glob("ClipperPayload-*.json"))
 
 
+# --------------------------------------------------------------------------- #
+# Old-tree authentication
+# --------------------------------------------------------------------------- #
+def test_apply_refuses_an_old_tree_that_does_not_match_its_signed_manifest(
+    tmp_path, pinned
+) -> None:
+    """The backup must match the signed old-version manifest, not just BUILD_INFO."""
+
+    at = _layout(tmp_path, pinned)
+    # Provenance still says Clipper 9.9.8, but the bytes are not the signed tree.
+    _write(at["install"], "_internal/clipper/core.pyd", b"SWAPPED-UNDER-US")
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.apply_staged_update(at["cfg"], wait_pid=0, apply=True)
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+    assert at["stage"].is_dir()
+
+
+def test_apply_refuses_when_the_signed_base_manifest_is_missing(tmp_path, pinned) -> None:
+    at = _layout(tmp_path, pinned)
+    (at["txn"] / "ClipperManifest-9.9.8.json").unlink()
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.apply_staged_update(at["cfg"], wait_pid=0, apply=True)
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+
+
+# --------------------------------------------------------------------------- #
+# Wait semantics
+# --------------------------------------------------------------------------- #
+def test_pid_alive_treats_access_denied_as_alive(monkeypatch) -> None:
+    """A live process we may not open must never be reported as exited.
+
+    ``PermissionError`` subclasses ``OSError``, so a broad OSError check would
+    misread an access-denied running app as gone and replace the install under
+    it. This pins the branch order that prevents that.
+    """
+
+    def denied(pid: int, sig: int) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(launcher_entry.os, "kill", denied)
+    assert launcher_entry._pid_alive(4242) is True
+    # And _wait_for_exit must therefore time out rather than report "gone".
+    assert launcher_entry._wait_for_exit(4242, 0.2) is False
+
+
+def test_pid_alive_treats_a_missing_process_as_exited(monkeypatch) -> None:
+    def missing(pid: int, sig: int) -> None:
+        raise OSError(22, "The parameter is incorrect")
+
+    monkeypatch.setattr(launcher_entry.os, "kill", missing)
+    assert launcher_entry._pid_alive(4242) is False
+    assert launcher_entry._wait_for_exit(4242, 5.0) is True
+
+
+def test_wait_for_exit_returns_when_the_process_exits(monkeypatch) -> None:
+    """A process observed gone during the wait is reported exited."""
+
+    calls = {"n": 0}
+
+    def alive(pid: int) -> bool:
+        calls["n"] += 1
+        return calls["n"] < 2
+
+    monkeypatch.setattr(launcher_entry, "_pid_alive", alive)
+    assert launcher_entry._wait_for_exit(4242, 5.0) is True
+    assert calls["n"] == 2
+    # A zero PID means "no app to wait for" and is never polled.
+    assert launcher_entry._wait_for_exit(0, 0.0) is True
+
+
+# --------------------------------------------------------------------------- #
+# Restart semantics: relaunch only a verified tree, exactly once
+# --------------------------------------------------------------------------- #
+def _spy_spawn(monkeypatch) -> list:
+    started: list = []
+
+    def spawn(config):
+        started.append(config.exe_path)
+        return True
+
+    monkeypatch.setattr(launcher_entry, "_spawn_app", spawn)
+    return started
+
+
+def test_apply_relaunches_the_verified_new_app_once(tmp_path, pinned, monkeypatch) -> None:
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    result = launcher_entry.apply_staged_update(
+        at["cfg"], wait_pid=0, apply=True, relaunch=True
+    )
+    assert result["applied"] is True
+    assert result["relaunched"] is True
+    # Exactly one launch, of the now-live new tree.
+    assert started == [at["install"] / "Clipper.exe"]
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+
+
+def test_apply_does_not_relaunch_when_not_asked(tmp_path, pinned, monkeypatch) -> None:
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    result = launcher_entry.apply_staged_update(at["cfg"], wait_pid=0, apply=True)
+    assert result["applied"] is True
+    assert result["relaunched"] is False
+    assert started == []
+
+
+def test_apply_never_relaunches_an_unverified_target(tmp_path, pinned, monkeypatch) -> None:
+    """A tampered stage is refused and nothing new is started."""
+
+    at = _layout(tmp_path, pinned)
+    _write(at["stage"], "_internal/clipper/core.pyd", b"TAMPERED")
+    started = _spy_spawn(monkeypatch)
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.apply_staged_update(
+            at["cfg"], wait_pid=0, apply=True, relaunch=True
+        )
+    assert started == []
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+
+
+def test_apply_never_relaunches_when_the_old_app_will_not_exit(
+    tmp_path, pinned, monkeypatch
+) -> None:
+    """A still-running app means no swap and no launch; the old app is untouched."""
+
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.apply_staged_update(
+            at["cfg"], wait_pid=os.getpid(), wait_timeout=0.4, apply=True, relaunch=True
+        )
+    assert started == []
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+    assert at["stage"].is_dir()
+
+
+def test_apply_plan_only_never_launches(tmp_path, pinned, monkeypatch) -> None:
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    plan = launcher_entry.apply_staged_update(
+        at["cfg"], wait_pid=0, apply=False, relaunch=True
+    )
+    assert plan["applied"] is False
+    assert plan["relaunched"] is False
+    assert started == []
+
+
+def test_apply_reports_a_failed_relaunch_without_undoing_the_install(
+    tmp_path, pinned, monkeypatch
+) -> None:
+    """A committed swap that cannot reopen the app is reported, not rolled back."""
+
+    at = _layout(tmp_path, pinned)
+    monkeypatch.setattr(launcher_entry, "_spawn_app", lambda config: False)
+    result = launcher_entry.apply_staged_update(
+        at["cfg"], wait_pid=0, apply=True, relaunch=True
+    )
+    assert result["applied"] is True
+    assert result["relaunched"] is False
+    assert result["relaunch_error"]
+    # The update is installed; the user just has to open Clipper themselves.
+    assert (at["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+
+
+def test_spawn_app_refuses_a_missing_executable(tmp_path, pinned) -> None:
+    at = _layout(tmp_path, pinned)
+    (at["install"] / "Clipper.exe").unlink()
+    assert launcher_entry._spawn_app(at["cfg"]) is False
+
+
+def test_cli_apply_relaunch_flag_maps_to_the_option(tmp_path, pinned, monkeypatch, capsys) -> None:
+    """The desktop invokes ``apply --relaunch``; the CLI must honour it exactly once."""
+
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    cfg_path = tmp_path / "launcher.json"
+    cfg_path.write_text(json.dumps({
+        "schema": 1,
+        "install_dir": str(at["install"]),
+        "transaction_root": str(at["txn"]),
+        "exe_name": "Clipper.exe",
+        "recovery_enabled": True,
+        "public_keys": list(at["cfg"].public_keys),
+    }), encoding="utf-8")
+    # Pin the key the fixture signed with so config provisioning accepts it.
+    monkeypatch.setattr(launcher_entry, "BUILTIN_PUBLIC_KEYS", (pinned[1],))
+
+    code = launcher_entry.main([
+        "--config", str(cfg_path), "--json", "apply", "--wait-pid", "0", "--relaunch",
+    ])
+    assert code == 0
+    assert started == [at["install"] / "Clipper.exe"]
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["applied"] is True
+    assert payload["relaunched"] is True
+
+
+def test_cli_apply_without_relaunch_does_not_start_the_app(tmp_path, pinned, monkeypatch) -> None:
+    at = _layout(tmp_path, pinned)
+    started = _spy_spawn(monkeypatch)
+    cfg_path = tmp_path / "launcher.json"
+    cfg_path.write_text(json.dumps({
+        "schema": 1,
+        "install_dir": str(at["install"]),
+        "transaction_root": str(at["txn"]),
+        "exe_name": "Clipper.exe",
+        "public_keys": list(at["cfg"].public_keys),
+    }), encoding="utf-8")
+    monkeypatch.setattr(launcher_entry, "BUILTIN_PUBLIC_KEYS", (pinned[1],))
+
+    code = launcher_entry.main(["--config", str(cfg_path), "apply", "--wait-pid", "0"])
+    assert code == 0
+    assert started == []
+
+
+def test_cli_apply_exits_nonzero_when_relaunch_fails(tmp_path, pinned, monkeypatch, capsys) -> None:
+    """A committed install that could not restart is a distinct, visible outcome."""
+
+    at = _layout(tmp_path, pinned)
+    monkeypatch.setattr(launcher_entry, "_spawn_app", lambda config: False)
+    cfg_path = tmp_path / "launcher.json"
+    cfg_path.write_text(json.dumps({
+        "schema": 1,
+        "install_dir": str(at["install"]),
+        "transaction_root": str(at["txn"]),
+        "exe_name": "Clipper.exe",
+        "public_keys": list(at["cfg"].public_keys),
+    }), encoding="utf-8")
+    monkeypatch.setattr(launcher_entry, "BUILTIN_PUBLIC_KEYS", (pinned[1],))
+
+    code = launcher_entry.main([
+        "--config", str(cfg_path), "--json", "apply", "--wait-pid", "0", "--relaunch",
+    ])
+    assert code == 3
+    payload = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert payload["applied"] is True
+    assert payload["relaunched"] is False
+    assert payload["relaunch_error"]
+
+
 def test_build_does_not_import_subprocess_for_apply() -> None:
     """The apply path must not shell out; it uses the in-process transaction."""
 
     source = (Path(__file__).resolve().parents[1] / "src" / "clipper" / "launcher_entry.py").read_text(encoding="utf-8")
-    # launcher_entry does use subprocess for launch(), which is expected.
+    # launcher_entry does use subprocess for launch(), which is expected, and a
+    # detached start in _spawn_app, which is the restart step itself.
     assert "def apply_staged_update" in source
     apply_body = source[source.index("def apply_staged_update"):]
     apply_body = apply_body[: apply_body.index("\ndef route(")]
+    # The swap path never shells out to an installer or a PowerShell helper; the
+    # only process it starts is the verified app in _spawn_app.
     assert "subprocess" not in apply_body
+    assert "Start-Process" not in apply_body
+    assert "powershell" not in apply_body.lower()
