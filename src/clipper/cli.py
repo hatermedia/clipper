@@ -548,6 +548,105 @@ def _run_batch(args: argparse.Namespace) -> int:
     return 4 if had_errors else 0
 
 
+def _run_stage_compact(args: argparse.Namespace) -> int:
+    """Internal compact-update staging (and optional activation) command.
+
+    This is the only place the compact path is reachable from the CLI. By default
+    it stages and never installs. ``--activate`` performs the real journaled swap
+    and is refused unless the build is enabled with a trusted key.
+
+    Every outcome other than a successful action prints the fallback instruction:
+    the full installer remains the supported way to update.
+    """
+
+    from .update import (
+        ActivationJournal,
+        CompactUpdateUnavailable,
+        ManifestError,
+        UpdateError,
+        check_for_update,
+        download_compact_payload,
+        plan_compact_update,
+        run_compact_update,
+    )
+
+    def _fallback(reason: str) -> int:
+        payload = {
+            "compact": False,
+            "reason": reason,
+            "fallback": "full_installer",
+            "installable": False,
+            "instruction": "Run 'clipper update --install' to use the full installer.",
+        }
+        if args.json:
+            print(json.dumps(payload))
+        else:
+            print(f"Compact update unavailable ({reason}).", file=sys.stderr)
+            print(payload["instruction"], file=sys.stderr)
+        return 1
+
+    try:
+        release = check_for_update()
+    except UpdateError:
+        return _fallback("update_check_failed")
+    if release is None:
+        if args.json:
+            print(json.dumps({"current": __version__, "update": False}))
+        else:
+            print(f"Clipper {__version__} is up to date.")
+        return 0
+
+    candidate = plan_compact_update(release)
+    if not candidate.eligible:
+        return _fallback(candidate.reason)
+
+    try:
+        result = run_compact_update(
+            candidate,
+            state_root=args.payload_work_root,
+            activate_now=bool(args.activate),
+        )
+    except (UpdateError, CompactUpdateUnavailable, ManifestError) as exc:
+        return _fallback(f"staging_failed: {type(exc).__name__}")
+
+    if isinstance(result, ActivationJournal):
+        payload = {
+            "compact": True,
+            "activated": True,
+            "version": release.version,
+            "state": result.state,
+            "install_dir": str(result.install_dir),
+            "detail": result.detail,
+        }
+        if args.json:
+            print(json.dumps(payload))
+        else:
+            print(f"Activated Clipper {release.version} in place.")
+            print(f"  state: {result.state}")
+        return 0
+
+    payload = {
+        "compact": True,
+        "installable": False,
+        "version": release.version,
+        "plan": candidate.plan_summary,
+        "staging_root": str(result.staging_root),
+        "verified_files": result.verified_files,
+        "note": (
+            "Staged only. Nothing was installed and no installer was run. "
+            "Pass --activate to perform the journaled swap."
+        ),
+    }
+    if args.json:
+        print(json.dumps(payload))
+    else:
+        print(f"Staged Clipper {release.version} compact payload.")
+        print(f"  staging root: {result.staging_root}")
+        print(f"  verified files: {result.verified_files}")
+        print("  Nothing was installed. Pass --activate to swap it in.", file=sys.stderr)
+    return 0
+
+
 def _run_update(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="clipper update",
@@ -560,7 +659,25 @@ def _run_update(argv: list[str]) -> int:
     )
     parser.add_argument("--yes", action="store_true", help="skip the install confirmation")
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--stage-compact",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--activate",
+        action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--payload-work-root",
+        default=None,
+        help=argparse.SUPPRESS,
+    )
     args = parser.parse_args(argv)
+
+    if args.stage_compact:
+        return _run_stage_compact(args)
 
     try:
         from .update import (

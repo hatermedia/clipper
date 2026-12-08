@@ -33,6 +33,16 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .update_activate import ActivationBlocked, ActivationJournal
+from .update_manifest import (
+    ManifestError,
+    StageResult,
+    diff_manifests,
+    load_manifest_bytes,
+    manifest_digest,
+    stage_payload,
+    verify_base,
+)
 
 GITHUB_REPO = "hatermedia/clipper"
 # Update metadata is only ever read from this fixed origin. Never build an API
@@ -105,6 +115,16 @@ class ReleaseInfo:
     checksums_url: str | None = None
     signature_name: str | None = None
     signature_url: str | None = None
+    # Compact update payload assets. Absent on every release published so far;
+    # the manifest names the exact base version it applies to.
+    payload_name: str | None = None
+    payload_url: str | None = None
+    payload_size: int = 0
+    payload_envelope_name: str | None = None
+    payload_envelope_url: str | None = None
+    payload_base_version: str | None = None
+    payload_base_manifest_name: str | None = None
+    payload_base_manifest_url: str | None = None
 
     @property
     def has_installer(self) -> bool:
@@ -117,6 +137,18 @@ class ReleaseInfo:
     @property
     def has_signature(self) -> bool:
         return bool(self.signature_url and self.signature_name)
+
+    @property
+    def has_compact_payload(self) -> bool:
+        return bool(
+            self.payload_url
+            and self.payload_name
+            and self.payload_envelope_url
+            and self.payload_envelope_name
+            and self.payload_base_manifest_url
+            and self.payload_base_manifest_name
+            and self.payload_base_version
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +165,14 @@ class ReleaseInfo:
             "checksums_url": self.checksums_url,
             "signature_name": self.signature_name,
             "signature_url": self.signature_url,
+            "payload_name": self.payload_name,
+            "payload_url": self.payload_url,
+            "payload_size": self.payload_size,
+            "payload_envelope_name": self.payload_envelope_name,
+            "payload_envelope_url": self.payload_envelope_url,
+            "payload_base_version": self.payload_base_version,
+            "payload_base_manifest_name": self.payload_base_manifest_name,
+            "payload_base_manifest_url": self.payload_base_manifest_url,
         }
 
     @classmethod
@@ -162,6 +202,38 @@ class ReleaseInfo:
             ),
             signature_url=(
                 str(value["signature_url"]) if value.get("signature_url") else None
+            ),
+            payload_name=(
+                str(value["payload_name"]) if value.get("payload_name") else None
+            ),
+            payload_url=(
+                str(value["payload_url"]) if value.get("payload_url") else None
+            ),
+            payload_size=max(0, _safe_int(value.get("payload_size", 0), 0)),
+            payload_envelope_name=(
+                str(value["payload_envelope_name"])
+                if value.get("payload_envelope_name")
+                else None
+            ),
+            payload_envelope_url=(
+                str(value["payload_envelope_url"])
+                if value.get("payload_envelope_url")
+                else None
+            ),
+            payload_base_version=(
+                str(value["payload_base_version"])
+                if value.get("payload_base_version")
+                else None
+            ),
+            payload_base_manifest_name=(
+                str(value["payload_base_manifest_name"])
+                if value.get("payload_base_manifest_name")
+                else None
+            ),
+            payload_base_manifest_url=(
+                str(value["payload_base_manifest_url"])
+                if value.get("payload_base_manifest_url")
+                else None
             ),
         )
 
@@ -275,6 +347,38 @@ def _installer_name_version(name: str) -> str | None:
 
 
 _VERSION_COMPONENT_RE = re.compile(r"[0-9][0-9A-Za-z._+-]*\Z")
+
+# Compact payload asset names. Fixed, version-and-base stamped, and validated with
+# the same path rules as any other release asset name.
+_PAYLOAD_NAME_RE = re.compile(
+    r"ClipperPayload-([A-Za-z0-9][A-Za-z0-9._-]*)\.zip\Z", re.IGNORECASE
+)
+_PAYLOAD_ENVELOPE_NAME_RE = re.compile(
+    r"ClipperPayload-([A-Za-z0-9][A-Za-z0-9._-]*)\.json\Z", re.IGNORECASE
+)
+_BASE_MANIFEST_NAME_RE = re.compile(
+    r"ClipperManifest-([A-Za-z0-9][A-Za-z0-9._-]*)\.json\Z", re.IGNORECASE
+)
+
+
+def _safe_asset_name(name: str | None, pattern: re.Pattern[str], kind: str) -> str:
+    """Validate a release asset filename for the compact payload family."""
+
+    candidate = str(name or "")
+    if (
+        not candidate
+        or candidate in {".", ".."}
+        or any(ord(char) < 32 for char in candidate)
+        or any(char in candidate for char in ("/", "\\", ":"))
+        or Path(candidate).name != candidate
+        or not pattern.fullmatch(candidate)
+    ):
+        raise UpdateError(f"Unsafe {kind} asset name: {candidate!r}")
+    if Path(candidate).stem.upper() in _WINDOWS_RESERVED_NAMES:
+        raise UpdateError(f"Reserved {kind} asset name: {candidate!r}")
+    if candidate.endswith((" ", ".")):
+        raise UpdateError(f"Invalid {kind} asset name: {candidate!r}")
+    return candidate
 
 
 def _safe_version_dir(version: str) -> str:
@@ -428,6 +532,64 @@ def _release_from_payload(payload: dict[str, Any]) -> ReleaseInfo:
     signature_url = str(signature.get("browser_download_url")) if signature else None
     if signature_url:
         _validate_https_url(signature_url)
+
+    # Compact payload trio: payload zip, its envelope, and the base manifest for
+    # the exact prior version. All three are all-or-nothing: a partial set is
+    # treated as absent, so the updater falls back to the full installer rather
+    # than acting on an incomplete taxonomy.
+    def _asset(entry: dict[str, Any] | None, pattern: re.Pattern[str], kind: str):
+        if entry is None:
+            return None, None, 0
+        name = _safe_asset_name(str(entry.get("name", "")), pattern, kind)
+        url = str(entry.get("browser_download_url") or "")
+        _validate_https_url(url)
+        return name, url, max(0, _safe_int(entry.get("size", 0), 0))
+
+    payload_asset = next(
+        (item for item in assets if _PAYLOAD_NAME_RE.fullmatch(str(item.get("name", "")))),
+        None,
+    )
+    envelope_asset = next(
+        (item for item in assets if _PAYLOAD_ENVELOPE_NAME_RE.fullmatch(str(item.get("name", "")))),
+        None,
+    )
+    base_manifest_asset = next(
+        (
+            item
+            for item in assets
+            if _BASE_MANIFEST_NAME_RE.fullmatch(str(item.get("name", "")))
+        ),
+        None,
+    )
+
+    payload_name = payload_url = envelope_name = envelope_url = None
+    base_manifest_name = base_manifest_url = None
+    payload_size = 0
+    base_version = None
+    if payload_asset and envelope_asset and base_manifest_asset:
+        payload_name, payload_url, payload_size = _asset(
+            payload_asset, _PAYLOAD_NAME_RE, "payload"
+        )
+        envelope_name, envelope_url, _ = _asset(
+            envelope_asset, _PAYLOAD_ENVELOPE_NAME_RE, "payload envelope"
+        )
+        base_manifest_name, base_manifest_url, _ = _asset(
+            base_manifest_asset, _BASE_MANIFEST_NAME_RE, "base manifest"
+        )
+        payload_version = _PAYLOAD_NAME_RE.fullmatch(payload_name or "").group(1)  # type: ignore[union-attr]
+        base_version = _BASE_MANIFEST_NAME_RE.fullmatch(  # type: ignore[union-attr]
+            base_manifest_name or ""
+        ).group(1)
+        # The payload must be built for exactly this release, and the base manifest
+        # must describe a *different, older* version. Anything else is not a pair
+        # this updater can reason about.
+        if parse_version(payload_version) != parse_version(version):
+            raise UpdateError(
+                "The compact payload is not built for this release version."
+            )
+        if parse_version(base_version) >= parse_version(version):
+            raise UpdateError("The compact payload names a base that is not older.")
+
     return ReleaseInfo(
         version=tag.lstrip("vV"),
         tag=tag,
@@ -442,6 +604,14 @@ def _release_from_payload(payload: dict[str, Any]) -> ReleaseInfo:
         checksums_url=checksums_url,
         signature_name=str(signature.get("name")) if signature else None,
         signature_url=signature_url,
+        payload_name=payload_name,
+        payload_url=payload_url,
+        payload_size=payload_size,
+        payload_envelope_name=envelope_name,
+        payload_envelope_url=envelope_url,
+        payload_base_version=base_version,
+        payload_base_manifest_name=base_manifest_name,
+        payload_base_manifest_url=base_manifest_url,
     )
 
 
@@ -996,6 +1166,18 @@ def _require_bound_assets(release: ReleaseInfo) -> None:
         _validate_github_asset_url(
             release.signature_url or "", tag, release.signature_name or ""
         )
+    if release.payload_url:
+        _validate_github_asset_url(
+            release.payload_url, tag, release.payload_name or ""
+        )
+    if release.payload_envelope_url:
+        _validate_github_asset_url(
+            release.payload_envelope_url, tag, release.payload_envelope_name or ""
+        )
+    if release.payload_base_manifest_url:
+        _validate_github_asset_url(
+            release.payload_base_manifest_url, tag, release.payload_base_manifest_name or ""
+        )
 
 
 # Releases in this process are only ever read from the fixed GitHub API origin.
@@ -1179,6 +1361,447 @@ def verified_installer_digest(installer: Path | str) -> str | None:
         return _verified_digest(Path(installer))
     except (OSError, ValueError):
         return None
+
+
+# --------------------------------------------------------------------------- #
+# Compact payload: eligibility, download, and verified staging
+# --------------------------------------------------------------------------- #
+# Compact payloads are an internal, incomplete mechanism. ``COMPACT_UPDATES`` is
+# the single switch an operator controls. It stays False unless a build is
+# explicitly prepared for it, and it can never be satisfied without trusted
+# signing keys, because the compact path reuses the signed checksum chain.
+COMPACT_UPDATES = False
+
+# Download ceiling for the compact archive. It is far below the installer cap,
+# and the exact size is pinned by the signed checksum file anyway.
+MAX_PAYLOAD_BYTES = 256 * 1024 * 1024
+MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
+
+# Files the NSIS installer writes at install time. They are not part of any
+# release payload, so a base manifest never lists them and a compact plan never
+# removes them.
+INSTALLER_GENERATED_FILES = frozenset({"Uninstall.exe"})
+
+
+class CompactUpdateUnavailable(UpdateError):
+    """The compact path cannot be used right now; the full installer should be."""
+
+
+@dataclass(frozen=True)
+class CompactPlan:
+    """Everything needed to stage a compact update, or the reason there is none.
+
+    ``eligible`` is the only field a caller must branch on. ``reason`` is a short,
+    stable token suitable for logs and for explaining a fallback, never a raw
+    download failure string (those can carry URLs).
+    """
+
+    eligible: bool
+    reason: str
+    release: ReleaseInfo | None = None
+    base_manifest: dict[str, Any] | None = None
+    envelope: dict[str, Any] | None = None
+    plan_summary: dict[str, Any] | None = None
+    payload_bytes: int = 0
+
+    def report(self) -> dict[str, Any]:
+        return {
+            "eligible": self.eligible,
+            "reason": self.reason,
+            "version": self.release.version if self.release else None,
+            "base_version": self.release.payload_base_version if self.release else None,
+            "plan": self.plan_summary,
+            "payload_bytes": self.payload_bytes,
+        }
+
+
+def compact_updates_available() -> bool:
+    """True only when this build both enables and can authenticate compact updates.
+
+    Two independent conditions, deliberately not one: the operator switch and a
+    trusted signing key. Without a key there is no way to bind a payload envelope
+    to a release, so the path must stay closed even if the switch is flipped.
+    """
+
+    return bool(COMPACT_UPDATES) and signature_enforced()
+
+
+def _local_install_root() -> Path | None:
+    """The install folder whose payload a compact update could diff against."""
+
+    exe = _registered_install_exe()
+    if exe is None:
+        return None
+    return exe.parent
+
+
+def _local_version_file_ok(root: Path) -> str | None:
+    """Read BUILD_INFO.txt and return non-empty file hashes for a known version.
+
+    A compact update is only meaningful when the local tree really is the exact
+    release the payload was built from. ``BUILD_INFO.txt`` is payload content, so
+    the base manifest verifies it like any other file; this helper only needs to
+    prove the file is readable and names a version, and the manifest digest does
+    the rest.
+    """
+
+    info = root / "BUILD_INFO.txt"
+    try:
+        text = info.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("clipper "):
+            return stripped.split(None, 1)[1].strip()
+    return None
+
+
+def plan_compact_update(
+    release: ReleaseInfo,
+    *,
+    install_root: Path | str | None = None,
+    timeout: float = 30.0,
+) -> CompactPlan:
+    """Decide whether *release* can use the compact path for this install.
+
+    This never mutates anything and never downloads the payload archive. It:
+
+    1. refuses unless the build enables compact updates *and* has a trusted key;
+    2. resolves the release through the pinned API (``trusted_release``);
+    3. requires a complete compact payload trio on that trusted record;
+    4. requires the local install to be the exact base version it names;
+    5. downloads the base manifest and envelope over bounded HTTPS;
+    6. proves the envelope matches the signed manifest digest from
+       ``SHA256SUMS``, and that the base manifest matches the local install.
+
+    Every failure returns ``eligible=False`` with a short reason; none of them
+    raise, because the caller's correct response to all of them is the same: use
+    the full installer.
+    """
+
+    if not compact_updates_available():
+        return CompactPlan(False, "compact_disabled_or_untrusted")
+
+    try:
+        trusted = trusted_release(release, timeout)
+    except UpdateError:
+        return CompactPlan(False, "untrusted_release")
+    if not trusted.has_compact_payload:
+        return CompactPlan(False, "release_has_no_compact_payload")
+
+    root = Path(install_root) if install_root is not None else _local_install_root()
+    if root is None:
+        return CompactPlan(False, "not_an_installed_build")
+    if not root.is_dir():
+        return CompactPlan(False, "install_root_missing")
+
+    local_version = _local_version_file_ok(root)
+    if local_version is None:
+        return CompactPlan(False, "local_version_unknown")
+    try:
+        if parse_version(local_version) != parse_version(trusted.payload_base_version or ""):
+            return CompactPlan(False, "base_version_mismatch")
+    except UpdateError:
+        return CompactPlan(False, "base_version_invalid")
+
+    # Signed size of the payload archive, straight from the trusted release.
+    payload_size = int(trusted.payload_size or 0)
+    if payload_size <= 0 or payload_size > MAX_PAYLOAD_BYTES:
+        return CompactPlan(False, "payload_size_unusable")
+
+    try:
+        envelope_bytes = _fetch_bytes(
+            trusted.payload_envelope_url or "", timeout, MAX_ENVELOPE_BYTES
+        )
+        base_manifest_bytes = _fetch_bytes(
+            trusted.payload_base_manifest_url or "", timeout, MAX_MANIFEST_BYTES
+        )
+        checksums_text = _trusted_checksums_text(trusted, timeout)
+    except UpdateError:
+        return CompactPlan(False, "compact_metadata_unavailable")
+
+    listing = parse_checksums(checksums_text)
+    envelope_digest = hashlib.sha256(envelope_bytes).hexdigest()
+    base_manifest_digest = hashlib.sha256(base_manifest_bytes).hexdigest()
+    payload_digest = listing.get((trusted.payload_name or "").lower())
+    if listing.get((trusted.payload_envelope_name or "").lower()) != envelope_digest:
+        return CompactPlan(False, "envelope_not_in_signed_checksums")
+    if listing.get((trusted.payload_base_manifest_name or "").lower()) != base_manifest_digest:
+        return CompactPlan(False, "base_manifest_not_in_signed_checksums")
+    if not payload_digest:
+        return CompactPlan(False, "payload_not_in_signed_checksums")
+
+    try:
+        envelope = json.loads(envelope_bytes.decode("utf-8"))
+        base_manifest = load_manifest_bytes(base_manifest_bytes)
+    except (UnicodeDecodeError, json.JSONDecodeError, ManifestError):
+        return CompactPlan(False, "compact_metadata_malformed")
+    if not isinstance(envelope, dict):
+        return CompactPlan(False, "compact_metadata_malformed")
+
+    # The envelope must describe this exact release and this exact base manifest.
+    if str(envelope.get("target_version", "")) != trusted.version:
+        return CompactPlan(False, "envelope_target_mismatch")
+    if str(envelope.get("base_version", "")) != str(trusted.payload_base_version):
+        return CompactPlan(False, "envelope_base_mismatch")
+    if envelope.get("base_manifest_sha256") != base_manifest_digest:
+        return CompactPlan(False, "envelope_base_digest_mismatch")
+    embedded = envelope.get("target_manifest")
+    if not isinstance(embedded, dict):
+        return CompactPlan(False, "envelope_target_manifest_missing")
+    try:
+        embedded_digest = manifest_digest(embedded)
+    except ManifestError:
+        return CompactPlan(False, "envelope_target_manifest_malformed")
+    if embedded_digest != envelope.get("target_manifest_sha256"):
+        return CompactPlan(False, "envelope_target_digest_mismatch")
+
+    plan = diff_manifests(base_manifest, embedded)
+    verification = verify_base(root, base_manifest, allow_extra=True,
+                               target_paths=plan.deliverables)
+    if not verification.ok:
+        reason = (
+            "base_missing" if verification.missing
+            else "base_corrupted" if verification.corrupted
+            else "base_extra_conflict" if verification.extra_conflicts
+            else "base_unreadable"
+        )
+        return CompactPlan(False, reason)
+
+    return CompactPlan(
+        True,
+        "eligible",
+        release=trusted,
+        base_manifest=base_manifest,
+        envelope=envelope,
+        plan_summary=plan.summary(),
+        payload_bytes=payload_size,
+    )
+
+
+def download_compact_payload(
+    candidate: CompactPlan,
+    destination: Path | str | None = None,
+    progress: DownloadProgress | None = None,
+    timeout: float = 60.0,
+) -> Path:
+    """Download the compact archive and prove it matches the signed digest.
+
+    The archive is written to a ``.part`` file, hashed, and only then renamed.
+    On any mismatch the partial file is removed, so a later run can never pick up
+    half a payload.
+    """
+
+    if not candidate.eligible or candidate.release is None or candidate.envelope is None:
+        raise CompactUpdateUnavailable("No eligible compact update to download.")
+
+    trusted = candidate.release
+    name = _safe_asset_name(trusted.payload_name, _PAYLOAD_NAME_RE, "payload")
+    listing = parse_checksums(_trusted_checksums_text(trusted, timeout))
+    expected = listing.get(name.lower())
+    if not expected:
+        raise CompactUpdateUnavailable("The compact payload is not in the signed checksums.")
+
+    created_dir: Path | None = None
+    if destination is None:
+        created_dir = Path(tempfile.mkdtemp(prefix="clipper-payload-"))
+        target = created_dir / name
+    else:
+        target = Path(destination)
+        if target.name != name:
+            raise UpdateError("Payload destination name does not match the release asset.")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_suffix(target.suffix + ".part")
+
+    def _cleanup() -> None:
+        partial.unlink(missing_ok=True)
+        if created_dir is not None and created_dir.is_dir():
+            shutil.rmtree(created_dir, ignore_errors=True)
+
+    if target.is_file() and sha256_file(target).lower() == expected:
+        return target
+
+    target.unlink(missing_ok=True)
+    digest = hashlib.sha256()
+    downloaded = 0
+    try:
+        with _open_url(trusted.payload_url or "", timeout) as response:
+            content_type = str(response.headers.get("Content-Type") or "").lower()
+            if "text/html" in content_type or "text/plain" in content_type:
+                raise UpdateError("The payload URL returned a web page.")
+            with partial.open("wb") as handle:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > MAX_PAYLOAD_BYTES:
+                        raise UpdateError("The compact payload exceeded the size limit.")
+                    handle.write(chunk)
+                    digest.update(chunk)
+                    if progress:
+                        progress(downloaded, candidate.payload_bytes or downloaded)
+        if downloaded == 0:
+            raise UpdateError("The compact payload download was empty.")
+        if candidate.payload_bytes and downloaded != candidate.payload_bytes:
+            raise UpdateError("The compact payload download was truncated.")
+        if digest.hexdigest() != expected:
+            raise UpdateError("The compact payload failed SHA-256 verification.")
+        partial.replace(target)
+    except (OSError, urllib.error.URLError) as exc:
+        _cleanup()
+        raise UpdateError(f"Could not download the compact payload: {exc}") from exc
+    except UpdateError:
+        _cleanup()
+        raise
+    return target
+
+
+def stage_compact_update(
+    candidate: CompactPlan,
+    payload_archive: Path | str,
+    work_root: Path | str,
+) -> StageResult:
+    """Materialise the target tree in *work_root* without touching the install.
+
+    Refuses unless the plan is still eligible, re-verifies the base immediately
+    before staging, and verifies every staged file against the target manifest.
+    The install tree is only ever read.
+    """
+
+    if not candidate.eligible or candidate.base_manifest is None or candidate.envelope is None:
+        raise CompactUpdateUnavailable("No eligible compact update to stage.")
+    if candidate.release is None:
+        raise CompactUpdateUnavailable("No eligible compact update to stage.")
+
+    root = _local_install_root()
+    if root is None:
+        raise CompactUpdateUnavailable("Not an installed build.")
+
+    target_manifest = candidate.envelope.get("target_manifest")
+    if not isinstance(target_manifest, dict):
+        raise CompactUpdateUnavailable("The envelope has no target manifest.")
+    plan = diff_manifests(candidate.base_manifest, target_manifest)
+
+    # A compact stage must never write outside the staged tree: the payload's own
+    # entry names are validated by read_payload_entries, and the plan's removals
+    # are restricted to the Clipper-owned bundle here.
+    for relative in plan.removed:
+        if not relative.startswith("_internal/") and relative not in INSTALLER_GENERATED_FILES:
+            raise CompactUpdateUnavailable(
+                "The compact plan would remove a path outside the app bundle."
+            )
+    for relative in plan.deliverables:
+        if relative in INSTALLER_GENERATED_FILES:
+            raise CompactUpdateUnavailable(
+                "The compact plan would overwrite an installer-generated file."
+            )
+
+    return stage_payload(
+        root,
+        candidate.base_manifest,
+        target_manifest,
+        plan,
+        Path(payload_archive),
+        Path(work_root),
+        link_mode="copy",
+    )
+
+
+def run_compact_update(
+    candidate: CompactPlan,
+    *,
+    payload_archive: Path | str | None = None,
+    timeout: float = 60.0,
+    activate_now: bool = False,
+    state_root: Path | str | None = None,
+) -> ActivationJournal | StageResult:
+    """Download, stage, and (optionally) activate a compact update.
+
+    This is the one function that can replace install files, and it does so only
+    when *activate_now* is explicitly true. The default returns the verified
+    staging result and installs nothing.
+
+    Even with *activate_now*, activation is refused unless this build passes the
+    same gate as selection (``compact_updates_available``), the plan is still
+    eligible, and the platform is Windows. Any failure leaves the previous
+    install in place.
+    """
+
+    from . import update_activate
+
+    if not candidate.eligible or candidate.release is None:
+        raise CompactUpdateUnavailable("No eligible compact update to run.")
+    if not compact_updates_available():
+        raise CompactUpdateUnavailable(
+            "Compact updates are not enabled with a trusted key in this build."
+        )
+
+    archive = Path(payload_archive) if payload_archive is not None else download_compact_payload(
+        candidate, timeout=timeout
+    )
+    root = _local_install_root()
+    if root is None:
+        raise CompactUpdateUnavailable("Not an installed build.")
+
+    if not activate_now:
+        work_root = update_activate.prepare_activation_root(
+            root,
+            candidate.release.version,
+            state_root=Path(state_root) if state_root is not None else None,
+        )
+        return stage_compact_update(candidate, archive, work_root)
+
+    if not update_activate.activation_supported():
+        raise ActivationBlocked("Compact activation is only supported on Windows.")
+
+    resolved_state_root = (
+        Path(state_root) if state_root is not None else _default_state_root()
+    )
+    # A previous interrupted attempt must be resolved before starting another.
+    update_activate.recover_interrupted_activation(resolved_state_root)
+
+    work_root = update_activate.prepare_activation_root(
+        root, candidate.release.version, state_root=resolved_state_root
+    )
+    staged = stage_compact_update(candidate, archive, work_root)
+    target_manifest = candidate.envelope.get("target_manifest") if candidate.envelope else None
+    if not isinstance(target_manifest, dict):
+        raise CompactUpdateUnavailable("The envelope has no target manifest.")
+
+    return update_activate.activate(
+        root,
+        staged.staging_root,
+        target_manifest,
+        version=candidate.release.version,
+        base_version=candidate.release.payload_base_version or "",
+        state_root=resolved_state_root,
+    )
+
+
+def _default_state_root() -> Path:
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / ".cache"
+    return root / "Clipper"
+
+
+def recover_pending_activation() -> str:
+    """Resolve an interrupted compact activation at launch. Safe and cheap.
+
+    Returns the recovery outcome so a caller can log it. Never raises: a broken
+    journal must not stop Clipper from starting.
+    """
+
+    from . import update_activate
+
+    if not update_activate.activation_supported():
+        return "none"
+    try:
+        return update_activate.recover_interrupted_activation(_default_state_root())
+    except Exception:  # pragma: no cover - defensive: startup must never fail
+        return "unresolved"
 
 
 @dataclass(frozen=True)
