@@ -1,6 +1,8 @@
 ﻿; Clipper native Windows installer (per-user, no admin)
 Unicode true
 !include "MUI2.nsh"
+!include "StrFunc.nsh"
+${StrRep}
 
 !define APPNAME "Clipper"
 !define PUBLISHER "hatermedia"
@@ -488,9 +490,12 @@ cleanup_done:
   File /r "${STABLE_LAUNCHER_DIR_SRC}\*.*"
   SetOutPath "$INSTDIR"
   FileOpen $0 "${STABLE_LAUNCHER_DIR}\launcher.json" w
+  ; JSON-escape the runtime install path. NSIS $INSTDIR is expanded at install
+  ; time; backslashes are doubled so the JSON parser reads them literally.
+  ${StrRep} $R1 "$INSTDIR" "\" "\\"
   FileWrite $0 '{$\r$\n'
   FileWrite $0 '  "schema": 1,$\r$\n'
-  FileWrite $0 '  "install_dir": "${INSTDIR}",$\r$\n'
+  FileWrite $0 '  "install_dir": "$R1",$\r$\n'
   FileWrite $0 '  "transaction_root": "${TRANSACTION_ROOT}",$\r$\n'
   FileWrite $0 '  "exe_name": "Clipper.exe",$\r$\n'
   FileWrite $0 '  "recovery_enabled": ${RECOVERY_ENABLED},$\r$\n'

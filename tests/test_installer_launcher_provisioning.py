@@ -49,7 +49,10 @@ def test_config_is_written_from_provisioned_values() -> None:
     nsi = _nsi()
     for field in ("install_dir", "transaction_root", "recovery_enabled", "public_keys", "exe_name"):
         assert f'"{field}"' in nsi, field
-    assert '"${INSTDIR}"' in nsi
+    # The install path is expanded at install time and JSON-escaped, so it is a
+    # runtime variable, not a compile-time define.
+    assert '${StrRep} $R1 "$INSTDIR" "\\" "\\\\"' in nsi
+    assert '"install_dir": "$R1"' in nsi
     assert '"${TRANSACTION_ROOT}"' in nsi
     assert "${RECOVERY_ENABLED}" in nsi
     assert "${PUBLIC_KEYS_JSON}" in nsi
