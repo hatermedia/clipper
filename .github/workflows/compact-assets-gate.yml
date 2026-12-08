@@ -1,0 +1,104 @@
+name: compact-assets-gate
+
+# Opt-in, read-only gate for compact-update release assets.
+#
+# This workflow deliberately does NOT build, sign, upload, tag, or publish
+# anything. It exists so an operator can prove a staged compact asset set is
+# internally consistent and correctly signed BEFORE enabling the compact path in
+# the real release job. The published unsigned release path in release.yml is
+# untouched and still the only route that can publish.
+#
+# Why a separate file: enabling compact assets in release.yml changes what gets
+# published, so it needs an explicit, reviewed change there. Until that is done,
+# this gate can be dispatched at any time and cannot alter a release.
+#
+# Dispatch inputs describe an existing artifact bundle (the release directory
+# produced by `build_installer.ps1 -EmitCompactManifest` and
+# `packaging/prepare_compact_release.py stage`). Nothing is downloaded from the
+# network beyond that artifact.
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: 'Workflow run id that uploaded the staged release assets'
+        required: true
+        type: string
+      artifact_name:
+        description: 'Uploaded artifact name containing the release directory'
+        required: true
+        type: string
+      version:
+        description: 'Target version being released (for example 0.9.9)'
+        required: true
+        type: string
+      base_version:
+        description: 'Exact previous version the payload applies to (0.9.8)'
+        required: true
+        type: string
+      public_key:
+        description: 'Hex Ed25519 release public key that must have signed the checksums'
+        required: true
+        type: string
+
+# Read-only. This gate can never write a release, an asset, or a tag.
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify-assets:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout (source for the verifier only)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download the staged release assets
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ github.event.inputs.artifact_name }}
+          run-id: ${{ github.event.inputs.run_id }}
+          path: ${{ runner.temp }}/release
+          github-token: ${{ github.token }}
+
+      - name: Verify the staged compact asset set
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_BASE_VERSION: ${{ github.event.inputs.base_version }}
+          INPUT_PUBLIC_KEY: ${{ github.event.inputs.public_key }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $python = (Get-Command python).Source
+
+          # Inputs are consumed as environment variables, never interpolated into
+          # script source, and validated here so a typo fails before the verifier
+          # reads anything.
+          $version = $env:INPUT_VERSION.Trim() -replace '^[vV]', ''
+          $baseVersion = $env:INPUT_BASE_VERSION.Trim() -replace '^[vV]', ''
+          $publicKey = $env:INPUT_PUBLIC_KEY.Trim().ToLowerInvariant()
+          if ($version -cnotmatch '^[0-9]+(\.[0-9]+)*$') { throw "Invalid version '$version'." }
+          if ($baseVersion -cnotmatch '^[0-9]+(\.[0-9]+)*$') { throw "Invalid base version '$baseVersion'." }
+          if ($publicKey -cnotmatch '^[0-9a-f]{64}$') { throw "Public key must be 64 hex characters." }
+
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'release'
+          if (-not (Test-Path $releaseDir)) { throw "Release directory missing: $releaseDir" }
+
+          # Only the structural + signature gate. Never installs, never uploads.
+          & $python 'packaging\prepare_compact_release.py' verify-staged `
+            --release-dir $releaseDir `
+            --version $version `
+            --base-version $baseVersion `
+            --public-key $publicKey
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compact asset verification failed (exit code $LASTEXITCODE); do not publish these assets."
+          }
+          exit 0
