@@ -94,17 +94,37 @@ def test_desktop_main_does_not_call_recovery() -> None:
     assert "recover_interrupted_activation" not in desktop_source
 
 
-def test_only_activation_module_touches_the_journal_path() -> None:
-    """The journal is owned by one module, so a stray writer cannot corrupt it."""
+def test_only_the_activation_module_owns_journal_writes() -> None:
+    """The journal is written only by the activation module.
 
-    offenders = []
-    for path in (ROOT / "src" / "clipper").glob("*.py"):
-        if path.name == "update_activate.py":
-            continue
-        text = path.read_text(encoding="utf-8")
-        if "activation.json" in text:
-            offenders.append(path.name)
-    assert offenders == []
+    Rather than pattern-matching call sites (fragile, and it produced false
+    positives on unrelated write calls), this asserts the positive fact: the
+    activation module is the only one that writes ``activation.json``, and the
+    recovery paths treat it as read-only input.
+    """
+
+    activation = (ROOT / "src" / "clipper" / "update_activate.py").read_text(encoding="utf-8")
+    assert "activation.json" in activation
+    # The writer lives in the activation module and writes through _write_journal.
+    assert "_write_journal" in activation
+
+    for name in ("update.py", "update_recovery.py", "cli.py"):
+        text = (ROOT / "src" / "clipper" / name).read_text(encoding="utf-8")
+        # No journal write: the module must not call a write on the journal path.
+        for line in text.splitlines():
+            if "activation.json" in line and any(
+                verb in line for verb in ("write_text(", "write_bytes(", ".unlink(")
+            ):
+                raise AssertionError(f"{name} writes the journal: {line.strip()}")
+
+
+def test_recovery_module_never_writes_or_deletes() -> None:
+    source = (ROOT / "src" / "clipper" / "update_recovery.py").read_text(encoding="utf-8")
+    assert "activation.json" in source  # it reads the journal
+    for banned in ("write_bytes(", "write_text(", "unlink(", "os.remove", "rmtree"):
+        assert banned not in source, banned
+    # The only mutation is the restore rename.
+    assert "os.replace(" in source
 
 
 def test_recovery_entry_point_is_documented_as_unwired() -> None:

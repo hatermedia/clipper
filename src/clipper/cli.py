@@ -647,6 +647,74 @@ def _run_stage_compact(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_recover(argv: list[str]) -> int:
+    """Internal: restore an interrupted compact activation, verified only.
+
+    Hidden from help and never wired into the desktop app. It exists so the
+    verified recovery path is reachable through a real command (and testable as
+    a separate process) without a standalone C# crypto implementation.
+
+    The backup is restored only when it matches a manifest whose SHA-256 is listed
+    in a checksums file with a valid Ed25519 signature from a configured key.
+    """
+
+    parser = argparse.ArgumentParser(
+        prog="clipper recover", description=argparse.SUPPRESS
+    )
+    parser.add_argument("--install-dir", required=True)
+    parser.add_argument("--transaction-root", required=True)
+    parser.add_argument("--public-key", action="append", default=[])
+    parser.add_argument("--apply", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+
+    from .update import UPDATE_PUBLIC_KEYS
+    from .update_recovery import (
+        RecoveryRefused,
+        default_inputs,
+        recover,
+    )
+
+    keys = tuple(args.public_key) or tuple(UPDATE_PUBLIC_KEYS)
+    txn = Path(args.transaction_root)
+    install = Path(args.install_dir)
+
+    def _emit(payload: dict) -> None:
+        if args.json:
+            print(json.dumps(payload))
+        else:
+            for key, value in payload.items():
+                print(f"{key}: {value}")
+
+    try:
+        version = "0.9.8"
+        journal = txn / "activation.json"
+        if journal.is_file():
+            try:
+                version = str(json.loads(journal.read_text(encoding="utf-8")).get("version") or version)
+            except (OSError, ValueError):
+                pass
+        result = recover(
+            install_dir=install,
+            transaction_root=txn,
+            inputs=default_inputs(txn, version),
+            public_keys=keys,
+            apply=bool(args.apply),
+        )
+    except RecoveryRefused as exc:
+        _emit({"recovered": False, "reason": str(exc), "applied": False})
+        return 1
+
+    _emit({
+        "recovered": True,
+        "action": result["action"],
+        "applied": result["applied"],
+        "verified_files": result.get("verified_files", 0),
+        "manifest_version": result.get("manifest_version"),
+    })
+    return 0
+
+
 def _run_update(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(
         prog="clipper update",
@@ -811,6 +879,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if raw[0] in {"update", "upgrade"}:
         return _run_update(raw[1:])
+
+    if raw[0] == "recover":
+        return _run_recover(raw[1:])
 
     if raw[0] in {"desktop", "app"}:
         return _run_desktop(raw[1:])

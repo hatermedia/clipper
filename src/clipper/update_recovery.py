@@ -1,0 +1,355 @@
+"""Verified recovery for an interrupted compact activation.
+
+Purpose
+-------
+A staged compact update replaces the install directory by renaming it aside. If
+the process dies between the two renames, the install path is empty and only the
+backup holds a runnable tree. Something outside the install directory has to put
+it back.
+
+This module is that recovery step, and it is deliberately strict:
+
+* The backup is only used when it matches a **trusted, signed release manifest**:
+  the manifest's SHA-256 must appear in the signed ``SHA256SUMS`` file, and the
+  Ed25519 signature must verify with a configured public key. ``BUILD_INFO`` and
+  file markers are never sufficient evidence on their own.
+* Every relative path in the manifest is validated and must resolve inside the
+  install root. Nothing outside the install or transaction root is read, moved,
+  or written.
+* Fail-closed: a missing, corrupt, unsigned, or unverifiable manifest means no
+  move at all. The backup is left exactly where it is.
+* No deletion, ever. Recovery only performs renames.
+* Reuses the existing signing and checksum code in this package
+  (``clipper.signing`` / ``clipper.update``). No cryptography is implemented here.
+
+This module performs no network I/O: the signed inputs must already be on disk
+from the download that produced the pending update.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+from .signing import parse_signature, verify as verify_ed25519
+from .update import parse_checksums
+from .update_manifest import ManifestError, load_manifest_bytes, validate_rel_path
+
+# Files that live in the install root but are not described by a payload
+# manifest. They are tolerated when comparing a backup, never required.
+INSTALLER_GENERATED = frozenset({"Uninstall.exe"})
+
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+MAX_CHECKSUMS_BYTES = 1024 * 1024
+MAX_SIGNATURE_BYTES = 4096
+
+
+class RecoveryRefused(RuntimeError):
+    """Recovery cannot proceed safely. Nothing was changed."""
+
+
+class RecoveryTrustError(RecoveryRefused):
+    """The backup could not be tied to a trusted signed manifest."""
+
+
+@dataclass(frozen=True)
+class TrustedInputs:
+    """The exact signed files recovery is allowed to rely on."""
+
+    manifest_path: Path
+    checksums_path: Path
+    signature_path: Path
+
+
+def _is_reparse(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise RecoveryTrustError(f"cannot read {path.name}") from exc
+    if size > limit:
+        raise RecoveryTrustError(f"{path.name} is unexpectedly large")
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise RecoveryTrustError(f"cannot read {path.name}") from exc
+
+
+def _path_within(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def verify_signed_manifest(
+    inputs: TrustedInputs,
+    public_keys: Iterable[str],
+) -> dict:
+    """Return the manifest only when it is listed in a validly signed checksums file.
+
+    Raises :class:`RecoveryTrustError` for any failure. There is no fallback:
+    an unsigned or mismatched manifest never authorises a recovery.
+    """
+
+    keys = tuple(k.strip() for k in public_keys if str(k).strip())
+    if not keys:
+        raise RecoveryTrustError("no trusted public key is configured")
+
+    for path in (inputs.manifest_path, inputs.checksums_path, inputs.signature_path):
+        if not path.is_file():
+            raise RecoveryTrustError(f"missing trusted input: {path.name}")
+        if _is_reparse(path):
+            raise RecoveryTrustError(f"trusted input is a reparse point: {path.name}")
+
+    manifest_bytes = _read_bounded(inputs.manifest_path, MAX_MANIFEST_BYTES)
+    checksums_bytes = _read_bounded(inputs.checksums_path, MAX_CHECKSUMS_BYTES)
+    signature_bytes = _read_bounded(inputs.signature_path, MAX_SIGNATURE_BYTES)
+
+    try:
+        signature = parse_signature(signature_bytes.decode("ascii", errors="replace"))
+    except ValueError as exc:
+        raise RecoveryTrustError("release signature is not parseable") from exc
+
+    signed_ok = False
+    for key in keys:
+        try:
+            public = bytes.fromhex(key)
+        except ValueError:
+            continue
+        if len(public) != 32:
+            continue
+        if verify_ed25519(public, checksums_bytes, signature):
+            signed_ok = True
+            break
+    if not signed_ok:
+        raise RecoveryTrustError("checksums are not signed by a trusted key")
+
+    listing = parse_checksums(checksums_bytes.decode("utf-8", errors="replace"))
+    expected = listing.get(inputs.manifest_path.name.lower())
+    if not expected:
+        raise RecoveryTrustError("manifest is not listed in the signed checksums")
+    actual = hashlib.sha256(manifest_bytes).hexdigest()
+    if actual != expected:
+        raise RecoveryTrustError("manifest does not match its signed digest")
+
+    try:
+        return load_manifest_bytes(manifest_bytes)
+    except ManifestError as exc:
+        raise RecoveryTrustError("manifest is malformed") from exc
+
+
+def verify_backup_matches_manifest(
+    backup_dir: Path,
+    manifest: dict,
+    *,
+    allow_extra: bool = True,
+) -> int:
+    """Prove *backup_dir* contains exactly the manifest's files.
+
+    Returns the number of verified files. Raises :class:`RecoveryRefused` on any
+    missing, resized, or re-hashed file, and on any unexpected file when
+    *allow_extra* is false.
+    """
+
+    backup_dir = Path(backup_dir)
+    if not backup_dir.is_dir():
+        raise RecoveryRefused("backup directory does not exist")
+
+    expected = {entry["path"]: entry for entry in manifest["files"]}
+    seen: set[str] = set()
+
+    for relative, path in _iter_files(backup_dir):
+        if relative in INSTALLER_GENERATED:
+            continue
+        entry = expected.get(relative)
+        if entry is None:
+            if not allow_extra:
+                raise RecoveryRefused(f"backup has an unexpected file: {relative}")
+            continue
+        if path.stat().st_size != entry["size"]:
+            raise RecoveryRefused(f"backup file has the wrong size: {relative}")
+        if _sha256_file(path) != entry["sha256"]:
+            raise RecoveryRefused(f"backup file has the wrong hash: {relative}")
+        seen.add(relative)
+
+    missing = sorted(set(expected) - seen)
+    if missing:
+        raise RecoveryRefused(f"backup is missing {len(missing)} file(s): {missing[:3]}")
+    return len(seen)
+
+
+def _iter_files(root: Path) -> Iterable[tuple[str, Path]]:
+    root = Path(root)
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        directory, prefix = stack.pop()
+        try:
+            entries = sorted(os.scandir(directory), key=lambda e: e.name)
+        except OSError as exc:
+            raise RecoveryRefused(f"cannot read {directory}") from exc
+        for entry in entries:
+            candidate = Path(entry.path)
+            relative = entry.name if not prefix else f"{prefix}/{entry.name}"
+            if _is_reparse(candidate):
+                raise RecoveryRefused(f"backup contains a reparse point: {relative}")
+            if entry.is_dir(follow_symlinks=False):
+                stack.append((candidate, relative))
+                continue
+            if entry.is_file(follow_symlinks=False):
+                validate_rel_path(relative)
+                yield relative, candidate
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _require_exact_root(value: Path, expected: Path, label: str) -> Path:
+    value = Path(value).resolve()
+    if value != Path(expected).resolve():
+        raise RecoveryRefused(f"{label} is not the expected location")
+    return value
+
+
+def recover(
+    *,
+    install_dir: Path,
+    transaction_root: Path,
+    inputs: TrustedInputs,
+    public_keys: Iterable[str],
+    apply: bool = False,
+) -> dict:
+    """Restore a verified backup into *install_dir*.
+
+    Everything is verified before the single rename. With ``apply=False`` the
+    function performs no mutation and returns what it *would* do, which is the
+    safe default for a dry run and for tests.
+
+    Refuses when:
+      * the two roots are not the exact expected, non-nested locations;
+      * the journal names anything outside them;
+      * the signed manifest or its signature does not verify;
+      * the backup does not match that manifest file-for-file.
+    """
+
+    install_dir = Path(install_dir)
+    transaction_root = Path(transaction_root)
+
+    # The transaction root and the install directory's parent must exist. The
+    # install directory itself may be absent or empty: that is precisely the
+    # interrupted state this recovery exists for.
+    if not transaction_root.is_dir():
+        raise RecoveryRefused("transaction root does not exist")
+    if _is_reparse(transaction_root):
+        raise RecoveryRefused("transaction root is a reparse point")
+    install_parent = install_dir.parent
+    if not install_parent.is_dir():
+        raise RecoveryRefused("install parent directory does not exist")
+    if _is_reparse(install_parent):
+        raise RecoveryRefused("install parent is a reparse point")
+    if install_dir.exists() and _is_reparse(install_dir):
+        raise RecoveryRefused("install root is a reparse point")
+    try:
+        install_dir.resolve().relative_to(transaction_root.resolve())
+        raise RecoveryRefused("install root is inside the transaction root")
+    except ValueError:
+        pass
+    try:
+        transaction_root.resolve().relative_to(install_dir.resolve())
+        raise RecoveryRefused("transaction root is inside the install root")
+    except ValueError:
+        pass
+
+    journal = _load_journal(transaction_root)
+    state = str(journal.get("state", "")).lower()
+    if state not in {"prepared", "swapped", "verified"}:
+        return {"action": "none", "reason": f"state is {state or 'unknown'}"}
+
+    recorded_install = str(journal.get("install_dir", ""))
+    if not recorded_install:
+        raise RecoveryRefused("journal has no install path")
+    if Path(recorded_install).resolve() != install_dir.resolve():
+        raise RecoveryRefused("journal install path does not match the trusted root")
+
+    backup_name = str(journal.get("backup_dir", ""))
+    if not backup_name:
+        raise RecoveryRefused("journal has no backup path")
+    backup_dir = Path(backup_name).resolve()
+    if not _path_within(backup_dir, transaction_root):
+        raise RecoveryRefused("backup is outside the transaction root")
+    if backup_dir.parent != transaction_root.resolve():
+        raise RecoveryRefused("backup is not directly inside the transaction root")
+
+    manifest = verify_signed_manifest(inputs, public_keys)
+    verified = verify_backup_matches_manifest(backup_dir, manifest)
+
+    plan = {
+        "action": "restore",
+        "backup": str(backup_dir),
+        "install": str(install_dir),
+        "verified_files": verified,
+        "manifest_version": manifest.get("version"),
+        "manifest_digest": hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "applied": False,
+    }
+
+    if not apply:
+        return plan
+
+    # The install path must be empty. If anything is there, refuse rather than
+    # overwrite: recovery never deletes.
+    if install_dir.exists() and any(install_dir.iterdir()):
+        raise RecoveryRefused("install path is not empty; refusing to overwrite")
+
+    os.replace(backup_dir, install_dir)
+    result = dict(plan)
+    result["applied"] = True
+    return result
+
+
+def _load_journal(transaction_root: Path) -> dict:
+    path = Path(transaction_root) / "activation.json"
+    if not path.is_file():
+        raise RecoveryRefused("no activation journal")
+    if _is_reparse(path):
+        raise RecoveryRefused("activation journal is a reparse point")
+    try:
+        value = json.loads(_read_bounded(path, MAX_MANIFEST_BYTES).decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RecoveryRefused("activation journal is malformed") from exc
+    if not isinstance(value, dict) or value.get("schema") != 1:
+        raise RecoveryRefused("activation journal has an unsupported schema")
+    return value
+
+
+def default_inputs(root: Path, version: str) -> TrustedInputs:
+    """The conventional layout the updater writes into the transaction root."""
+
+    root = Path(root)
+    manifest = root / f"ClipperManifest-{version}.json"
+    checksums = root / f"SHA256SUMS-{version}.txt"
+    return TrustedInputs(manifest, checksums, checksums.with_name(checksums.name + ".sig"))
