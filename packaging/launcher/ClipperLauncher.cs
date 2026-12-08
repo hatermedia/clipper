@@ -1,34 +1,38 @@
-// ClipperLauncher: a small, separately stable recovery/launch entry point.
+// ClipperLauncher: minimal, rollback-only recovery for an interrupted swap.
 //
 // DEMONSTRATOR. Not installed by NSIS, not wired to shortcuts or App Paths, and
-// not shipped. It exists to prove that a Windows process living OUTSIDE the
-// replaceable install tree can observe an interrupted compact activation and
-// restore the install, which the installed app itself cannot do (during the swap
-// window the install directory is empty).
+// never shipped. It proves that a process outside the replaceable install tree
+// can restore a known-good install after an interruption, without trusting a
+// mutable journal to authorize destructive work.
 //
-// Why C# and not a script:
-//   * no dependency on an unsigned mutable .ps1 that an attacker or a failed
-//     update could rewrite in place;
-//   * a single self-contained PE with no DLL search surface of its own: it
-//     loads only .NET Framework, which lives in the system directory;
-//   * it can be Authenticode signed exactly like the installer;
-//   * it lives in its own directory, so `Clipper.exe` replacement never touches
-//     the binary that recovers the install.
+// Security model (defensive only)
+// -------------------------------
+// The journal is treated as untrusted input. It can never, on its own, cause a
+// delete, a commit, or a swap into an arbitrary location:
 //
-// Deliberate safety rules:
-//   * only operates on directories named in the journal, which the app wrote;
-//   * refuses when the journal is absent, malformed, or names paths that do not
-//     sit beside the recorded install directory;
-//   * never writes the registry;
-//   * never deletes anything outside the recorded backup/staging/failed paths;
-//   * exits non-zero on anything it does not fully understand.
+//   * ROLLBACK ONLY. There is no commit path. The launcher never adopts a new
+//     tree and never discards the previous one to make room for one.
+//   * NO RECURSIVE DELETES. There is no recursive delete anywhere in this file.
+//     The only mutations are Directory.Move of a backup into an empty install
+//     path, and Directory.Move of an incomplete tree into a retained
+//     quarantine directory inside the transaction root.
+//   * TRUST ANCHORS ARE ARGUMENTS, NOT JOURNAL FIELDS. The install directory and
+//     transaction root come from the provisioned caller. The journal may only
+//     name a backup that lives inside that transaction root, and its recorded
+//     install path must equal the supplied one exactly.
+//   * PROVENANCE. A backup is only used when it contains the Clipper payload
+//     markers and a BUILD_INFO naming a version. A folder with a matching name
+//     is not evidence.
+//   * REPARSE DEFENCE. Reparse points (junctions/symlinks) are refused on every
+//     path that is read or moved, so a link cannot redirect a move.
+//   * READ-ONLY ON THE JOURNAL. The launcher never edits or deletes the journal.
+//     A resolved transaction simply becomes a no-op on the next run.
 //
 // Exit codes:
-//   0  nothing to do (no journal, or already resolved)
-//   3  recovery performed and the install was restored
-//   4  recovery performed and the new install was kept
-//   5  journal present but unresolved (manual attention)
-//   6  refused: malformed journal or paths outside the expected layout
+//   0  nothing to do (no journal, already resolved, or install already healthy)
+//   3  rollback performed: the previous install was restored
+//   5  unresolved: manual attention required, nothing was changed
+//   6  refused: malformed journal, unsafe path, reparse point, or bad provenance
 //   7  usage error
 
 using System;
@@ -40,19 +44,27 @@ using System.Web.Script.Serialization;
 internal static class ClipperLauncher
 {
     private const string JournalName = "activation.json";
+    // Only these journal states describe work the launcher may roll back.
+    private static readonly string[] RollbackStates = { "prepared", "swapped", "verified" };
 
     private static int Main(string[] args)
     {
-        string stateRoot = null;
+        string installDir = null;
+        string transactionRoot = null;
+
         for (int i = 0; i < args.Length; i++)
         {
-            if (args[i] == "--state-root" && i + 1 < args.Length)
+            if (args[i] == "--install-dir" && i + 1 < args.Length)
             {
-                stateRoot = args[++i];
+                installDir = args[++i];
+            }
+            else if (args[i] == "--transaction-root" && i + 1 < args.Length)
+            {
+                transactionRoot = args[++i];
             }
             else if (args[i] == "--help" || args[i] == "-h")
             {
-                Console.WriteLine("ClipperLauncher --state-root <dir>");
+                Console.WriteLine("ClipperLauncher --install-dir <dir> --transaction-root <dir>");
                 return 0;
             }
             else
@@ -61,15 +73,16 @@ internal static class ClipperLauncher
                 return 7;
             }
         }
-        if (string.IsNullOrEmpty(stateRoot))
+
+        if (string.IsNullOrEmpty(installDir) || string.IsNullOrEmpty(transactionRoot))
         {
-            Console.Error.WriteLine("--state-root is required");
+            Console.Error.WriteLine("--install-dir and --transaction-root are required");
             return 7;
         }
 
         try
         {
-            return Run(stateRoot);
+            return Run(installDir, transactionRoot);
         }
         catch (Exception exc)
         {
@@ -78,20 +91,70 @@ internal static class ClipperLauncher
         }
     }
 
-    private static int Run(string stateRoot)
+    private static int Run(string installDirArg, string transactionRootArg)
     {
-        string journalPath = Path.Combine(stateRoot, JournalName);
+        string installDir;
+        string transactionRoot;
+        try
+        {
+            installDir = Path.GetFullPath(installDirArg).TrimEnd('\\');
+            transactionRoot = Path.GetFullPath(transactionRootArg).TrimEnd('\\');
+        }
+        catch (Exception)
+        {
+            return 6;
+        }
+
+        // The install directory must look like a Clipper program folder. The path
+        // itself is provisioned by the caller, but the name check catches a
+        // caller mistake before anything is read.
+        if (!string.Equals(Path.GetFileName(installDir), "Clipper", StringComparison.OrdinalIgnoreCase))
+        {
+            return 6;
+        }
+        // The two anchors must be distinct and must not nest.
+        if (IsUnder(installDir, transactionRoot) || IsUnder(transactionRoot, installDir))
+        {
+            return 6;
+        }
+        // The install anchor must be a real program folder location. A missing
+        // parent means the provisioned path is wrong; refuse rather than create
+        // directories on a guess.
+        string installParent = Path.GetDirectoryName(installDir);
+        if (string.IsNullOrEmpty(installParent) || !Directory.Exists(installParent))
+        {
+            return 6;
+        }
+        // Reparse points on the anchors would let a move escape its real location.
+        if (HasReparse(installDir) || HasReparse(transactionRoot) || HasReparse(installParent))
+        {
+            return 6;
+        }
+
+        string journalPath = Path.Combine(transactionRoot, JournalName);
         if (!File.Exists(journalPath))
         {
             return 0;
         }
-
-        var serializer = new JavaScriptSerializer();
-        Dictionary<string, object> journal;
-        using (var reader = new StreamReader(journalPath))
+        if (HasReparse(journalPath))
         {
-            journal = serializer.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+            return 6;
         }
+
+        Dictionary<string, object> journal;
+        try
+        {
+            var serializer = new JavaScriptSerializer();
+            using (var reader = new StreamReader(journalPath))
+            {
+                journal = serializer.Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
+            }
+        }
+        catch (Exception)
+        {
+            return 6;
+        }
+
         if (journal == null || !journal.ContainsKey("schema"))
         {
             return 6;
@@ -102,99 +165,97 @@ internal static class ClipperLauncher
         }
 
         string state = Get(journal, "state");
-        string installDir = Get(journal, "install_dir");
+        string journalInstall = Get(journal, "install_dir");
         string backupDir = Get(journal, "backup_dir");
-        string stagingDir = Get(journal, "staging_dir");
         string version = Get(journal, "version");
 
-        if (string.IsNullOrEmpty(installDir) || string.IsNullOrEmpty(backupDir))
+        // States outside the rollback set mean the transaction already finished.
+        // Nothing is changed and the journal is left for the app to clean up.
+        if (Array.IndexOf(RollbackStates, state) < 0)
+        {
+            return 0;
+        }
+
+        // The journal's recorded install path must be exactly the provisioned one.
+        // A mismatch means the journal and the anchor disagree; do not guess.
+        if (!SamePath(journalInstall, installDir))
         {
             return 6;
         }
-        // The journal is written by the app into its per-user state root. A
-        // valid journal names a backup directly inside that state root, and an
-        // install directory that is NOT itself inside the state root. Requiring
-        // both keeps a tampered journal from pointing recovery at an arbitrary
-        // sibling folder: the backup must be under the state root, and the
-        // install target must be its sibling program directory.
-        string rootFull = Path.GetFullPath(stateRoot).TrimEnd('\\');
-        if (!IsUnder(backupDir, rootFull))
+        if (string.IsNullOrEmpty(backupDir) || string.IsNullOrEmpty(version))
         {
             return 6;
         }
-        string installParent = Path.GetDirectoryName(Path.GetFullPath(installDir));
-        if (string.IsNullOrEmpty(installParent))
-        {
-            return 6;
-        }
-        // The install directory must not be inside the state root (that would be
-        // a self-referential journal), and its name must look like a Clipper
-        // install folder.
-        if (IsUnder(installDir, rootFull))
-        {
-            return 6;
-        }
-        string installName = Path.GetFileName(installDir.TrimEnd('\\'));
-        if (!string.Equals(installName, "Clipper", StringComparison.OrdinalIgnoreCase))
+        if (!IsSafeVersionToken(version))
         {
             return 6;
         }
 
-        if (state != "prepared" && state != "swapped" && state != "verified")
+        string backup;
+        try
         {
-            // committed / rolled_back: nothing to do, clear and move on.
-            TryDelete(journalPath);
-            return 0;
+            backup = Path.GetFullPath(backupDir).TrimEnd('\\');
+        }
+        catch (Exception)
+        {
+            return 6;
+        }
+        // The journal may only name a backup inside the transaction root, and it
+        // must be exactly one level below it (transactionRoot\backup-<token>).
+        if (!IsUnder(backup, transactionRoot) || SamePath(backup, transactionRoot))
+        {
+            return 6;
+        }
+        if (Path.GetDirectoryName(backup) == null
+            || !SamePath(Path.GetDirectoryName(backup), transactionRoot))
+        {
+            return 6;
+        }
+        if (HasReparse(backup))
+        {
+            return 6;
         }
 
         bool installExists = Directory.Exists(installDir);
-        bool backupExists = Directory.Exists(backupDir);
-        bool stagingExists = Directory.Exists(stagingDir);
+        bool backupExists = Directory.Exists(backup);
 
-        // prepared: nothing was swapped in, so the backup (if any) is the truth.
-        if (state == "prepared")
+        // A healthy install needs no recovery. Leave both trees exactly as they are.
+        if (installExists && LooksLikeCompleteInstall(installDir))
         {
-            if (backupExists && !installExists)
-            {
-                Directory.Move(backupDir, installDir);
-                TryDelete(journalPath);
-                return 3;
-            }
-            TryDelete(journalPath);
             return 0;
         }
 
-        // swapped / verified: commit only an obviously complete live tree.
-        if (installExists && LooksComplete(installDir))
+        // Nothing to restore from: report, change nothing.
+        if (!backupExists)
         {
-            if (backupExists)
-            {
-                TryDeleteTree(backupDir);
-            }
-            TryDelete(journalPath);
-            return 4;
+            return installExists ? 5 : 5;
         }
 
-        if (backupExists)
+        // The backup must carry real payload provenance before it can be used.
+        if (!LooksLikeCompleteInstall(backup))
         {
-            if (installExists)
-            {
-                string failed = Path.Combine(Path.GetFullPath(stateRoot), "failed-" + version);
-                TryDeleteTree(failed);
-                TryMove(installDir, failed);
-            }
-            Directory.Move(backupDir, installDir);
-            TryDelete(journalPath);
+            return 6;
+        }
+
+        if (!installExists)
+        {
+            // The window this exists for: the install path is empty and the
+            // known-good tree is in the transaction root. Restore by moving.
+            Directory.Move(backup, installDir);
             return 3;
         }
 
-        if (stagingExists && !installExists)
+        // The install path holds something incomplete. Do not delete it: move it
+        // aside into a retained quarantine directory, then restore the backup.
+        string quarantine = Path.Combine(transactionRoot, "retained-" + version);
+        if (Directory.Exists(quarantine) || File.Exists(quarantine) || HasReparse(quarantine))
         {
-            TryDelete(journalPath);
+            // Refuse rather than overwrite retained data or guess at a new name.
             return 5;
         }
-
-        return 5;
+        Directory.Move(installDir, quarantine);
+        Directory.Move(backup, installDir);
+        return 3;
     }
 
     private static string Get(Dictionary<string, object> map, string key)
@@ -207,74 +268,117 @@ internal static class ClipperLauncher
         return "";
     }
 
-    // True when "child" is inside "parent" (or equal), using full normalized
-    // paths so ".." and case differences cannot escape the expected root.
+    private static bool SamePath(string a, string b)
+    {
+        if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b))
+        {
+            return false;
+        }
+        try
+        {
+            string fa = Path.GetFullPath(a).TrimEnd('\\');
+            string fb = Path.GetFullPath(b).TrimEnd('\\');
+            return string.Equals(fa, fb, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
     private static bool IsUnder(string child, string parent)
     {
         if (string.IsNullOrEmpty(child) || string.IsNullOrEmpty(parent))
         {
             return false;
         }
-        string c = Path.GetFullPath(child).TrimEnd('\\');
-        string p = Path.GetFullPath(parent).TrimEnd('\\');
-        return c.Equals(p, StringComparison.OrdinalIgnoreCase)
-            || c.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            string c = Path.GetFullPath(child).TrimEnd('\\');
+            string p = Path.GetFullPath(parent).TrimEnd('\\');
+            return c.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
-    private static bool LooksComplete(string installDir)
-    {
-        return File.Exists(Path.Combine(installDir, "Clipper.exe"))
-            && File.Exists(Path.Combine(installDir, "_internal", "clipper", "__init__.py"));
-    }
-
-    private static void TryMove(string from, string to)
+    private static bool HasReparse(string path)
     {
         try
         {
-            if (Directory.Exists(from))
+            if (string.IsNullOrEmpty(path))
             {
-                Directory.Move(from, to);
+                return false;
             }
+            if (!Directory.Exists(path) && !File.Exists(path))
+            {
+                return false;
+            }
+            FileAttributes attrs = File.GetAttributes(path);
+            return (attrs & FileAttributes.ReparsePoint) == FileAttributes.ReparsePoint;
         }
-        catch (IOException)
+        catch (Exception)
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            return false;
         }
     }
 
-    private static void TryDeleteTree(string path)
+    // Provenance: a real Clipper payload has the executable, the package marker,
+    // and a BUILD_INFO naming a version. A bare folder name is not evidence.
+    private static bool LooksLikeCompleteInstall(string dir)
     {
         try
         {
-            if (Directory.Exists(path))
+            if (!Directory.Exists(dir))
             {
-                Directory.Delete(path, true);
+                return false;
+            }
+            if (!File.Exists(Path.Combine(dir, "Clipper.exe")))
+            {
+                return false;
+            }
+            if (!File.Exists(Path.Combine(dir, "_internal", "clipper", "__init__.py")))
+            {
+                return false;
+            }
+            string info = Path.Combine(dir, "BUILD_INFO.txt");
+            if (!File.Exists(info))
+            {
+                return false;
+            }
+            using (var reader = new StreamReader(info))
+            {
+                string line = reader.ReadLine();
+                return line != null
+                    && line.StartsWith("Clipper ", StringComparison.OrdinalIgnoreCase)
+                    && line.Length > "Clipper ".Length;
             }
         }
-        catch (IOException)
+        catch (Exception)
         {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            return false;
         }
     }
 
-    private static void TryDelete(string path)
+    private static bool IsSafeVersionToken(string value)
     {
-        try
+        if (string.IsNullOrEmpty(value) || value.Length > 64)
         {
-            if (File.Exists(path))
+            return false;
+        }
+        foreach (char c in value)
+        {
+            bool ok = (c >= '0' && c <= '9')
+                || (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || c == '.' || c == '-' || c == '_';
+            if (!ok)
             {
-                File.Delete(path);
+                return false;
             }
         }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
+        return true;
     }
 }
