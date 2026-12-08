@@ -58,17 +58,24 @@ def test_shortcuts_point_at_the_stable_entry() -> None:
     assert 'CreateShortCut "$DESKTOP\\Clipper.lnk" "$StableDir\\ClipperLauncher.exe" "route"' in nsi
 
 
-def test_config_is_written_from_provisioned_values() -> None:
+def test_config_carries_paths_only_not_keys() -> None:
+    """Trusted keys must be pinned in the binary, never supplied by config.
+
+    A per-user writable launcher.json must not be able to introduce a key that
+    vouches for an arbitrary backup.
+    """
+
     nsi = _nsi()
-    for field in ("install_dir", "transaction_root", "recovery_enabled", "public_keys", "exe_name"):
-        assert f'"{field}"' in nsi, field
-    # The install path is expanded at install time and JSON-escaped, so it is a
-    # runtime variable, not a compile-time define.
+    assert '"install_dir"' in nsi
+    assert '"transaction_root"' in nsi
+    assert '"exe_name"' in nsi
+    # Keys and the recovery switch are deliberately absent from the written file.
+    assert '"public_keys"' not in nsi
+    assert '"recovery_enabled"' not in nsi
+    # The runtime install path is expanded and JSON-escaped.
     assert '${StrRep} $R1 "$INSTDIR" "\\" "\\\\"' in nsi
     assert '"install_dir": "$R1"' in nsi
-    assert '"${TRANSACTION_ROOT}"' in nsi
-    assert "${RECOVERY_ENABLED}" in nsi
-    assert "${PUBLIC_KEYS_JSON}" in nsi
+    assert '"transaction_root": "$R4"' in nsi
 
 
 def test_uninstaller_removes_only_the_launcher_folder() -> None:

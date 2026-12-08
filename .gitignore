@@ -60,3 +60,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Generated at launcher build time from pinned release keys
+src/clipper/_launcher_keys.py

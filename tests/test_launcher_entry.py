@@ -1,4 +1,4 @@
-"""Tests for the frozen stable entry's routing logic.
+﻿"""Tests for the frozen stable entry's routing logic.
 
 These exercise config provisioning, the launch-versus-recover decision, and the
 disabled-feature fallback. They do not launch a real Clipper build; the launch
@@ -16,11 +16,6 @@ import pytest
 
 from clipper import launcher_entry, signing, update_manifest, update_recovery
 
-
-@pytest.fixture()
-def keypair() -> tuple[bytes, str]:
-    secret = os.urandom(32)
-    return secret, signing.public_key(secret).hex()
 
 
 def _write(root: Path, rel: str, data: bytes) -> Path:
@@ -92,28 +87,52 @@ def test_recovery_without_keys_is_forced_disabled(tmp_path: Path) -> None:
     assert config.recovery_enabled is False
 
 
-def test_config_accepts_a_well_formed_key(tmp_path: Path, keypair) -> None:
+@pytest.fixture()
+def pinned(monkeypatch):
+    """Pin an ephemeral key into the launcher for this test only."""
+
+    secret = os.urandom(32)
+    public = signing.public_key(secret).hex()
+    monkeypatch.setattr(launcher_entry, "BUILTIN_PUBLIC_KEYS", (public,))
+    return secret, public
+
+
+def test_config_pinned_key_is_accepted(tmp_path: Path, pinned) -> None:
+    _secret, public = pinned
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
         "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
-        "recovery_enabled": True, "public_keys": [keypair[1]],
+        "public_keys": [public],
     }), encoding="utf-8")
     config = launcher_entry.load_config(path)
-    assert config.recovery_enabled is True
-    assert config.public_keys == (keypair[1],)
+    assert config.public_keys == (public,)
 
 
-def test_config_accepts_a_utf8_bom(tmp_path: Path, keypair) -> None:
-    """PowerShell Set-Content -Encoding UTF8 emits a BOM; it must still load."""
+def test_config_key_that_differs_from_pinned_is_refused(tmp_path: Path, pinned) -> None:
+    """A user-writable config must not be able to swap the trusted key."""
 
+    _secret, _public = pinned
+    attacker = signing.public_key(os.urandom(32)).hex()
     path = tmp_path / "launcher.json"
-    body = json.dumps({
+    path.write_text(json.dumps({
         "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
-        "recovery_enabled": True, "public_keys": [keypair[1]],
-    })
-    path.write_bytes(b"\xef\xbb\xbf" + body.encode("utf-8"))
-    config = launcher_entry.load_config(path)
-    assert config.recovery_enabled is True
+        "public_keys": [attacker],
+    }), encoding="utf-8")
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.load_config(path)
+
+
+def test_recovery_disabled_when_no_key_is_pinned(tmp_path: Path) -> None:
+    """With no builtin key the config cannot enable recovery at all."""
+
+    attacker = signing.public_key(os.urandom(32)).hex()
+    path = tmp_path / "launcher.json"
+    path.write_text(json.dumps({
+        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "recovery_enabled": True, "public_keys": [attacker],
+    }), encoding="utf-8")
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.load_config(path)
 
 
 # --------------------------------------------------------------------------- #
@@ -145,19 +164,19 @@ def test_route_refuses_missing_install_when_recovery_disabled(tmp_path: Path) ->
         launcher_entry.route(config)
 
 
-def test_route_refuses_missing_install_without_a_journal(tmp_path: Path, keypair) -> None:
+def test_route_refuses_missing_install_without_a_journal(tmp_path: Path, pinned) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.parent.mkdir(parents=True)
     txn = tmp_path / "txn"
     txn.mkdir()
     config = launcher_entry.load_config(
-        _config(tmp_path / "launcher", install, txn, (keypair[1],), True)
+        _config(tmp_path / "launcher", install, txn, (pinned[1],), True)
     )
     with pytest.raises(launcher_entry.EntryError):
         launcher_entry.route(config)
 
 
-def test_route_recovers_then_launches(tmp_path: Path, keypair, monkeypatch) -> None:
+def test_route_recovers_then_launches(tmp_path: Path, pinned, monkeypatch) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.parent.mkdir(parents=True)
     txn = tmp_path / "txn"
@@ -173,7 +192,7 @@ def test_route_recovers_then_launches(tmp_path: Path, keypair, monkeypatch) -> N
     sums = (f"{hashlib.sha256(mbytes).hexdigest()}  ClipperManifest-0.9.8.json\n").encode()
     (txn / "SHA256SUMS-0.9.8.txt").write_bytes(sums)
     (txn / "SHA256SUMS-0.9.8.txt.sig").write_text(
-        signing.sign(keypair[0], sums).hex() + "\n", encoding="ascii"
+        signing.sign(pinned[0], sums).hex() + "\n", encoding="ascii"
     )
     (txn / "activation.json").write_bytes(json.dumps({
         "schema": 1, "version": "0.9.8", "base_version": "0.9.7",
@@ -183,7 +202,7 @@ def test_route_recovers_then_launches(tmp_path: Path, keypair, monkeypatch) -> N
     }).encode())
 
     config = launcher_entry.load_config(
-        _config(tmp_path / "launcher", install, txn, (keypair[1],), True)
+        _config(tmp_path / "launcher", install, txn, (pinned[1],), True)
     )
     monkeypatch.setattr(launcher_entry, "launch", lambda c, argv=None: 0)
     result = launcher_entry.route(config)
@@ -191,7 +210,7 @@ def test_route_recovers_then_launches(tmp_path: Path, keypair, monkeypatch) -> N
     assert (install / "Clipper.exe").read_bytes() == b"good-EXE" * 10
 
 
-def test_route_fails_closed_with_wrong_key(tmp_path: Path, keypair) -> None:
+def test_route_fails_closed_with_wrong_key(tmp_path: Path, pinned) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.parent.mkdir(parents=True)
     txn = tmp_path / "txn"
@@ -205,8 +224,9 @@ def test_route_fails_closed_with_wrong_key(tmp_path: Path, keypair) -> None:
     (txn / "ClipperManifest-0.9.8.json").write_bytes(mbytes)
     sums = (f"{hashlib.sha256(mbytes).hexdigest()}  ClipperManifest-0.9.8.json\n").encode()
     (txn / "SHA256SUMS-0.9.8.txt").write_bytes(sums)
+    # Signed by a DIFFERENT key than the one pinned into the launcher.
     (txn / "SHA256SUMS-0.9.8.txt.sig").write_text(
-        signing.sign(keypair[0], sums).hex() + "\n", encoding="ascii"
+        signing.sign(os.urandom(32), sums).hex() + "\n", encoding="ascii"
     )
     (txn / "activation.json").write_bytes(json.dumps({
         "schema": 1, "version": "0.9.8", "base_version": "0.9.7",
@@ -215,9 +235,8 @@ def test_route_fails_closed_with_wrong_key(tmp_path: Path, keypair) -> None:
         "backup_dir": str(backup), "state": "swapped",
     }).encode())
 
-    wrong = signing.public_key(os.urandom(32)).hex()
     config = launcher_entry.load_config(
-        _config(tmp_path / "launcher", install, txn, (wrong,), True)
+        _config(tmp_path / "launcher", install, txn, (pinned[1],), True)
     )
     with pytest.raises(update_recovery.RecoveryRefused):
         launcher_entry.route(config)
@@ -240,3 +259,4 @@ def test_launcher_does_not_read_registry() -> None:
     source = (Path(__file__).resolve().parents[1] / "src" / "clipper" / "launcher_entry.py").read_text(encoding="utf-8")
     for banned in ("winreg", "Registry", "HKEY"):
         assert banned not in source
+

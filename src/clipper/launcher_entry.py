@@ -44,6 +44,17 @@ from pathlib import Path
 
 CONFIG_NAME = "launcher.json"
 
+# Trusted release keys are pinned at build time into a generated module that ships
+# inside the launcher. The provisioned config may NOT supply or extend them: a
+# per-user writable file cannot vouch for a backup, or anyone who can write the
+# profile could sign their own payload.
+try:
+    from ._launcher_keys import BUILTIN_PUBLIC_KEYS as _PINNED_KEYS
+except Exception:  # pragma: no cover - source checkouts have no generated module
+    _PINNED_KEYS = ()
+
+BUILTIN_PUBLIC_KEYS: tuple[str, ...] = tuple(k.lower() for k in _PINNED_KEYS)
+
 
 class EntryError(RuntimeError):
     """The stable entry cannot proceed. Nothing was changed."""
@@ -90,14 +101,28 @@ def load_config(path: Path | None = None) -> ProvisionedConfig:
     keys = raw.get("public_keys") or []
     if not isinstance(keys, list):
         raise EntryError("launcher config public_keys must be a list")
-    keys = tuple(str(k).strip() for k in keys if str(k).strip())
+    keys = tuple(str(k).strip().lower() for k in keys if str(k).strip())
+
+    # Trust is pinned in the binary. A config may only *echo* the builtin keys; it
+    # can never add to or replace them. This closes the config-edit attack where a
+    # user-writable file supplies a key that vouches for an arbitrary backup.
+    trusted = tuple(k.lower() for k in BUILTIN_PUBLIC_KEYS)
+    if keys and keys != trusted:
+        raise EntryError(
+            "launcher config public_keys do not match the keys pinned in this build"
+        )
+    if not trusted:
+        # No pinned key: recovery is impossible, never infer trust from config.
+        keys = ()
+    else:
+        keys = trusted
     for key in keys:
         if len(key) != 64:
-            raise EntryError("launcher config has a malformed public key")
+            raise EntryError("pinned public key is malformed")
         try:
             int(key, 16)
         except ValueError as exc:
-            raise EntryError("launcher config has a malformed public key") from exc
+            raise EntryError("pinned public key is malformed") from exc
 
     enabled = raw.get("recovery_enabled", False)
     if not isinstance(enabled, bool):

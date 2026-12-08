@@ -505,7 +505,9 @@ cleanup_done:
   CopyFiles /SILENT "$INSTDIR\_launcher_stage\*.*" "$StableDir"
   RMDir /r "$INSTDIR\_launcher_stage"
 
-  ; Config is written from provisioned values, with runtime paths.
+  ; Config is written from provisioned values, with runtime paths. It carries
+  ; paths only: trusted keys are pinned inside the launcher binary at build time,
+  ; so a config edit cannot introduce a key that vouches for a malicious backup.
   FileOpen $0 "$StableDir\launcher.json" w
   ${StrRep} $R1 "$INSTDIR" "\" "\\"
   ${StrRep} $R4 "${TRANSACTION_ROOT}" "\" "\\"
@@ -513,9 +515,7 @@ cleanup_done:
   FileWrite $0 '  "schema": 1,$\r$\n'
   FileWrite $0 '  "install_dir": "$R1",$\r$\n'
   FileWrite $0 '  "transaction_root": "$R4",$\r$\n'
-  FileWrite $0 '  "exe_name": "Clipper.exe",$\r$\n'
-  FileWrite $0 '  "recovery_enabled": ${RECOVERY_ENABLED},$\r$\n'
-  FileWrite $0 '  "public_keys": [${PUBLIC_KEYS_JSON}]$\r$\n'
+  FileWrite $0 '  "exe_name": "Clipper.exe"$\r$\n'
   FileWrite $0 '}$\r$\n'
   FileClose $0
 
