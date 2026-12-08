@@ -2,7 +2,9 @@
 Unicode true
 !include "MUI2.nsh"
 !include "StrFunc.nsh"
+!include "FileFunc.nsh"
 ${StrRep}
+!insertmacro GetParent
 
 !define APPNAME "Clipper"
 !define PUBLISHER "hatermedia"
@@ -66,6 +68,7 @@ Var OldInstallExe
 Var OwnedInstallDir
 Var CloseResult
 Var InstallTargetState
+Var StableDir
 
 ; A directory counts as Clipper's only when its ownership is proven. Nothing
 ; here treats a bare "Clipper.exe" file name as proof: a user may have chosen
@@ -478,37 +481,46 @@ cleanup_done:
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-!ifdef STABLE_LAUNCHER_DIR
-  ; Experimental stable entry. It lives in its own folder beside the payload so
-  ; an interrupted swap of $INSTDIR cannot remove the recoverer. The config is
-  ; provisioned here, not read from the payload tree or the environment.
-  CreateDirectory "${STABLE_LAUNCHER_DIR}"
-  ; Stage the launcher bundle inside the install tree first, then move it to its
-  ; own folder at run time. SetOutPath with an absolute target would bake the
-  ; build machine's path into the installer, so the source is always relative.
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  ; Experimental stable entry. It lives in its own folder BESIDE the install root
+  ; (a sibling of $INSTDIR, not inside it), so an interrupted swap of $INSTDIR
+  ; cannot remove the recoverer. Every path here is computed at install time from
+  ; $INSTDIR; nothing is baked from the build machine.
+  !ifndef STABLE_LAUNCHER_SUBDIR
+    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
+  !endif
+  ; A sibling of $INSTDIR: GetParent returns the containing folder, then the
+  ; launcher subfolder is joined under it. Not inside $INSTDIR, so an interrupted
+  ; swap cannot remove the recoverer.
+  ${GetParent} "$INSTDIR" $R2
+  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  ${StrRep} $R3 "$StableDir" "\" "\\"
+
+  ; Stage the bundle inside the install tree, then move it out. The source dir is
+  ; the only build-time input.
   SetOutPath "$INSTDIR\_launcher_stage"
   File /r "${STABLE_LAUNCHER_DIR_SRC}\*.*"
   SetOutPath "$INSTDIR"
-  FileOpen $0 "${STABLE_LAUNCHER_DIR}\launcher.json" w
-  ; JSON-escape the runtime install path. NSIS $INSTDIR is expanded at install
-  ; time; backslashes are doubled so the JSON parser reads them literally.
+  CreateDirectory "$StableDir"
+  CopyFiles /SILENT "$INSTDIR\_launcher_stage\*.*" "$StableDir"
+  RMDir /r "$INSTDIR\_launcher_stage"
+
+  ; Config is written from provisioned values, with runtime paths.
+  FileOpen $0 "$StableDir\launcher.json" w
   ${StrRep} $R1 "$INSTDIR" "\" "\\"
+  ${StrRep} $R4 "${TRANSACTION_ROOT}" "\" "\\"
   FileWrite $0 '{$\r$\n'
   FileWrite $0 '  "schema": 1,$\r$\n'
   FileWrite $0 '  "install_dir": "$R1",$\r$\n'
-  FileWrite $0 '  "transaction_root": "${TRANSACTION_ROOT}",$\r$\n'
+  FileWrite $0 '  "transaction_root": "$R4",$\r$\n'
   FileWrite $0 '  "exe_name": "Clipper.exe",$\r$\n'
   FileWrite $0 '  "recovery_enabled": ${RECOVERY_ENABLED},$\r$\n'
   FileWrite $0 '  "public_keys": [${PUBLIC_KEYS_JSON}]$\r$\n'
   FileWrite $0 '}$\r$\n'
   FileClose $0
-  ; Move the staged bundle to its own folder, outside the payload tree. It must
-  ; not live inside $INSTDIR, or an interrupted swap would remove the recoverer.
-  CreateDirectory "${STABLE_LAUNCHER_DIR}"
-  CopyFiles /SILENT "$INSTDIR\_launcher_stage\*.*" "${STABLE_LAUNCHER_DIR}"
-  RMDir /r "$INSTDIR\_launcher_stage"
-  CreateShortCut "$SMPROGRAMS\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe" "route"
-  CreateShortCut "$DESKTOP\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe" "route"
+
+  CreateShortCut "$SMPROGRAMS\Clipper.lnk" "$StableDir\ClipperLauncher.exe" "route"
+  CreateShortCut "$DESKTOP\Clipper.lnk" "$StableDir\ClipperLauncher.exe" "route"
 !else
   CreateShortCut "$SMPROGRAMS\Clipper.lnk" "$INSTDIR\${APPEXE}"
   CreateShortCut "$DESKTOP\Clipper.lnk" "$INSTDIR\${APPEXE}"
@@ -516,8 +528,8 @@ cleanup_done:
 
   WriteRegStr HKCU "Software\Clipper" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Clipper" "Version" "${VERSION}"
-!ifdef STABLE_LAUNCHER_DIR
-  WriteRegStr HKCU "Software\Clipper" "StableLauncherDir" "${STABLE_LAUNCHER_DIR}"
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  WriteRegStr HKCU "Software\Clipper" "StableLauncherDir" "$StableDir"
 !endif
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe" "" "$INSTDIR\${APPEXE}"
 
@@ -623,14 +635,20 @@ un_close_ok:
   Sleep 1000
   Delete "$DESKTOP\Clipper.lnk"
   Delete "$SMPROGRAMS\Clipper.lnk"
-!ifdef STABLE_LAUNCHER_DIR
-  ; Remove the stable entry only from the exact folder this installer created.
-  ; Never recurse: the launcher folder is ours, but a non-recursive removal keeps
-  ; a stray user file from being destroyed.
-  Delete "${STABLE_LAUNCHER_DIR}\launcher.json"
-  Delete "${STABLE_LAUNCHER_DIR}\ClipperLauncher.exe"
-  RMDir /r "${STABLE_LAUNCHER_DIR}\_internal"
-  RMDir "${STABLE_LAUNCHER_DIR}"
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  ; Recompute the same sibling folder from $INSTDIR, then remove only known
+  ; launcher files and the launcher's own _internal tree. Non-recursive except
+  ; for that bundle folder, so a stray user file survives and the folder goes
+  ; only when empty.
+  !ifndef STABLE_LAUNCHER_SUBDIR
+    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
+  !endif
+  ${un.GetParent} "$INSTDIR" $R2
+  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  Delete "$StableDir\launcher.json"
+  Delete "$StableDir\ClipperLauncher.exe"
+  RMDir /r "$StableDir\_internal"
+  RMDir "$StableDir"
 !endif
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"
@@ -652,4 +670,5 @@ un_close_ok:
   !insertmacro CleanManagedSubdirs uninstall "Call un.DeleteTreeSafe"
   RMDir "$INSTDIR"
 SectionEnd
+
 

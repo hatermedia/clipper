@@ -29,20 +29,33 @@ def test_launcher_provisioning_is_opt_in() -> None:
     assert 'CreateShortCut "$SMPROGRAMS\\Clipper.lnk" "$INSTDIR\\${APPEXE}"' in nsi
 
 
-def test_launcher_folder_is_outside_the_payload_tree() -> None:
+def test_launcher_folder_is_computed_at_runtime() -> None:
     nsi = _nsi()
-    # The stable folder is its own define, not a subfolder of $INSTDIR.
-    assert "${STABLE_LAUNCHER_DIR}" in nsi
-    # It is staged inside $INSTDIR only temporarily, then moved out.
+    # The launcher lives beside the install root, computed from $INSTDIR at
+    # install time, never a build-machine path baked by the build script.
+    assert "${GetParent} \"$INSTDIR\" $R2" in nsi
+    assert 'StrCpy $StableDir "$R2\\${STABLE_LAUNCHER_SUBDIR}"' in nsi
+    assert "STABLE_LAUNCHER_SUBDIR" in nsi
+    # Staged inside $INSTDIR then moved out.
     assert "_launcher_stage" in nsi
-    assert 'CopyFiles /SILENT "$INSTDIR\\_launcher_stage\\*.*" "${STABLE_LAUNCHER_DIR}"' in nsi
+    assert 'CopyFiles /SILENT "$INSTDIR\\_launcher_stage\\*.*" "$StableDir"' in nsi
     assert 'RMDir /r "$INSTDIR\\_launcher_stage"' in nsi
+
+
+def test_build_script_does_not_bake_a_build_path() -> None:
+    script = (PACKAGING / "build_installer.ps1").read_text(encoding="utf-8")
+    # The launcher directory must not be derived from $Release.
+    assert '$RootKey = Join-Path $Release' not in script
+    # The default transaction root must use the environment variable form; the
+    # bare $LOCALAPPDATA would expand to a broken empty-root path.
+    assert "'$LOCALAPPDATA\\Clipper'" in script
+    assert '"$LOCALAPPDATA\\Clipper"' not in script
 
 
 def test_shortcuts_point_at_the_stable_entry() -> None:
     nsi = _nsi()
-    assert 'CreateShortCut "$SMPROGRAMS\\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\\ClipperLauncher.exe" "route"' in nsi
-    assert 'CreateShortCut "$DESKTOP\\Clipper.lnk" "${STABLE_LAUNCHER_DIR}\\ClipperLauncher.exe" "route"' in nsi
+    assert 'CreateShortCut "$SMPROGRAMS\\Clipper.lnk" "$StableDir\\ClipperLauncher.exe" "route"' in nsi
+    assert 'CreateShortCut "$DESKTOP\\Clipper.lnk" "$StableDir\\ClipperLauncher.exe" "route"' in nsi
 
 
 def test_config_is_written_from_provisioned_values() -> None:
@@ -60,11 +73,13 @@ def test_config_is_written_from_provisioned_values() -> None:
 
 def test_uninstaller_removes_only_the_launcher_folder() -> None:
     nsi = _nsi()
-    assert 'Delete "${STABLE_LAUNCHER_DIR}\\launcher.json"' in nsi
-    assert 'Delete "${STABLE_LAUNCHER_DIR}\\ClipperLauncher.exe"' in nsi
+    assert 'Delete "$StableDir\\launcher.json"' in nsi
+    assert 'Delete "$StableDir\\ClipperLauncher.exe"' in nsi
     # The launcher's own runtime is removed, but never the whole install tree.
-    assert 'RMDir /r "${STABLE_LAUNCHER_DIR}\\_internal"' in nsi
+    assert 'RMDir /r "$StableDir\\_internal"' in nsi
     assert 'RMDir /r "$INSTDIR"' not in nsi
+    # And the uninstaller recomputes the same runtime path.
+    assert "${un.GetParent} \"$INSTDIR\" $R2" in nsi
 
 
 def test_app_paths_keeps_pointing_at_the_app() -> None:

@@ -10,6 +10,8 @@ param(
     # Experimental: install the frozen stable launcher and point shortcuts at it.
     # Off by default, so a normal release build is byte-identical to today's.
     [string]$StableLauncherSource = "",
+    # Runtime install location for the launcher, relative to the install root.
+    [string]$LauncherSubdir = "",
     [string]$TransactionRoot = "",
     [switch]$EnableRecovery,
     [string[]]$RecoveryPublicKeys = @()
@@ -113,15 +115,17 @@ if ($StableLauncherSource) {
     if (-not (Test-Path (Join-Path $StableLauncherSource "ClipperLauncher.exe"))) {
         throw "Stable launcher source does not contain ClipperLauncher.exe: $StableLauncherSource"
     }
-    $RootKey = Join-Path $Release "StableLauncher"
-    $TxRoot = if ($TransactionRoot) { $TransactionRoot } else { "$LOCALAPPDATA\Clipper" }
-    $RecoveryEnabled = if ($EnableRecovery) { "true" } else { "false" }
-    $KeysJson = ($RecoveryPublicKeys | ForEach-Object { "`"$_`"" }) -join ", "
-    $MsiArgs += "/DSTABLE_LAUNCHER_DIR=$RootKey"
+    # The transaction root and the launcher folder are RUNTIME locations supplied
+    # as NSIS defines that expand inside the installer. Never compute them from a
+    # build-machine path here, or the installer would bake this machine's layout.
+    $TxRoot = if ($TransactionRoot) { $TransactionRoot } else { '$LOCALAPPDATA\Clipper' }
+    $RecoveryEnabled = if ($EnableRecovery) { 'true' } else { 'false' }
+    $KeysJson = (@($RecoveryPublicKeys) | ForEach-Object { "`"$_`"" }) -join ", "
     $MsiArgs += "/DSTABLE_LAUNCHER_DIR_SRC=$StableLauncherSource"
     $MsiArgs += "/DTRANSACTION_ROOT=$TxRoot"
     $MsiArgs += "/DRECOVERY_ENABLED=$RecoveryEnabled"
     $MsiArgs += "/DPUBLIC_KEYS_JSON=$KeysJson"
+    if ($LauncherSubdir) { $MsiArgs += "/DSTABLE_LAUNCHER_SUBDIR=$LauncherSubdir" }
     Write-Host "Provisioning stable launcher from $StableLauncherSource" -ForegroundColor Cyan
 }
 & $Makensis @MsiArgs "clipper.nsi"
