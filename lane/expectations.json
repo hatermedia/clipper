@@ -1,0 +1,110 @@
+{
+  "schema": 2,
+  "run_id": "clipper-0.9.11-production-compact",
+  "baseline_version": "0.9.10",
+  "candidate_version": "0.9.11",
+  "launcher_subdir": "ClipperLauncher",
+  "assets": {
+    "baseline_setup": "ClipperSetup-0.9.10.exe",
+    "baseline_manifest": "ClipperManifest-0.9.10.json",
+    "baseline_sums": "SHA256SUMS-0.9.10.txt",
+    "baseline_sig": "SHA256SUMS-0.9.10.txt.sig",
+    "payload_zip": "ClipperPayload-0.9.11.zip",
+    "envelope": "ClipperPayload-0.9.11.json",
+    "base_manifest": "ClipperManifest-0.9.10.json",
+    "target_sums": "SHA256SUMS-0.9.11.txt",
+    "target_sig": "SHA256SUMS-0.9.11.txt.sig",
+    "fallback_setup": "ClipperSetup-0.9.11.exe",
+    "fallback_manifest": "ClipperManifest-0.9.11.json"
+  },
+  "paths": {
+    "install_root_source": "launcher_config.install_dir",
+    "transaction_root_source": "launcher_config.transaction_root",
+    "stable_dir_source": "registry.StableLauncherDir",
+    "require_install_ownership_markers": true
+  },
+  "binding": {
+    "base_manifest_name_source": "target_sums+envelope.base_manifest_sha256",
+    "envelope_name_source": "target_sums+sha256(payload)",
+    "require_name_version_match": true,
+    "require_envelope_base_digest_match": true,
+    "require_signed_target_sums": true
+  },
+  "provisioning": {
+    "launcher_internal_required": true,
+    "recovery_enabled_required": true,
+    "pinned_key_required": true
+  },
+  "fixture_requires": [
+    "ClipperManifest-0.9.10.json",
+    "ClipperPayload-0.9.11.json",
+    "SHA256SUMS-0.9.11.txt",
+    "SHA256SUMS-0.9.11.txt.sig",
+    "ClipperPayload-0.9.11.zip"
+  ],
+  "fail_closed_cases": {
+    "corrupt_installed_base": "must_refuse",
+    "corrupt_staged_payload": "must_refuse",
+    "extra_staged_file": "must_refuse",
+    "ineligible_release": "must_return_no_offer"
+  },
+  "uninstall_scope": {
+    "txn_root_shared_with_user_state": true,
+    "install_app_owned_removed": true,
+    "launcher_removed": true,
+    "txn_user_state_must_survive": true,
+    "txn_unsafe_artifacts": ["staged", "backup-*", "failed-*"],
+    "txn_safe_terminal_journal": ["committed", "rolled_back"],
+    "txn_allowed_remnants": ["update.log", "update-result.json", "outcomes", "failed-*", "transaction.lock", "ClipperManifest-*.json", "SHA256SUMS-*.txt", "SHA256SUMS-*.txt.sig", "ClipperPayload-*.json"]
+  },
+  "checkpoint_proof": "injected_correlated_no_kill",
+  "route_actions": {
+    "cp1": ["recovered_and_launched", "rolled_back"],
+    "cp2": ["recovered_and_launched", "committed"],
+    "healthy": ["launched"]
+  },
+  "transaction_lock_allowed": true,
+  "sentinel_files": [
+    "keep-me.txt",
+    "userdata/notes.txt"
+  ],
+  "txn_user_files": [
+    "user-state/library-probe.json",
+    "user-state/clips/sample.bin"
+  ],
+  "sentinel_bulk_count": 2000,
+  "sentinel_bulk_dir": "userdata/bulk",
+  "byte_accounting": {
+    "compact_components": [
+      "payload_zip",
+      "envelope",
+      "base_manifest",
+      "target_sums",
+      "target_sig"
+    ],
+    "fallback_component": "fallback_setup",
+    "baseline_component": "baseline_setup",
+    "metadata_components": [
+      "envelope",
+      "base_manifest",
+      "target_sums",
+      "target_sig"
+    ],
+    "note": "product CompactOffer.download_bytes reports payload_zip only; the lane records both payload-only and full compact delivery"
+  },
+  "loopback": {
+    "enabled": true,
+    "hosts": ["api.github.com", "github.com"],
+    "port": 443,
+    "api_latest": "/repos/hatermedia/clipper/releases/latest",
+    "api_tag": "/repos/hatermedia/clipper/releases/tags/v0.9.11",
+    "asset_prefix": "/hatermedia/clipper/releases/download/v0.9.11/",
+    "require_packaged_probe": false,
+    "require_live_offer": true,
+    "require_live_download_stage": true,
+    "trust_scope": "runner-only self-signed CA in CurrentUser Root + runner hosts file; reverted by stop-loopback.ps1",
+    "signature_policy": "unchanged production Ed25519 check with the pinned key",
+    "prepublish_runtime": "exact installed payload modules + runner-only loopback + production key + unmodified packaged launcher",
+    "postpublish_public_discovery": "live releases/latest after publication; separate confirmation, not this lane"
+  }
+}

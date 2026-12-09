@@ -1,0 +1,170 @@
+{
+    "schema":  2,
+    "repository":  "hatermedia/clipper",
+    "pinned_public_key":  "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
+    "versions":  {
+                     "baseline":  "0.9.10",
+                     "candidate":  "0.9.11",
+                     "launcher_subdir":  "ClipperLauncher"
+                 },
+    "baseline":  {
+                     "version":  "0.9.10",
+                     "tag":  "v0.9.10",
+                     "commit":  "309de5d655b2f286d57aca9c5f71a85a5069f78b",
+                     "installer":  {
+                                       "name":  "ClipperSetup-0.9.10.exe",
+                                       "sha256":  "9bd361a525af3aa478ff61029e5fe81bc46a5b3d1e2802506d7fa57b630a9ff0",
+                                       "bytes":  400959406
+                                   },
+                     "manifest":  {
+                                      "name":  "ClipperManifest-0.9.10.json",
+                                      "sha256":  "5d237cf3117da57b7a5486e1750866442280e76c7754337c2f29ad74cc6d5061",
+                                      "bytes":  207198
+                                  },
+                     "checksums":  {
+                                       "name":  "SHA256SUMS-0.9.10.txt",
+                                       "sha256":  "b4f700d28589664aee25ac99c889b6e1af686d553f108dfc054f5b3127767843",
+                                       "bytes":  653
+                                   },
+                     "signature":  {
+                                       "name":  "SHA256SUMS-0.9.10.txt.sig",
+                                       "sha256":  "1aeb9d051b2adad4d063ce8ee7483fc1b6abbe80e2e56545db4d9872c182006a",
+                                       "bytes":  129
+                                   }
+                 },
+    "candidate":  {
+                      "version":  "0.9.11",
+                      "tag":  "v0.9.11",
+                      "commit":  "562ec69b71faf1b2470004a7b611169d122cef71",
+                      "payload":  {
+                                      "name":  "ClipperPayload-0.9.11.zip",
+                                      "sha256":  "79011dab9e642b289faaa918f7882f72c6dbc9ba6c3293e81580c958c6675a6f",
+                                      "bytes":  34230562
+                                  },
+                      "envelope":  {
+                                       "name":  "ClipperPayload-0.9.11.json",
+                                       "sha256":  "791c5f50cd5138494b3afb76f305244b7495d388c6eb0441bf953ade40ee1907",
+                                       "bytes":  209308
+                                   },
+                      "base_manifest":  {
+                                            "name":  "ClipperManifest-0.9.10.json",
+                                            "sha256":  "5d237cf3117da57b7a5486e1750866442280e76c7754337c2f29ad74cc6d5061",
+                                            "bytes":  207198
+                                        },
+                      "checksums":  {
+                                        "name":  "SHA256SUMS-0.9.11.txt",
+                                        "sha256":  "8d9b8c75c8adf4d4017a13e549ef791439ff1b9eba4fd991527242e33f3719da",
+                                        "bytes":  935
+                                    },
+                      "signature":  {
+                                        "name":  "SHA256SUMS-0.9.11.txt.sig",
+                                        "sha256":  "028f348eeb09dfa426622cd9ae305e71434f10c49b02d32980150875a6432cdc",
+                                        "bytes":  129
+                                    },
+                      "installer":  {
+                                        "name":  "ClipperSetup-0.9.11.exe",
+                                        "sha256":  "e78d3295b0fb9ce7a1e0443c28ea45a6a348a6f300093338ad95a6fd75ce4313",
+                                        "bytes":  403836327
+                                    },
+                      "manifest":  {
+                                       "name":  "ClipperManifest-0.9.11.json",
+                                       "sha256":  "5a5bc31e514346cc9292ea2eac814a2335a4715591b14f13c6e0a9107293a75c",
+                                       "bytes":  208046
+                                   }
+                  },
+    "production_assets_require_digests":  true,
+    "production_assets":  [
+                              {
+                                  "name":  "ClipperSetup-0.9.11.exe",
+                                  "sha256":  "e78d3295b0fb9ce7a1e0443c28ea45a6a348a6f300093338ad95a6fd75ce4313",
+                                  "bytes":  403836327,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "clipper-0.9.11-windows-x64-native.zip",
+                                  "sha256":  "d03ae0255663bd1a62b073cf2a7144958e9eab04f51030bbc41cdc17327f6448",
+                                  "bytes":  506131863,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "ClipperManifest-0.9.11.json",
+                                  "sha256":  "5a5bc31e514346cc9292ea2eac814a2335a4715591b14f13c6e0a9107293a75c",
+                                  "bytes":  208046,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "ffmpeg-74e4393595.tar.gz",
+                                  "sha256":  "4ae3618b0d38a14bb8f86a6b90de63c4b6b55d4de8e812a4900d07d2188b54de",
+                                  "bytes":  18036608,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "x264-0480cb05.tar.gz",
+                                  "sha256":  "d0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50",
+                                  "bytes":  1040667,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "x265-0aa41217.tar.gz",
+                                  "sha256":  "9cedb0f96543d44857e9a92a221fc8906b9cc8a335a19d7eb19d5127993c78ac",
+                                  "bytes":  2093048,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "FFMPEG_SOURCE_MANIFEST.txt",
+                                  "sha256":  "979167a1e0ead94653a10e5bdfe18f9068291abe7bca5a27edce1912730c8690",
+                                  "bytes":  3836,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "SHA256SUMS.txt",
+                                  "sha256":  "8d9b8c75c8adf4d4017a13e549ef791439ff1b9eba4fd991527242e33f3719da",
+                                  "bytes":  935,
+                                  "fetch":  false
+                              },
+                              {
+                                  "name":  "SHA256SUMS-0.9.11.txt",
+                                  "sha256":  "8d9b8c75c8adf4d4017a13e549ef791439ff1b9eba4fd991527242e33f3719da",
+                                  "bytes":  935,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "SHA256SUMS-0.9.11.txt.sig",
+                                  "sha256":  "028f348eeb09dfa426622cd9ae305e71434f10c49b02d32980150875a6432cdc",
+                                  "bytes":  129,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "ClipperPayload-0.9.11.zip",
+                                  "sha256":  "79011dab9e642b289faaa918f7882f72c6dbc9ba6c3293e81580c958c6675a6f",
+                                  "bytes":  34230562,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "ClipperPayload-0.9.11.json",
+                                  "sha256":  "791c5f50cd5138494b3afb76f305244b7495d388c6eb0441bf953ade40ee1907",
+                                  "bytes":  209308,
+                                  "fetch":  true
+                              },
+                              {
+                                  "name":  "ClipperManifest-0.9.10.json",
+                                  "sha256":  "5d237cf3117da57b7a5486e1750866442280e76c7754337c2f29ad74cc6d5061",
+                                  "bytes":  207198,
+                                  "fetch":  true
+                              }
+                          ],
+    "draft":  {
+                  "tag":  "v0.9.11",
+                  "must_be_draft":  true,
+                  "target_commitish":  "562ec69b71faf1b2470004a7b611169d122cef71",
+                  "public_tag_must_be_absent":  true
+              },
+    "expected":  {
+                     "repository":  "hatermedia/clipper",
+                     "ref":  "refs/heads/qa/0.9.11-production-compact-20261210",
+                     "branch_base_commit":  "562ec69b71faf1b2470004a7b611169d122cef71",
+                     "candidate_commit":  "562ec69b71faf1b2470004a7b611169d122cef71",
+                     "baseline_commit":  "309de5d655b2f286d57aca9c5f71a85a5069f78b",
+                     "fallback_required":  true
+                 }
+}

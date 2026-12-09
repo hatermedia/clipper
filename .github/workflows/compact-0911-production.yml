@@ -1,0 +1,214 @@
+name: clipper-0.9.11-production-compact
+
+# Narrow prepublication QA lane:
+#   - only a push to the temporary QA branch;
+#   - the signed candidate comes from a private draft;
+#   - the exact public 0.9.10 baseline comes from the public tag;
+#   - the Windows acceptance job has no checkout and no GitHub token.
+on:
+  push:
+    branches:
+      - qa/0.9.11-production-compact-20261210
+
+permissions: {}
+
+concurrency:
+  group: clipper-0.9.11-production-compact
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPO: hatermedia/clipper
+  EXPECTED_REF: refs/heads/qa/0.9.11-production-compact-20261210
+  BASE_COMMIT: 562ec69b71faf1b2470004a7b611169d122cef71
+  BASELINE_COMMIT: 309de5d655b2f286d57aca9c5f71a85a5069f78b
+
+jobs:
+  fetch-assets:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 40
+    steps:
+      - name: Checkout QA branch (fetch only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable checkout and 0.9.10 base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$BASELINE_COMMIT" "$BASE_COMMIT"
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
+          if printf '%s\n' "$changed" | grep -vE '^(lane/.*|pins\.json|\.github/workflows/compact-0911-production\.yml)$' | grep -q .; then
+            echo "QA branch changes files outside lane/, pins.json and the test workflow:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
+      - name: Fetch public baseline + private signed draft (no execution)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./lane/tools/fetch-assets.ps1 `
+            -PinsPath ./pins.json `
+            -OutDir "$env:RUNNER_TEMP/clipper-0911/assets"
+
+      - name: Verify exact pins, signatures and signed envelope (no execution)
+        shell: pwsh
+        run: |
+          ./lane/verify-assets.ps1 `
+            -AssetsDir "$env:RUNNER_TEMP/clipper-0911/assets" `
+            -PinsPath ./pins.json `
+            -ReportPath "$env:RUNNER_TEMP/clipper-0911/asset-verify.json"
+
+      - name: Stage lane identity
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP/clipper-0911"
+          $pins = Get-Content -LiteralPath ./pins.json -Raw | ConvertFrom-Json
+          $identity = [ordered]@{
+            repository      = $env:GITHUB_REPOSITORY
+            ref             = $env:GITHUB_REF
+            sha             = $env:GITHUB_SHA
+            base_commit     = $env:BASELINE_COMMIT
+            branch_base_commit = $env:BASE_COMMIT
+            candidate_commit = [string]$pins.expected.candidate_commit
+            draft_tag       = [string]$pins.draft.tag
+            pins_sha256     = (Get-FileHash -LiteralPath ./pins.json -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $identity | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root 'lane/identity.json') -Encoding utf8
+
+      - name: Bundle lane + pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/clipper-0911/lane.tgz" lane pins.json
+
+      - name: Upload lane bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0911-lane
+          path: ${{ runner.temp }}/clipper-0911/lane.tgz
+          retention-days: 1
+
+      - name: Upload verified assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0911-assets
+          path: ${{ runner.temp }}/clipper-0911/assets/*
+          retention-days: 1
+
+      - name: Upload fetch evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0911-fetch-evidence
+          path: |
+            ${{ runner.temp }}/clipper-0911/input-assets.json
+            ${{ runner.temp }}/clipper-0911/asset-verify.json
+            ${{ runner.temp }}/clipper-0911/fetch.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  accept:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210'
+    needs: fetch-assets
+    runs-on: windows-latest
+    permissions: {}
+    timeout-minutes: 180
+    steps:
+      - name: Download lane bundle (no checkout, no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0911-lane
+          path: ${{ runner.temp }}\clipper-0911
+
+      - name: Extract lane bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          tar -xzf "$env:RUNNER_TEMP\clipper-0911\lane.tgz" -C "$env:RUNNER_TEMP\clipper-0911"
+
+      - name: Download verified assets (no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0911-assets
+          path: ${{ runner.temp }}\clipper-0911\assets
+
+      - name: Verify identity without a token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          $root = "$env:RUNNER_TEMP\clipper-0911"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          if ($id.repository -ne $env:GITHUB_REPOSITORY) { throw 'repository identity mismatch' }
+          if ($id.ref -ne $env:GITHUB_REF) { throw 'ref identity mismatch' }
+          if ($id.sha -ne $env:GITHUB_SHA) { throw 'commit identity mismatch' }
+          if ($id.base_commit -ne '309de5d655b2f286d57aca9c5f71a85a5069f78b') { throw 'baseline identity mismatch' }
+          if ($id.branch_base_commit -ne '562ec69b71faf1b2470004a7b611169d122cef71') { throw 'QA branch base identity mismatch' }
+          if ($id.candidate_commit -ne '562ec69b71faf1b2470004a7b611169d122cef71') { throw 'candidate identity mismatch' }
+          $actual = (Get-FileHash -LiteralPath "$root\pins.json" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne [string]$id.pins_sha256) { throw 'pins.json changed after fetch' }
+          if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
+
+      - name: Run hosted production compact acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\clipper-0911"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          & "$root\lane\run-hosted.ps1" `
+            -LaneRoot $root `
+            -AssetsDir "$root\assets" `
+            -ExpectedSha $id.sha `
+            -ExpectedBase $id.base_commit
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0911-production-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\clipper-0911\detail\summary.json
+            ${{ runner.temp }}\clipper-0911\detail\results.jsonl
+            ${{ runner.temp }}\clipper-0911\detail\phases.log
+            ${{ runner.temp }}\clipper-0911\detail\transcript.txt
+            ${{ runner.temp }}\clipper-0911\detail\asset-verify.json
+            ${{ runner.temp }}\clipper-0911\detail\logs\**
+            ${{ runner.temp }}\clipper-0911\detail\loopback\**
+            ${{ runner.temp }}\clipper-0911\detail\REFUSED.json
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish summary to job page
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "$env:RUNNER_TEMP\clipper-0911\detail\summary.json"
+          if (Test-Path -LiteralPath $summary) {
+            $data = Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json
+            $lines = @(
+              '### Clipper 0.9.11 production compact acceptance',
+              '',
+              ('- run: `' + $data.run_id + '`'),
+              ('- outcome: **' + $data.outcome + '** (ok=' + $data.ok + ')'),
+              ('- commit: `' + $data.sha + '`'),
+              ('- failures: ' + @($data.failures).Count + ', blocked: ' + @($data.blocked).Count)
+            )
+            if ($data.byte_measurement) {
+              $lines += ('- compact total: ' + $data.byte_measurement.compact_total + ' B; full installer: ' + $data.byte_measurement.full_installer + ' B; saving: ' + $data.byte_measurement.saving_percent + '%')
+            }
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
+          }
