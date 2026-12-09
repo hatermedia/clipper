@@ -1,0 +1,67 @@
+# QA-only acceptance workflow. Lives on the dedicated QA branch, never on main.
+#
+# Scenario: public 0.9.8 -> public 0.9.10 upgrade with a non-empty, unowned
+# sibling %LOCALAPPDATA%\Programs\ClipperLauncher folder. Setup must refuse with
+# exit code 4 before writing anything; after renaming only that folder in the
+# runner, the same restart invocation must install 0.9.10 and its launcher.
+#
+# All artifacts are PUBLIC releases downloaded over plain HTTPS. No token is
+# referenced, no secret is used, and the acceptance step asserts that no token
+# is in its environment. Only the first-party actions/checkout and
+# actions/upload-artifact are used.
+name: qa-accept-098-0910-launcher-refusal
+
+on:
+  push:
+    branches:
+      - qa/accept-098-0910-launcher-refusal
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-accept-098-0910-launcher-refusal
+  cancel-in-progress: false
+
+jobs:
+  accept:
+    name: windows launcher-refusal acceptance
+    runs-on: windows-latest
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout QA branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Fetch public v0.9.10 tag (source guard)
+        shell: pwsh
+        run: |
+          git fetch --depth=1 origin "refs/tags/v0.9.10:refs/tags/v0.9.10"
+
+      - name: Download and pin-verify public release assets
+        shell: pwsh
+        run: |
+          ./acceptance/launcher-refusal/fetch-assets.ps1 `
+            -PinsPath ./acceptance/launcher-refusal/pins.json `
+            -OutDir "$env:RUNNER_TEMP/clipper-refusal-assets"
+
+      - name: Launcher refusal acceptance (0.9.8 -> blocked sibling -> 0.9.10)
+        shell: pwsh
+        run: |
+          ./acceptance/launcher-refusal/accept.ps1 `
+            -PinsPath ./acceptance/launcher-refusal/pins.json `
+            -AssetDir "$env:RUNNER_TEMP/clipper-refusal-assets" `
+            -ReleaseRoot "$env:RUNNER_TEMP/clipper-refusal-accept"
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-refusal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/clipper-refusal-accept
+          if-no-files-found: warn
+          retention-days: 14

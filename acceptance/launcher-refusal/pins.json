@@ -1,0 +1,56 @@
+{
+  "baseline": {
+    "version": "0.9.8",
+    "tag": "v0.9.8",
+    "installer": {
+      "name": "ClipperSetup-0.9.8.exe",
+      "sha256": "e4cbcda3780a217d45def4870d41f74f3d5c534766809474f9bfebf96ece8d7e",
+      "bytes": 401111637
+    },
+    "checksums": {
+      "name": "SHA256SUMS-0.9.8.txt",
+      "sha256": "d768b01e56f30b758b08abedfb6dc4a994d82249d7f9ce39a96614aebd757efa",
+      "bytes": 556
+    },
+    "manifest": null,
+    "signature": null,
+    "authenticode": "NotSigned",
+    "note": "0.9.8 published without ClipperManifest and without an Ed25519 .sig asset; pinned by release digest, SHA256SUMS and absence of Authenticode."
+  },
+  "candidate": {
+    "version": "0.9.10",
+    "tag": "v0.9.10",
+    "commit": "309de5d655b2f286d57aca9c5f71a85a5069f78b",
+    "installer": {
+      "name": "ClipperSetup-0.9.10.exe",
+      "sha256": "9bd361a525af3aa478ff61029e5fe81bc46a5b3d1e2802506d7fa57b630a9ff0",
+      "bytes": 400959406
+    },
+    "manifest": {
+      "name": "ClipperManifest-0.9.10.json",
+      "sha256": "5d237cf3117da57b7a5486e1750866442280e76c7754337c2f29ad74cc6d5061",
+      "bytes": 207198
+    },
+    "checksums": {
+      "name": "SHA256SUMS-0.9.10.txt",
+      "sha256": "b4f700d28589664aee25ac99c889b6e1af686d553f108dfc054f5b3127767843",
+      "bytes": 653
+    },
+    "signature": {
+      "name": "SHA256SUMS-0.9.10.txt.sig",
+      "sha256": "1aeb9d051b2adad4d063ce8ee7483fc1b6abbe80e2e56545db4d9872c182006a",
+      "bytes": 129
+    },
+    "authenticode": "NotSigned"
+  },
+  "pinned_public_key": "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
+  "expected": {
+    "repository": "hatermedia/clipper",
+    "ref": "refs/heads/qa/accept-098-0910-launcher-refusal",
+    "source_tag": "v0.9.10",
+    "source_commit": "309de5d655b2f286d57aca9c5f71a85a5069f78b",
+    "source_version": "0.9.10"
+  },
+  "release_url_root": "https://github.com/hatermedia/clipper/releases/download",
+  "poll_seconds": 180
+}
