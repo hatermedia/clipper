@@ -173,10 +173,10 @@ function Invoke-QaRuntimeGate {
     Add-GateCheck 'gate_no_checkout' (-not $hasCheckout) `
         "workspace=$workspace, .git=$hasCheckout"
     $credentialFiles = @()
-    foreach ($home in @($env:USERPROFILE, $env:HOME)) {
-        if (-not $home) { continue }
+    foreach ($profileRoot in @($env:USERPROFILE, $env:HOME)) {
+        if (-not $profileRoot) { continue }
         foreach ($relative in @('.git-credentials', '.config\gh\hosts.yml')) {
-            $candidate = Join-Path $home $relative
+            $candidate = Join-Path $profileRoot $relative
             if (Test-Path -LiteralPath $candidate) {
                 $credentialFiles += $candidate
             }
