@@ -5929,9 +5929,16 @@ class MainWindow(QMainWindow):
     def _show_pending_manual(self, release: ReleaseInfo, reason: str = "") -> None:
         self._update_intent = "install"
         self._update_reason = reason
-        self.update_label.setText(
-            f"Clipper {release.version} is downloaded and ready to install."
-        )
+        if reason:
+            # A resume after a failed attempt: say so on the bar itself instead
+            # of promising a ready install that already stopped once.
+            self.update_label.setText(
+                f"Clipper {release.version} did not install."
+            )
+        else:
+            self.update_label.setText(
+                f"Clipper {release.version} is downloaded and ready to install."
+            )
         self.update_action.setText("Restart and install")
         self.update_action.setToolTip(reason or "")
         self.update_action.setEnabled(True)
@@ -5997,6 +6004,7 @@ class MainWindow(QMainWindow):
                 relaunch=True,
                 release=release,
                 automatic=False,
+                progress=True,
             )
         except UpdateError as exc:
             reason = str(exc).strip() or "Could not start the installer."
@@ -6013,7 +6021,13 @@ class MainWindow(QMainWindow):
                 kind="warning",
             )
             return
+        # Setup shows its own native progress window and reopens Clipper when it
+        # finishes or explains a refusal; this line stays up until the app quits.
         self.update_label.setText(f"Installing Clipper {release.version}…")
+        self.status.setText(
+            f"Update: Setup continues in its own window and reopens Clipper "
+            f"{release.version} when it finishes."
+        )
         self.update_action.setEnabled(False)
         self._update_shutdown = True
         QTimer.singleShot(1200, self.close)

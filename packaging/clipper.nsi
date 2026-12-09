@@ -5,6 +5,8 @@ Unicode true
 !include "FileFunc.nsh"
 ${StrRep}
 !insertmacro GetParent
+!insertmacro GetParameters
+!insertmacro GetOptions
 
 !define APPNAME "Clipper"
 !define PUBLISHER "hatermedia"
@@ -437,6 +439,19 @@ FunctionEnd
 !endif
 
 Function .onInit
+  ; The app's Restart and install is an attended handoff: it asks for Setup's
+  ; own progress window with /CLIPPERPROGRESS instead of /S, so the install
+  ; stays visible after Clipper closes and a refusal is explained in a dialog.
+  ; /S stays silent for CLI, scripted and automatic callers, and installers
+  ; older than this one ignore the unknown switch.
+  ${GetParameters} $R0
+  ${GetOptions} $R0 "/CLIPPERPROGRESS" $R1
+  IfErrors oninit_progress_done
+  SetSilent normal
+  ; The instfiles page is the only page, so close it on completion instead of
+  ; leaving a window that waits for a click before the app can reopen.
+  SetAutoClose true
+oninit_progress_done:
   ; Prefer the Add/Remove Programs location when it is real: the primary key
   ; can be left stale by a later /D install, so a confirmed uninstall location
   ; wins. Falls back to the primary key, then App Paths.
@@ -549,7 +564,7 @@ launcher_target_refused:
   DetailPrint "Setup stopped: $StableDir is not a safe launcher target."
   SetErrorLevel 4
   IfSilent +2
-  MessageBox MB_OK|MB_ICONSTOP "$StableDir already exists and is not a Clipper launcher folder (or is a link). Setup did not change anything there. Move that folder aside, then run Setup again." /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "$StableDir already exists and is not a Clipper launcher folder (it holds other files, or it is a link). Setup did not change anything there. Rename that folder as a backup - for example to $StableDir.backup - then run Setup again. Clipper only replaces launcher folders it created itself." /SD IDOK
   Abort
 !endif
 close_ok:
@@ -609,7 +624,7 @@ launcher_link_refused:
   DetailPrint "Setup stopped: the launcher folder became a link during install."
   SetErrorLevel 4
   IfSilent +2
-  MessageBox MB_OK|MB_ICONSTOP "The Clipper launcher folder was changed while Setup was running. Nothing in that folder was written. Move it aside and run Setup again." /SD IDOK
+  MessageBox MB_OK|MB_ICONSTOP "The Clipper launcher folder $StableDir was changed while Setup was running. Nothing in that folder was written. Rename that folder as a backup - for example to $StableDir.backup - then run Setup again." /SD IDOK
   Abort
 launcher_config:
 

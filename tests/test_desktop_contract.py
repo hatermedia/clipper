@@ -972,6 +972,56 @@ def test_install_update_has_no_automatic_variant() -> None:
     assert "automatic=False" in source
 
 
+def test_install_update_asks_setup_for_visible_progress(
+    qapp, monkeypatch, tmp_path: Path
+) -> None:
+    import clipper.desktop as desktop
+
+    fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
+    calls.clear()
+    release = _release()
+    installer = tmp_path / release.installer_name
+    fake.update_release = release
+    fake.update_installer = installer
+    fake.update_digest = "a" * 64
+    assert desktop.QApplication.instance() is qapp
+
+    MainWindow._install_update(fake)
+
+    launches = [item for item in calls if item[0] == "launch"]
+    assert len(launches) == 1
+    # The attended handoff asks Setup to show its own window; trust and consent
+    # arguments are unchanged.
+    assert launches[0][2]["progress"] is True
+    assert launches[0][2]["automatic"] is False
+    assert launches[0][2]["release"] is release
+    # Visible status stays on the established surface until the app closes.
+    assert "Installing Clipper" in state["label"]
+    assert any(
+        item[0] == "status" and "Setup continues in its own window" in item[1]
+        for item in calls
+    )
+    assert ("enabled", False) in calls
+    assert fake._update_shutdown is True
+
+
+def test_failed_install_says_so_on_the_update_bar(monkeypatch) -> None:
+    fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
+    calls.clear()
+    reason = (
+        "Setup stopped before changing any files because C:\\Programs\\ClipperLauncher "
+        "is not a Clipper launcher folder. Rename that folder as a backup."
+    )
+
+    MainWindow._show_pending_manual(fake, _release(), reason)
+
+    assert "did not install" in state["label"]
+    assert state["action"] == "Restart and install"
+    assert reason in state["tooltip"]
+    assert ("status", f"Update: {reason}") in calls
+
+
+
 def test_worker_reads_local_record_and_emits_canonical_trusted_tuple(
     monkeypatch, tmp_path: Path
 ) -> None:

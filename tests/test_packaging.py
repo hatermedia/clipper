@@ -200,6 +200,40 @@ def test_installer_reports_abort_in_silent_mode() -> None:
     assert "SetErrorLevel 2" in nsi
 
 
+def test_installer_shows_progress_only_for_the_attended_switch() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    # The app's handoff asks for a visible Setup window; an installer without
+    # this switch ignores the unknown argument, and /S stays the silent default
+    # for CLI, scripted and automatic callers.
+    assert '${GetOptions} $R0 "/CLIPPERPROGRESS" $R1' in nsi
+    assert "SetSilent normal" in nsi
+    assert "SetAutoClose true" in nsi
+    oninit = _function_body(nsi, "Function .onInit")
+    assert oninit.index("/CLIPPERPROGRESS") < oninit.index("FindRegistrableClipperDir")
+    # Closing the only page must not leave a window waiting for a click.
+    assert oninit.index("SetAutoClose true") < oninit.index(
+        "FindRegistrableClipperDir"
+    )
+
+
+def test_exit_four_names_the_launcher_folder_and_the_rename_retry() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
+    refused = section[
+        section.index("launcher_target_refused:") : section.index("close_ok:")
+    ]
+    # Both refusals keep error level 4 and the ownership guard, and explain that
+    # the user's own folder is renamed aside for a retry, never deleted.
+    assert "SetErrorLevel 4" in refused
+    assert "$StableDir already exists and is not a Clipper launcher folder" in refused
+    assert "Rename that folder as a backup" in refused
+    assert "$StableDir.backup" in refused
+    assert "Clipper only replaces launcher folders it created itself" in refused
+    assert "Delete" not in refused
+    assert "RMDir" not in refused
+
+
+
 def test_installer_refuses_unsafe_existing_destination_before_writing() -> None:
     nsi = _read(PACKAGING / "clipper.nsi")
     section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]

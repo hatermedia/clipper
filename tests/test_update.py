@@ -525,21 +525,6 @@ def test_helper_script_is_valid_powershell(tmp_path: Path) -> None:
     if os.name != "nt":
         pytest.skip("PowerShell validation runs on Windows")
     installer = Path(tempfile.gettempdir()) / "clipper-update-abc" / "ClipperSetup-9.9.9.exe"
-    script_path = tmp_path / "install.ps1"
-    update._write_helper_script(
-        script_path,
-        update._helper_script(
-            installer,
-            Path(r"C:\Program Files\Clipper\Clipper.exe"),
-            Path(r"C:\Users\me\AppData\Local\Clipper\update.log"),
-            relaunch=True,
-            wait_pid=1,
-            status_path=tmp_path / "update-result.json",
-            status_key="9.9.9:v9.9.9",
-            keep_installer=False,
-            attempt=1,
-        ),
-    )
     validator = tmp_path / "validate.ps1"
     validator.write_text(
         "param([string]$Path)\r\n"
@@ -550,23 +535,42 @@ def test_helper_script_is_valid_powershell(tmp_path: Path) -> None:
         "Write-Output $errors.Count\r\n",
         encoding="utf-8",
     )
-    result = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(validator),
-            str(script_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert result.returncode == 0, result.stderr
-    assert result.stdout.strip() == "0", result.stdout
+    # Both handoffs are generated scripts: silent and the attended progress
+    # variant with its failure epilogue must parse the same way.
+    for progress in (False, True):
+        script_path = tmp_path / f"install-{progress}.ps1"
+        update._write_helper_script(
+            script_path,
+            update._helper_script(
+                installer,
+                Path(r"C:\Program Files\Clipper\Clipper.exe"),
+                Path(r"C:\Users\me\AppData\Local\Clipper\update.log"),
+                relaunch=True,
+                wait_pid=1,
+                status_path=tmp_path / "update-result.json",
+                status_key="9.9.9:v9.9.9",
+                keep_installer=False,
+                attempt=1,
+                progress=progress,
+            ),
+        )
+        result = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(validator),
+                str(script_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == "0", result.stdout
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
@@ -1938,3 +1942,227 @@ def test_verify_registers_the_published_digest_for_the_canonical_path(
     # A caller cannot turn a made-up digest into a launch: the trust record is
     # keyed by the file, not by what was passed in.
     assert update.launch_installer.__doc__ is not None
+
+
+# --- attended install feedback, blocked launcher folder, Setup resolution ---
+
+
+def _helper_lines(**overrides) -> str:
+    installer = Path(tempfile.gettempdir()) / "clipper-update-abc" / "ClipperSetup-9.9.9.exe"
+    kwargs = {
+        "relaunch": True,
+        "wait_pid": 1,
+        "status_path": Path(r"C:\Users\me\AppData\Local\Clipper\update-result.json"),
+        "status_key": "9.9.9:v9.9.9",
+        "keep_installer": True,
+        "attempt": 1,
+    }
+    kwargs.update(overrides)
+    return "\n".join(
+        update._helper_script(
+            installer,
+            Path(r"C:\Users\me\AppData\Local\Programs\Clipper\Clipper.exe"),
+            Path(r"C:\Users\me\AppData\Local\Clipper\update.log"),
+            **kwargs,
+        )
+    )
+
+
+def test_helper_script_shows_native_setup_only_when_asked() -> None:
+    silent = _helper_lines()
+    assert "$installerArgs = '/S'" in silent
+    assert "/CLIPPERPROGRESS" not in silent
+
+    visible = _helper_lines(progress=True)
+    assert "$installerArgs = '/CLIPPERPROGRESS'" in visible
+    # The visible window keeps Setup's other behaviour untouched.
+    assert "WaitForExit($installerTimeoutMs)" in visible
+    assert "Fail-Update 'timeout'" in visible
+
+
+def test_helper_script_relaunches_the_app_after_a_failure() -> None:
+    script = _helper_lines()
+    # Failure is a durable result plus a reopened app, never a silent dead end.
+    assert "function Complete-Run([int]$code, [bool]$relaunchApp)" in script
+    assert "Complete-Run $code $relaunchApp" in script
+    assert "if ($relaunchApp) { Start-ClipperIfWanted }" in script
+    assert "Start-Process -FilePath $exe" in script
+    assert "$installerRelaunch = -not ($proc.ExitCode -eq 2)" in script
+    # A copy Setup could not close is already running: do not start a second.
+    assert "92 $false" in script
+
+
+def test_installer_progress_mode_is_version_gated() -> None:
+    assert update._installer_progress_supported(Path("ClipperSetup-0.9.11.exe"))
+    assert update._installer_progress_supported(Path("ClipperSetup-0.10.0.exe"))
+    assert not update._installer_progress_supported(Path("ClipperSetup-0.9.10.exe"))
+    assert not update._installer_progress_supported(Path("ClipperSetup-nightly.exe"))
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
+@pytest.mark.parametrize(
+    ("version", "expected_arg"),
+    (("0.9.10", "/S"), ("0.9.11", "/CLIPPERPROGRESS")),
+)
+def test_launch_installer_keeps_pre_0911_setups_silent(
+    update_env, monkeypatch, tmp_path: Path, version: str, expected_arg: str
+) -> None:
+    _state, _cache = update_env
+    release = _pending_release(version=version)
+    installer = _write_cached(release)
+    update.save_pending_update(release, installer)
+    _arm_verified(installer)
+    _mock_launch(monkeypatch, tmp_path)
+
+    helper = update.launch_installer(
+        installer, release=release, progress=True, relaunch=False
+    )
+    script = helper.read_text(encoding="utf-8-sig")
+    assert f"$installerArgs = '{expected_arg}'" in script
+
+
+def test_install_failure_message_names_the_exact_blocked_launcher_folder(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    launcher = tmp_path / "Programs" / "ClipperLauncher"
+    monkeypatch.setattr(update, "launcher_folder", lambda: launcher)
+    monkeypatch.setattr(update, "install_folder", lambda: tmp_path / "Programs" / "Clipper")
+
+    text = update.install_failure_message("installer-failed", "installer failed: 4")
+    assert str(launcher) in text
+    assert "backup" in text
+    assert "Restart and install" in text
+    # Ownership proof stays with Setup: the user renames their own folder.
+    assert "Clipper only replaces launcher folders it created itself" in text
+    assert "installer failed: 4" in text
+
+
+def test_install_failure_message_falls_back_without_a_resolved_folder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(update, "launcher_folder", lambda: None)
+    monkeypatch.setattr(update, "install_folder", lambda: None)
+
+    text = update.install_failure_message("installer-failed", "installer failed: 4")
+    assert "launcher folder" in text
+    assert "backup" in text
+
+    assert "not empty" in update.install_failure_message(
+        "installer-failed", "installer failed: 3"
+    )
+    assert "close the running copy" in update.install_failure_message(
+        "installer-failed", "installer failed: 2"
+    )
+    assert "closed before it finished" in update.install_failure_message(
+        "installer-failed", "installer failed: 1"
+    )
+    assert "Clipper did not exit" in update.install_failure_message("aborted")
+    assert "took too long" in update.install_failure_message("timeout")
+    assert "changed after Clipper verified it" in update.install_failure_message(
+        "integrity-failed"
+    )
+    assert "did not report a result" in update.install_failure_message("no-result")
+    assert "Automatic install did not complete" in update.install_failure_message("")
+
+
+def test_install_folder_mirrors_setup_registry_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import sys
+    import types
+
+    def _install(folder: Path) -> Path:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "Clipper.exe").write_bytes(b"MZ")
+        return folder
+
+    uninstall_dir = _install(tmp_path / "uninstall")
+    primary_dir = _install(tmp_path / "primary")
+    apppath_dir = _install(tmp_path / "apppath")
+    fallback_dir = _install(tmp_path / "local" / "Programs" / "Clipper")
+    stale_dir = tmp_path / "stale"
+    stale_dir.mkdir()
+
+    entries = {
+        r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper": {
+            "InstallLocation": str(uninstall_dir)
+        },
+        r"Software\Clipper": {"InstallDir": str(primary_dir)},
+        r"Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe": {
+            "": str(apppath_dir / "Clipper.exe")
+        },
+    }
+
+    class _Key:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc) -> bool:
+            return False
+
+    def _open_key(_root, path: str):
+        if path not in entries:
+            raise OSError("missing key")
+        return _Key(path)
+
+    def _query(handle: _Key, name: str):
+        return entries[handle.path][name], 1
+
+    fake = types.SimpleNamespace(
+        HKEY_CURRENT_USER=0, OpenKey=_open_key, QueryValueEx=_query
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(update.os, "name", "nt")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+
+    # The uninstall entry outranks the primary key, exactly as .onInit does.
+    assert update.install_folder() == uninstall_dir
+    assert update.launcher_folder() == uninstall_dir.parent / "ClipperLauncher"
+
+    # A stale entry without Clipper.exe is skipped, not trusted.
+    entries[r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"] = {
+        "InstallLocation": str(stale_dir)
+    }
+    assert update.install_folder() == primary_dir
+    del entries[r"Software\Clipper"]
+    assert update.install_folder() == apppath_dir
+    del entries[r"Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"]
+    assert update.install_folder() == fallback_dir
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
+def test_pending_status_explains_a_blocked_launcher_folder(
+    update_env, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _state, _cache = update_env
+    release = _pending_release()
+    installer = _write_cached(release)
+    update.save_pending_update(release, installer)
+    launcher = tmp_path / "Programs" / "ClipperLauncher"
+    monkeypatch.setattr(update, "launcher_folder", lambda: launcher)
+    monkeypatch.setattr(update, "install_folder", lambda: tmp_path / "Programs" / "Clipper")
+
+    status_file = update._update_status_path()
+    status_file.parent.mkdir(parents=True, exist_ok=True)
+    status_file.write_text(
+        json.dumps(
+            {
+                "key": update._retry_release_key(release),
+                "outcome": "installer-failed",
+                "detail": "installer failed: 4",
+                "attempt": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    status = update.pending_update_status(release, installer)
+    assert not status.automatic_allowed
+    assert status.manual_allowed
+    assert str(launcher) in status.reason
+    assert "backup" in status.reason
+    assert not status_file.exists()
+
