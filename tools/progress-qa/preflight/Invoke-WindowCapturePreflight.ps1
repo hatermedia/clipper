@@ -427,7 +427,7 @@ function Invoke-PreflightRoute {
     $exitCode = $null
     if ($handle -ne [IntPtr]::Zero) {
         try { $exitCode = [ClipperQa.Native]::ExitCode($handle) } catch { }
-        try { [ClipperQa.Native]::CloseHandle($handle) } catch { }
+        try { $null = [ClipperQa.Native]::CloseHandle($handle) } catch { }
     } else {
         try {
             $process.Refresh()
@@ -566,7 +566,7 @@ Write-Host ''
 Write-Host "preflight evidence: $jsonPath"
 
 if ($desktopHandle.ToInt64() -ne 0) {
-    try { [ClipperQa.Native]::CloseDesktop($desktopHandle) } catch { }
+    try { $null = [ClipperQa.Native]::CloseDesktop($desktopHandle) } catch { }
 }
 
 if ($overall) { exit 0 }

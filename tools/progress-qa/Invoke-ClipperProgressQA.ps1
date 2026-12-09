@@ -514,7 +514,7 @@ function Invoke-QaRun {
     $exitCode = $null
     try { $exitCode = [ClipperQa.Native]::ExitCode($launch.Handle) } catch { }
     $duration = $stopwatch.ElapsedMilliseconds
-    try { [ClipperQa.Native]::CloseHandle($launch.Handle) } catch { }
+    try { $null = [ClipperQa.Native]::CloseHandle($launch.Handle) } catch { }
     [pscustomobject]@{
         scenario = $Scenario
         method = 'direct CreateProcess'
@@ -990,7 +990,7 @@ Write-Host ''
 Write-Host "evidence: $evidencePath"
 
 if ($desktopHandle -ne [IntPtr]::Zero) {
-    try { [ClipperQa.Native]::CloseDesktop($desktopHandle) } catch { }
+    try { $null = [ClipperQa.Native]::CloseDesktop($desktopHandle) } catch { }
 }
 
 if ($script:RequiredFailures.Count -eq 0 -and $visualStatus -eq 'verified') { exit 0 }
