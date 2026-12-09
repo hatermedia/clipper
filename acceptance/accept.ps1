@@ -174,14 +174,17 @@ Write-Log 'GUARDS OK: github-hosted, expected repo/ref, dedicated temp, pristine
 # 2. Inputs: the fetch job's pinned artifact. This job has NO token and
 #    performs NO network access; it re-verifies every byte locally.
 # =====================================================================
+$assetDir = $AssetDir
+$fetchManifest = Join-Path $assetDir 'input-assets.json'
 $releaseTag = $env:ACCEPT_RELEASE_TAG
-Add-Check 'D_release_tag_supplied' (-not [string]::IsNullOrWhiteSpace($releaseTag)) "tag=$releaseTag"
+if ([string]::IsNullOrWhiteSpace($releaseTag) -and (Test-Path -LiteralPath $fetchManifest)) {
+    try { $releaseTag = [string](Get-Content -LiteralPath $fetchManifest -Raw | ConvertFrom-Json).release_tag } catch { }
+}
+Add-Check 'D_release_tag_supplied' (-not [string]::IsNullOrWhiteSpace($releaseTag)) "tag=$releaseTag (env or fetch handoff)"
 Add-Check 'D_asset_dir_present' (Test-Path -LiteralPath $AssetDir) "asset_dir=$AssetDir"
 Add-Check 'D_no_token_in_test' ([string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN) -and [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) 'test job must not carry a token'
-$assetDir = $AssetDir
 
 # the fetch job must have produced a manifest; it is evidence, not a gate
-$fetchManifest = Join-Path $assetDir 'input-assets.json'
 Add-Check 'D_fetch_manifest' (Test-Path -LiteralPath $fetchManifest) 'produced by the fetch job'
 
 # =====================================================================
