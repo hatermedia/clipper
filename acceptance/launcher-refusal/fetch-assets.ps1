@@ -160,7 +160,7 @@ Write-Log "signature verifier exit=$sigExit output=$($sigOutput -join ' | ')"
 if ($sigExit -ne 0) { throw 'detached Ed25519 signature over SHA256SUMS-0.9.10.txt did not verify' }
 if (($sigOutput -join "`n") -notmatch 'signature_ok=True') { throw 'signature verifier did not report success' }
 
-$declaredKeys = (($sigOutput -join "`n") | Select-String -Pattern 'keys=([0-9a-f,]+)' -AllMatches).Matches
+$declaredKeys = (($sigOutput -join "`n") | Select-String -Pattern ' keys=([0-9a-f,]+)' -AllMatches).Matches
 if (-not $declaredKeys -or $declaredKeys[0].Groups[1].Value -ne [string]$pins.pinned_public_key) {
     throw "checkout public keys do not equal the pinned key: $($declaredKeys[0].Groups[1].Value)"
 }
