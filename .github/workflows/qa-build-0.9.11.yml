@@ -1,0 +1,352 @@
+name: qa-build-0.9.11
+
+# Build-only, unsigned QA build for the 0.9.11 compact successor.
+#
+# It never tags, signs, publishes, uploads a release asset, pushes anything, or
+# reads a secret. It exists so a GitHub-hosted Windows runner can produce the
+# unsigned 0.9.11 artefacts from ONE frozen candidate commit, with hashes and
+# source identity, for the offline stage/sign step that follows.
+#
+# Trigger: a push to the QA-only branch below. There is no workflow_dispatch, no
+# tag trigger, and no other branch, so nothing here can be mistaken for the
+# production release path.
+#
+# Branch shape: qa/build-0.9.11 = CANDIDATE_SHA + exactly one QA wrapper commit
+# (this workflow plus .github/qa). The wrapper is only a carrier; the build
+# checks out CANDIDATE_SHA itself, so BUILD_INFO.txt records the candidate.
+
+on:
+  push:
+    branches:
+      - qa/build-0.9.11
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-build-0.9.11-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CANDIDATE_SHA: 562ec69b71faf1b2470004a7b611169d122cef71
+  EXPECT_VERSION: "0.9.11"
+  RETENTION_DAYS: "7"
+
+jobs:
+  build:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/build-0.9.11' && github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      QT_QPA_PLATFORM: offscreen
+      CLIPPER_FFMPEG_DIR: ${{ github.workspace }}\tools\ffmpeg\bin
+
+    steps:
+      # The wrapper commit carries this workflow and the harness. Check it out
+      # first, outside the build tree, to prove the branch shape and copy the
+      # harness out. It is deleted before the candidate checkout.
+      - name: Checkout QA wrapper
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: qa-harness-src
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate branch shape and stage harness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REPOSITORY -cne 'hatermedia/clipper') { throw "Unexpected repository '$env:GITHUB_REPOSITORY'." }
+          if ($env:GITHUB_REF -cne 'refs/heads/qa/build-0.9.11') { throw "Unexpected ref '$env:GITHUB_REF'." }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "Push SHA is not a full commit." }
+
+          $src = Join-Path $env:GITHUB_WORKSPACE 'qa-harness-src'
+          $pushed = (& git -C $src rev-parse HEAD | Out-String).Trim()
+          if ($pushed -cne $env:GITHUB_SHA) { throw "Checked-out QA head $pushed is not the pushed commit." }
+
+          # Exactly one QA wrapper commit directly atop the frozen candidate.
+          $parents = @((& git -C $src rev-list --parents -n 1 HEAD | Out-String).Trim() -split '\s+')
+          if ($parents.Count -ne 2) { throw "QA head must have exactly one parent, found $($parents.Count - 1)." }
+          $candidate = $parents[1]
+          if ($candidate -cne $env:CANDIDATE_SHA) {
+            throw "QA head is not directly atop the frozen candidate: parent is $candidate."
+          }
+          & git -C $src merge-base --is-ancestor $env:CANDIDATE_SHA $env:GITHUB_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Candidate is not an ancestor of the QA head." }
+
+          # The wrapper may only carry the workflow and the harness.
+          $changed = @(& git -C $src diff --name-only $env:CANDIDATE_SHA $env:GITHUB_SHA)
+          if ($LASTEXITCODE -ne 0) { throw "Could not diff the QA wrapper against the candidate." }
+          $allowed = @('.github/workflows/qa-build-0.9.11.yml', '.github/qa/assert-identity.ps1', '.github/qa/collect-build-evidence.ps1')
+          $unexpected = @($changed | Where-Object { $allowed -notcontains $_ })
+          if ($unexpected.Count -gt 0) { throw "QA wrapper changes files outside the harness: $($unexpected -join ', ')" }
+          Write-Host "Branch shape ok: candidate $candidate + QA wrapper $($env:GITHUB_SHA)"
+
+          $target = Join-Path $env:RUNNER_TEMP 'qa-harness'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Copy-Item -Path (Join-Path $src '.github\qa\*') -Destination $target -Recurse -Force
+          foreach ($required in @('collect-build-evidence.ps1', 'assert-identity.ps1')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $target $required) -PathType Leaf)) {
+              throw "QA harness is incomplete: $required"
+            }
+          }
+          Remove-Item -Recurse -Force $src
+          # runner.* is not available in workflow-level env; export the QA paths
+          # here, before any later step needs them.
+          $qaOut = Join-Path $env:RUNNER_TEMP 'qa-out'
+          $qaEvidence = Join-Path $env:RUNNER_TEMP 'qa-evidence'
+          Add-Content -Path $env:GITHUB_ENV -Value "QA_OUT=$qaOut"
+          Add-Content -Path $env:GITHUB_ENV -Value "QA_EVIDENCE=$qaEvidence"
+          New-Item -ItemType Directory -Force $qaEvidence | Out-Null
+          New-Item -ItemType Directory -Force $qaOut | Out-Null
+          Write-Host "Harness staged in $target"
+          exit 0
+
+      # The only tree in the workspace is the frozen candidate commit.
+      - name: Checkout frozen candidate
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert hosted runner, no credentials, exact candidate and trust pins
+        shell: pwsh
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'qa-harness\assert-identity.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Identity gate failed (exit $LASTEXITCODE)." }
+          exit 0
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # packaging\build_desktop.ps1 and build_installer.ps1 hardcode
+      # <repo>\.venv\Scripts\python.exe, and pin the validated build versions.
+      - name: Create build venv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop]" "pyinstaller==6.22.3" "PySide6==6.12.0"
+          if ($LASTEXITCODE -ne 0) { throw "dependency install failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip freeze | Set-Content (Join-Path $env:QA_EVIDENCE 'pip-freeze.txt')
+          exit 0
+
+      - name: Install NSIS 3.11
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $expected = 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
+          $url = 'https://phoenixnap.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1'
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+          $target = Join-Path $env:USERPROFILE 'tools\nsis'
+          & curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "curl failed to download NSIS ($LASTEXITCODE)." }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for NSIS: expected $expected, got $actual." }
+          Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $target -Force
+          $makensis = Join-Path $target 'nsis-3.11\makensis.exe'
+          if (-not (Test-Path $makensis)) { throw "makensis.exe not found at $makensis." }
+          Write-Host "NSIS ready: $makensis"
+          exit 0
+
+      - name: Stage pinned FFmpeg binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          $expected = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+          $work = Join-Path $env:RUNNER_TEMP 'ffmpeg-release'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-essentials_build.zip'
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $work | Out-Null
+          & curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "curl failed to download FFmpeg ($LASTEXITCODE)." }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for the FFmpeg archive: expected $expected, got $actual." }
+          Expand-Archive -Path $zip -DestinationPath $work -Force
+          $binDir = $env:CLIPPER_FFMPEG_DIR
+          New-Item -ItemType Directory -Force $binDir | Out-Null
+          $manifest = Get-Content 'packaging\FFMPEG_SOURCE_MANIFEST.txt' -Raw
+          $names = [regex]::Matches($manifest, '(?m)^[ \t]*((?:ffmpeg|ffprobe)\.exe)[ \t]+SHA-256:') |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+          foreach ($name in $names) {
+            $found = Get-ChildItem -Path $work -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "Could not find $name in the downloaded FFmpeg archive." }
+            Copy-Item $found.FullName (Join-Path $binDir $name) -Force
+          }
+          $exclude = Join-Path $env:GITHUB_WORKSPACE '.git\info\exclude'
+          if ((Test-Path $exclude) -and -not (Select-String -Path $exclude -Pattern '^/?tools/?$' -Quiet)) {
+            Add-Content -Path $exclude -Value 'tools/'
+          }
+          exit 0
+
+      - name: Verify pinned FFmpeg and export CLIPPER_FFMPEG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # verify_ffmpeg.ps1 throws on any mismatch; it is a script, not a
+          # native process, so success is proven by its output and by the
+          # absence of an exception, never by $LASTEXITCODE.
+          $pinned = @(& .\packaging\verify_ffmpeg.ps1 -BinDir $env:CLIPPER_FFMPEG_DIR)
+          if ($pinned.Count -lt 2) { throw "verify_ffmpeg.ps1 returned no verification records." }
+          foreach ($record in $pinned) { Write-Host "Pinned $($record.Name) $($record.Sha256)" }
+          Add-Content -Path $env:GITHUB_ENV -Value "CLIPPER_FFMPEG=$env:CLIPPER_FFMPEG_DIR"
+          exit 0
+
+      # release_checksums.py refuses to build without the pinned GPL
+      # corresponding-source tarballs. They are reused from the public v0.9.10
+      # release and authenticated against the same pins its signed sums carry.
+      - name: Stage pinned GPL corresponding sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $pins = [ordered]@{
+            'ffmpeg-74e4393595.tar.gz' = '4ae3618b0d38a14bb8f86a6b90de63c4b6b55d4de8e812a4900d07d2188b54de'
+            'x264-0480cb05.tar.gz'     = 'd0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50'
+            'x265-0aa41217.tar.gz'     = '9cedb0f96543d44857e9a92a221fc8906b9cc8a335a19d7eb19d5127993c78ac'
+          }
+          $target = Join-Path $env:GITHUB_WORKSPACE 'packaging\release\ffmpeg-source'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          foreach ($name in $pins.Keys) {
+            $url = "https://github.com/hatermedia/clipper/releases/download/v0.9.10/$name"
+            $out = Join-Path $target $name
+            & curl.exe -fsSL --retry 3 -o $out $url
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $name ($LASTEXITCODE)." }
+            $actual = (Get-FileHash $out -Algorithm SHA256).Hash.ToLower()
+            if ($actual -ne $pins[$name]) { throw "SHA-256 mismatch for $name : expected $($pins[$name]), got $actual." }
+            Write-Host "Verified GPL source $name ($actual)"
+          }
+          exit 0
+
+      # Approved source suite. It already exercises the source app's offscreen
+      # --smoke-test and, with NSIS present, compiles a synthetic installer.
+      - name: Run approved source suite
+        shell: pwsh
+        env:
+          CLIPPER_E2E: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $junit = Join-Path $env:QA_EVIDENCE 'pytest.xml'
+          .\.venv\Scripts\python.exe -m pytest -q --junitxml=$junit 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:QA_EVIDENCE 'pytest.log')
+          if ($LASTEXITCODE -ne 0) { throw "pytest failed ($LASTEXITCODE)" }
+          exit 0
+
+      - name: Build stable launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The script throws on failure; success is proven by the returned
+          # bundle, not by $LASTEXITCODE.
+          $launcher = .\packaging\launcher\build_launcher.ps1
+          if (-not $launcher -or -not (Test-Path -LiteralPath $launcher.BundleDir -PathType Container)) {
+            throw "build_launcher.ps1 did not return a usable bundle."
+          }
+          $launcher.BundleDir | Set-Content (Join-Path $env:QA_EVIDENCE 'launcher-bundle-dir.txt')
+          Copy-Item -LiteralPath $launcher.Metadata -Destination (Join-Path $env:QA_EVIDENCE 'ClipperLauncher.build.json') -Force
+          Write-Host "Launcher bundle: $($launcher.BundleDir) ($($launcher.SizeMB) MB)"
+          exit 0
+
+      - name: Build desktop payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\packaging\build_desktop.ps1 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:QA_EVIDENCE 'build_desktop.log')
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'packaging\desktop-dist\Clipper'
+          if (-not (Test-Path -LiteralPath (Join-Path $dist 'Clipper.exe') -PathType Leaf)) {
+            throw "build_desktop.ps1 produced no Clipper.exe."
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $dist 'BUILD_INFO.txt') -PathType Leaf)) {
+            throw "build_desktop.ps1 produced no BUILD_INFO.txt."
+          }
+          exit 0
+
+      # Manifest from the exact NSIS payload tree, then the unsigned installer
+      # and canonical checksum pair. No -SigningKey by design.
+      - name: Build unsigned installer with same-build manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\packaging\build_installer.ps1 -SkipBuild `
+            -EmitCompactManifest `
+            -StableLauncherSource (Get-Content (Join-Path $env:QA_EVIDENCE 'launcher-bundle-dir.txt') -Raw).Trim() `
+            -LauncherSubdir ClipperLauncher `
+            -TransactionRoot '$LOCALAPPDATA\Clipper' `
+            -EnableRecovery 2>&1 |
+            Tee-Object -FilePath (Join-Path $env:QA_EVIDENCE 'build_installer.log')
+          $release = Join-Path $env:GITHUB_WORKSPACE 'packaging\release'
+          foreach ($required in @("ClipperSetup-$($env:EXPECT_VERSION).exe", "clipper-$($env:EXPECT_VERSION)-windows-x64-native.zip", "ClipperManifest-$($env:EXPECT_VERSION).json", "SHA256SUMS-$($env:EXPECT_VERSION).txt", 'SHA256SUMS.txt')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $release $required) -PathType Leaf)) {
+              throw "build_installer.ps1 produced no $required."
+            }
+          }
+          if (Test-Path -LiteralPath (Join-Path $release "SHA256SUMS-$($env:EXPECT_VERSION).txt.sig")) {
+            throw "The build produced a signature; it must be unsigned."
+          }
+          exit 0
+
+      - name: Collect build evidence
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:RUNNER_TEMP 'qa-harness\collect-build-evidence.ps1') `
+            -RepoRoot $env:GITHUB_WORKSPACE `
+            -Version $env:EXPECT_VERSION `
+            -OutDir $env:QA_OUT `
+            -EvidenceDir $env:QA_EVIDENCE
+          if ($LASTEXITCODE -ne 0) { throw "evidence collection failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath (Join-Path $env:QA_OUT 'evidence\hashes.txt') -PathType Leaf)) {
+            throw "evidence collection produced no hashes.txt."
+          }
+          exit 0
+
+      - name: Upload unsigned build artefacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0.9.11-unsigned-build
+          path: ${{ runner.temp }}/qa-out/build
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload target dist tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0.9.11-target-dist
+          path: ${{ runner.temp }}/qa-out/dist
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Upload build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0.9.11-build-evidence
+          path: ${{ runner.temp }}/qa-out/evidence
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 6
+
+      - name: Summarize
+        shell: pwsh
+        run: |
+          $summary = Join-Path $env:GITHUB_STEP_SUMMARY
+          Get-Content (Join-Path $env:QA_OUT 'evidence\hashes.txt') | Add-Content $summary
+          Add-Content $summary "`nCandidate: $env:CANDIDATE_SHA"
+          Add-Content $summary "QA wrapper: $env:GITHUB_SHA"
+          Add-Content $summary "Version: $env:EXPECT_VERSION"
+          Add-Content $summary "Signed: no (unsigned QA build)"
+          exit 0
