@@ -47,7 +47,14 @@ VIAddVersionKey "LegalCopyright" "MIT licensed"
 !define MUI_ABORTWARNING
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Clipper.exe"
+; First-run must use the same stable entry as the shortcuts when it is
+; provisioned; otherwise it launches the app directly as before.
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  !define MUI_FINISHPAGE_RUN "$StableDir\ClipperLauncher.exe"
+  !define MUI_FINISHPAGE_RUN_PARAMETERS "route"
+!else
+  !define MUI_FINISHPAGE_RUN "$INSTDIR\Clipper.exe"
+!endif
 !define MUI_FINISHPAGE_RUN_TEXT "Launch Clipper"
 
 ; No directory page: upgrades always reuse the existing install location.
@@ -69,6 +76,25 @@ Var OwnedInstallDir
 Var CloseResult
 Var InstallTargetState
 Var StableDir
+Var LauncherTargetState
+
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  !ifndef STABLE_LAUNCHER_SUBDIR
+    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
+  !endif
+
+  ; Launcher ownership is proven by all three files this build ships. A folder
+  ; with only a homonym executable, or a user folder named ClipperLauncher, is
+  ; not ours and is never written to or cleaned.
+  !macro TestLauncherOwned PATH PREFIX
+    StrCpy $R3 "0"
+    IfFileExists "${PATH}\ClipperLauncher.exe" 0 ${PREFIX}_done
+    IfFileExists "${PATH}\launcher.json" 0 ${PREFIX}_done
+    IfFileExists "${PATH}\ClipperLauncher.build.json" 0 ${PREFIX}_done
+    StrCpy $R3 "1"
+  ${PREFIX}_done:
+  !macroend
+!endif
 
 ; A directory counts as Clipper's only when its ownership is proven. Nothing
 ; here treats a bare "Clipper.exe" file name as proof: a user may have chosen
@@ -138,6 +164,27 @@ ${PREFIX}_regdone:
   IfFileExists "$INSTDIR\." ${PREFIX}_scan ${PREFIX}_done
 ${PREFIX}_scan:
   FindFirst $R5 $R6 "$INSTDIR\*.*"
+${PREFIX}_loop:
+  StrCmp $R6 "" ${PREFIX}_end
+  StrCmp $R6 "." ${PREFIX}_next
+  StrCmp $R6 ".." ${PREFIX}_next
+  StrCpy $R4 "1"
+  Goto ${PREFIX}_end
+${PREFIX}_next:
+  FindNext $R5 $R6
+  Goto ${PREFIX}_loop
+${PREFIX}_end:
+  FindClose $R5
+${PREFIX}_done:
+!macroend
+
+; Same emptiness probe for an arbitrary path, since FolderHasEntries is scoped
+; to $INSTDIR. Sets $R4 to "1" when the folder exists and holds any entry.
+!macro PathHasEntries PATH PREFIX
+  StrCpy $R4 "0"
+  IfFileExists "${PATH}\." ${PREFIX}_scan ${PREFIX}_done
+${PREFIX}_scan:
+  FindFirst $R5 $R6 "${PATH}\*.*"
 ${PREFIX}_loop:
   StrCmp $R6 "" ${PREFIX}_end
   StrCmp $R6 "." ${PREFIX}_next
@@ -354,6 +401,41 @@ chk_owned_ok:
 chk_done:
 FunctionEnd
 
+!ifdef STABLE_LAUNCHER_DIR_SRC
+; Decides whether the sibling launcher folder may be written, before the close
+; helper runs and before any payload or registry write. States:
+;   absent  path does not exist, is an empty real folder, or is a file-free gap
+;   owned   a real folder carrying all three launcher markers from a prior build
+;   unsafe  a reparse point, a regular file, or a non-empty folder that is not
+;           provably ours
+; A junction/symlink target is never followed: File would write through it and a
+; later recursive cleanup could delete unrelated contents.
+Function CheckLauncherTarget
+  StrCpy $LauncherTargetState "unsafe"
+  ${GetParent} "$INSTDIR" $R2
+  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  System::Call 'kernel32::GetFileAttributesW(w "$StableDir")i.R0'
+  IntCmp $R0 -1 clt_absent clt_exists clt_exists
+clt_exists:
+  !insertmacro TestReparsePoint "$StableDir" cltlink
+  StrCmp $R3 "1" clt_done
+  !insertmacro TestIsDirectory "$StableDir" cltisdir
+  StrCmp $R3 "1" clt_probe clt_done
+clt_probe:
+  !insertmacro PathHasEntries "$StableDir" cltentries
+  StrCmp $R4 "1" clt_owned clt_absent
+clt_owned:
+  !insertmacro TestLauncherOwned "$StableDir" cltown
+  StrCmp $R3 "1" clt_mark_owned clt_done
+clt_mark_owned:
+  StrCpy $LauncherTargetState "owned"
+  Goto clt_done
+clt_absent:
+  StrCpy $LauncherTargetState "absent"
+clt_done:
+FunctionEnd
+!endif
+
 Function .onInit
   ; Prefer the Add/Remove Programs location when it is real: the primary key
   ; can be left stale by a later /D install, so a confirmed uninstall location
@@ -441,6 +523,12 @@ Section "Clipper" SecMain
   ; folder is never marked owned and later recursed into.
   Call CheckInstallTarget
   StrCmp $InstallTargetState "unsafe" target_refused
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  ; The launcher lives beside the install root; its target is checked with the
+  ; same pre-write discipline so a foreign or linked folder is never adopted.
+  Call CheckLauncherTarget
+  StrCmp $LauncherTargetState "unsafe" launcher_target_refused
+!endif
   Call CloseClipper
   StrCmp $CloseResult "0" close_ok
   ; Abort before touching files or registry entries: an upgrade over a running
@@ -456,6 +544,14 @@ target_refused:
   IfSilent +2
   MessageBox MB_OK|MB_ICONSTOP "$INSTDIR already contains other files, and it is not a confirmed Clipper installation. Setup did not change anything there. Choose an empty folder or uninstall the other software first." /SD IDOK
   Abort
+!ifdef STABLE_LAUNCHER_DIR_SRC
+launcher_target_refused:
+  DetailPrint "Setup stopped: $StableDir is not a safe launcher target."
+  SetErrorLevel 4
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "$StableDir already exists and is not a Clipper launcher folder (or is a link). Setup did not change anything there. Move that folder aside, then run Setup again." /SD IDOK
+  Abort
+!endif
 close_ok:
   SetOutPath "$INSTDIR"
 
@@ -482,27 +578,40 @@ cleanup_done:
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
 !ifdef STABLE_LAUNCHER_DIR_SRC
-  ; Experimental stable entry. It lives in its own folder BESIDE the install root
-  ; (a sibling of $INSTDIR, not inside it), so an interrupted swap of $INSTDIR
-  ; cannot remove the recoverer. Every path here is computed at install time from
-  ; $INSTDIR; nothing is baked from the build machine.
-  !ifndef STABLE_LAUNCHER_SUBDIR
-    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
-  !endif
-  ; A sibling of $INSTDIR: GetParent returns the containing folder, then the
-  ; launcher subfolder is joined under it. Not inside $INSTDIR, so an interrupted
-  ; swap cannot remove the recoverer.
-  ${GetParent} "$INSTDIR" $R2
-  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
-  ${StrRep} $R3 "$StableDir" "\" "\\"
-
-  ; Install the launcher bundle directly into its runtime folder. File /r
-  ; recurses, so the bundle's own _internal Python runtime is included; a flat
-  ; CopyFiles "*.*" would drop it and leave a launcher that cannot start.
+  ; Stable entry in its own folder BESIDE the install root (a sibling of
+  ; $INSTDIR), so an interrupted swap of $INSTDIR cannot remove the recoverer.
+  ; CheckLauncherTarget proved this target before any write: it is either absent
+  ; or a real, non-linked folder carrying all three launcher markers.
+  StrCmp $LauncherTargetState "owned" launcher_clean 0
+  Goto launcher_write
+launcher_clean:
+  ; Remove only this launcher's known files and its own bundle tree. DeleteTreeSafe
+  ; unlinks a link instead of following it, and unrelated files at the folder
+  ; root survive.
+  Delete "$StableDir\launcher.json"
+  Delete "$StableDir\ClipperLauncher.exe"
+  Delete "$StableDir\ClipperLauncher.build.json"
+  Push "$StableDir\_internal"
+  Call DeleteTreeSafe
+launcher_write:
+  ; Re-check immediately before writing: a folder swapped for a junction after
+  ; the early probe must be refused, not written through.
+  !insertmacro TestReparsePoint "$StableDir" launcherrelink
+  StrCmp $R3 "1" launcher_link_refused
+  ; File /r recurses, so the bundle's own _internal Python runtime is included; a
+  ; flat CopyFiles "*.*" would drop it and leave a launcher that cannot start.
   CreateDirectory "$StableDir"
   SetOutPath "$StableDir"
   File /r "${STABLE_LAUNCHER_DIR_SRC}\*.*"
   SetOutPath "$INSTDIR"
+  Goto launcher_config
+launcher_link_refused:
+  DetailPrint "Setup stopped: the launcher folder became a link during install."
+  SetErrorLevel 4
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "The Clipper launcher folder was changed while Setup was running. Nothing in that folder was written. Move it aside and run Setup again." /SD IDOK
+  Abort
+launcher_config:
 
   ; Config carries runtime paths plus the opt-in recovery switch. Trusted keys
   ; are pinned inside the launcher binary at build time, so a config edit can
@@ -641,19 +750,24 @@ un_close_ok:
   Delete "$DESKTOP\Clipper.lnk"
   Delete "$SMPROGRAMS\Clipper.lnk"
 !ifdef STABLE_LAUNCHER_DIR_SRC
-  ; Recompute the same sibling folder from $INSTDIR, then remove only known
-  ; launcher files and the launcher's own _internal tree. Non-recursive except
-  ; for that bundle folder, so a stray user file survives and the folder goes
-  ; only when empty.
-  !ifndef STABLE_LAUNCHER_SUBDIR
-    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
-  !endif
+  ; Recompute the same sibling folder from $INSTDIR. A link is never followed,
+  ; and only a folder carrying all three launcher markers is treated as ours;
+  ; anything else (a user folder named ClipperLauncher, or a redirected path) is
+  ; left byte-for-byte untouched. The bundle tree is removed with the reparse-safe
+  ; helper, and the folder itself only when it is empty.
   ${un.GetParent} "$INSTDIR" $R2
   StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  !insertmacro TestReparsePoint "$StableDir" unlauncherlink
+  StrCmp $R3 "1" un_launcher_done
+  !insertmacro TestLauncherOwned "$StableDir" unlauncherown
+  StrCmp $R3 "1" 0 un_launcher_done
   Delete "$StableDir\launcher.json"
   Delete "$StableDir\ClipperLauncher.exe"
-  RMDir /r "$StableDir\_internal"
+  Push "$StableDir\_internal"
+  Call un.DeleteTreeSafe
+  Delete "$StableDir\ClipperLauncher.build.json"
   RMDir "$StableDir"
+un_launcher_done:
 !endif
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"

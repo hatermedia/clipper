@@ -26,16 +26,24 @@ launcher and enables compact updates only when every trust condition holds.
 ### Packaging and installer
 
 - Add opt-in stable-launcher provisioning beside the install root. The launcher
-  is a separate onedir bundle; the installer copies it recursively (including its
-  `_internal` runtime), writes runtime paths plus the recovery switch, and
-  uninstalls only its known files and its own bundle folder.
+  is a separate onedir bundle; the installer refuses a reparse-point or foreign
+  unowned target, copies the bundle recursively (including its `_internal`
+  runtime), writes runtime paths plus the recovery switch, and uninstalls only
+  its known files and its own bundle folder with the reparse-safe walker.
 - `packaging/launcher/build_launcher.ps1` pins `UPDATE_PUBLIC_KEYS` into the
-  launcher binary by default, so the runner and the app trust the same key.
+  launcher binary by default and records every bundle file and pinned key in
+  `ClipperLauncher.build.json`. `build_installer.ps1` verifies that metadata,
+  refuses extra or tampered files, and refuses a compact-enabled build without
+  the launcher and `-EnableRecovery`.
 - `-EnableRecovery` is refused unless the source pins a release key; the
   provisioned config never carries keys and cannot authorize recovery on its own.
 - The tag release workflow refuses to auto-publish a compact-capable checkout,
   because it does not build or provision the launcher. 0.9.10 is built, signed,
   and published from validated artifacts.
+- The publish gate treats the target's own same-build manifest as a full-release
+  artifact, and a compact successor only as payload + envelope + a distinct
+  older base. Partial sets and stale multiple base manifests are refused, and
+  re-staging prunes stale version-named manifests and their checksum lines.
 
 ### Upgrade notes
 

@@ -116,9 +116,15 @@ things a plain build does not:
    `-StableLauncherSource` is the only build-time input: the installer computes
    the launcher folder from `$INSTDIR` at install time and writes
    `launcher.json` with runtime paths only. Trusted keys live in the built
-   binary, so a writable config can never vouch for a backup. Every switch is
-   off by default, so `.\packaging\build_installer.ps1` alone is still the
-   ordinary build with no launcher.
+   binary, so a writable config can never vouch for a backup.
+
+   `build_launcher.ps1` writes `ClipperLauncher.build.json` next to the bundle:
+   the full file list with SHA-256 and byte counts plus the keys it pinned. Before
+   packaging, `build_installer.ps1` verifies every listed hash, refuses an extra
+   unlisted file or a reparse point, and requires the pinned key set to equal
+   `UPDATE_PUBLIC_KEYS` exactly. It never executes the bundle. A compact-enabled
+   source is refused unless both `-StableLauncherSource` and `-EnableRecovery`
+   are supplied, so a compact client can never ship without its runner.
 
    Note: provisioning is source-tested and compiles, but a real install,
    interruption, and uninstall of the provisioned launcher must be proven on a
@@ -139,8 +145,12 @@ things a plain build does not:
    `verify_release.py` refuses a missing signature, a signature from an unpinned
    key, mismatched checksum files, or a missing/tampered artifact or manifest.
    `publish-check` refuses unless the supplied key is actually pinned and the
-   checksum signature verifies. The 0.9.10 base has no compact assets of its own;
-   the compact set is staged later, against the published 0.9.10 base.
+   checksum signature verifies. For the 0.9.10 **base**, its own
+   `ClipperManifest-0.9.10.json` is a full-release asset, not a compact trio, and
+   the gate passes with that manifest alone. A **successor** passes only when the
+   payload archive, the envelope, and a distinct older base manifest are all
+   present and listed; a partial set, a target-named "base", or leftover multiple
+   base manifests are refused.
 
 ### Why this cannot simply ride the tag workflow
 
@@ -180,10 +190,17 @@ The asset preparation step is `packaging/prepare_compact_release.py`. It never
 publishes, never tags, and never downloads anything. It only works on a release
 directory you already built:
 
-1. Build with the same-build manifest:
+1. Build with the same-build manifest. The compact-enabled source also requires
+   the launcher, so use the full command in the 0.9.10 section above (it must
+   include `-StableLauncherSource ... -EnableRecovery` and the signing key):
 
-   ```
-   packaging\build_installer.ps1 -EmitCompactManifest
+   ```powershell
+   $launcher = .\packaging\launcher\build_launcher.ps1
+   .\packaging\build_installer.ps1 `
+     -SigningKey <offline>\clipper-release.key `
+     -EmitCompactManifest `
+     -StableLauncherSource $launcher.BundleDir `
+     -EnableRecovery
    ```
 
 2. Obtain the exact previous release payload and its authenticated metadata
@@ -216,6 +233,13 @@ directory you already built:
    installer. `releasable` is `true` only when both the base and the target
    checksums verified.
 
+   The target's own `ClipperManifest-<version>.json` is retained (it is the base
+   for the next release). Any other version-named manifest in the same release
+   directory is stale: it is removed together with its checksum lines before the
+   files are re-signed. The cleanup only touches regular
+   `ClipperManifest-<version>.json` files in that directory and never follows a
+   link.
+
 4. Re-verify whenever you like, including in CI, without the payload tree:
 
    ```
@@ -233,28 +257,75 @@ unsigned installer path is unchanged.
 Do not publish an asset set whose `releasable` flag is `false`. This checkout
 pins the 0.9.9 release key, so `publish-check` refuses any artifact not signed by
 that key and refuses an unsigned or mismatched checksum pair; an empty
-`UPDATE_PUBLIC_KEYS` is no longer the failure mode to expect. The exact
-0.9.10 acceptance  -  including interruption, fallback, uninstall, and downloaded
-digests  -  is in [`E2E_0.9.10.md`](E2E_0.9.10.md).
+`UPDATE_PUBLIC_KEYS` is no longer the failure mode to expect. The exact 0.9.10
+acceptance (interruption, fallback, uninstall, downloaded digests) is in
+[`E2E_0.9.10.md`](E2E_0.9.10.md).
+
+## Exact manual assets and publish gate
+
+Publish only from validated local artifacts. Never let a tag run publish these
+bits (the workflow refuses), never upload an unsigned checksum file, and never
+upload before every gate below passes.
+
+**0.9.10 base release** (`packaging\release\` unless noted):
+
+- `ClipperSetup-0.9.10.exe`
+- `clipper-0.9.10-windows-x64-native.zip`
+- `ClipperManifest-0.9.10.json` (this build's own manifest)
+- `SHA256SUMS.txt`, `SHA256SUMS-0.9.10.txt`, `SHA256SUMS-0.9.10.txt.sig`
+- `dist\clipper_gg-0.9.10-py3-none-any.whl`, `dist\clipper_gg-0.9.10.tar.gz`
+- `ffmpeg-source\*.tar.gz`, `FFMPEG_SOURCE_MANIFEST.txt`
+
+**0.9.11 compact successor** adds the complete trio to that same set:
+
+- `ClipperPayload-0.9.11.zip`
+- `ClipperPayload-0.9.11.json`
+- `ClipperManifest-0.9.10.json` (the distinct older base manifest)
+
+All of them must be listed in the signed versioned checksums. A target-only
+manifest, a payload without an envelope, or two base manifests is not a
+publishable compact set.
+
+Gate, in order:
+
+```powershell
+python packaging\verify_release.py --release-dir packaging\release `
+  --version <version> --require-portable --require-manifest
+python packaging\prepare_compact_release.py publish-check `
+  --release-dir packaging\release --version <version> --public-key <pinned key>
+python packaging\prepare_compact_release.py verify-staged `
+  --release-dir packaging\release --version <successor> --base-version <base> `
+  --public-key <pinned key>
+```
+
+Then hash the exact files you will upload, create the release from those files,
+and after upload run `gh release download` plus both gates again over the
+downloaded directory. Any mismatch blocks the announcement.
 
 ## GitHub release
 
 ```powershell
-git add -A
-git commit -m "vX.Y.Z: ..."
-git tag -a vX.Y.Z -m "Clipper vX.Y.Z"
-git push origin main
-git push origin vX.Y.Z
-gh release create vX.Y.Z --title "vX.Y.Z" --notes-file docs\RELEASE_NOTES_vX.Y.Z.md `
+# Gates above must already have passed on these exact files.
+gh release create vX.Y.Z --target <candidate-commit> --title "Clipper vX.Y.Z" `
+  --notes-file docs\RELEASE_NOTES_vX.Y.Z.md `
   packaging\release\ClipperSetup-X.Y.Z.exe `
   packaging\release\clipper-X.Y.Z-windows-x64-native.zip `
+  packaging\release\ClipperManifest-X.Y.Z.json `
+  packaging\release\SHA256SUMS.txt `
   packaging\release\SHA256SUMS-X.Y.Z.txt `
   packaging\release\SHA256SUMS-X.Y.Z.txt.sig `
+  packaging\release\ClipperPayload-X.Y.Z.zip `
+  packaging\release\ClipperPayload-X.Y.Z.json `
+  packaging\release\ClipperManifest-<base>.json `
   dist\clipper_gg-X.Y.Z-py3-none-any.whl `
   dist\clipper_gg-X.Y.Z.tar.gz `
   packaging\release\ffmpeg-source\*.tar.gz `
   packaging\FFMPEG_SOURCE_MANIFEST.txt
 ```
+
+For the 0.9.10 base, omit the three `ClipperPayload-*` / base-manifest lines. Do
+not push the tag first; if the tag workflow runs afterwards it sees the release
+already exists and stops, or refuses a compact-capable build.
 
 ## PyPI
 

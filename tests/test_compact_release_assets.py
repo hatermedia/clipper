@@ -220,6 +220,37 @@ def test_stage_writes_updater_named_assets(tmp_path, parity, keypair) -> None:
     assert report["compact_bytes"] < report["installer_bytes"]
 
 
+def test_stage_prunes_stale_base_manifests_and_checksum_lines(
+    tmp_path, parity, keypair
+) -> None:
+    """Re-staging must not leave a second, older base manifest behind."""
+
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    release = target["release"]
+    stale = release / "ClipperManifest-0.9.7.json"
+    stale.write_text('{"version": "0.9.7"}', encoding="utf-8")
+    for name in ("SHA256SUMS.txt", "SHA256SUMS-0.9.9.txt"):
+        sums = release / name
+        line = "0" * 64 + "  ClipperManifest-0.9.7.json\n"
+        sums.write_bytes(sums.read_bytes() + line.encode("ascii"))
+
+    proc = _run("stage", _signed_args(base, target, keypair, tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    report = json.loads(proc.stdout)
+    assert report["releasable"] is True
+
+    assert not stale.exists()
+    # The current base and the target's own manifest survive; the stale entry is
+    # gone from both signed checksum files.
+    assert (release / "ClipperManifest-0.9.8.json").is_file()
+    assert (release / "ClipperManifest-0.9.9.json").is_file()
+    for name in ("SHA256SUMS.txt", "SHA256SUMS-0.9.9.txt"):
+        text = (release / name).read_text(encoding="ascii")
+        assert "ClipperManifest-0.9.7.json" not in text
+        assert "ClipperManifest-0.9.8.json" in text
+
+
 def test_staged_assets_pass_the_ci_gate_then_tampering_fails(
     tmp_path, parity, keypair
 ) -> None:
@@ -510,6 +541,25 @@ def _publish_release(tmp_path, parity, keypair, version="0.9.9") -> dict:
     return {"release": release, "version": version, "sums": sums}
 
 
+def _with_assets(release: dict, keypair, extra: dict[str, bytes]) -> dict:
+    """Add files to a publish fixture, list them in both sums, and re-sign."""
+
+    version = release["version"]
+    directory = release["release"]
+    installer = directory / f"ClipperSetup-{version}.exe"
+    entries = [(_sha(installer.read_bytes()), installer.name)]
+    for name, data in extra.items():
+        (directory / name).write_bytes(data)
+        entries.append((_sha(data), name))
+    for name in ("SHA256SUMS.txt", f"SHA256SUMS-{version}.txt"):
+        (directory / name).write_bytes(_sums(entries))
+    sums = directory / f"SHA256SUMS-{version}.txt"
+    (directory / (sums.name + ".sig")).write_text(
+        signing.sign(keypair[0], sums.read_bytes()).hex() + "\n", encoding="ascii"
+    )
+    return release
+
+
 def test_publish_gate_refuses_when_no_key_is_pinned(
     tmp_path, tool, parity, keypair, monkeypatch
 ) -> None:
@@ -564,7 +614,110 @@ def test_publish_gate_accepts_a_pinned_key_with_a_valid_signature(
     )
     assert report["signature_verified"] is True
     assert report["compact_assets_present"] is False
+    assert report["own_manifest_present"] is False
     assert report["checksum_entries"] == 1
+
+
+def test_base_release_with_only_its_own_manifest_passes(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    """0.9.10 is a full release: its same-build manifest is not a compact trio."""
+
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.10")
+    _with_assets(
+        release,
+        keypair,
+        {"ClipperManifest-0.9.10.json": b'{"version": "0.9.10"}'},
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    report = tool.verify_publish_ready(
+        release["release"], "0.9.10", public_keys=[keypair[1]]
+    )
+    assert report["own_manifest_present"] is True
+    assert report["compact_assets_present"] is False
+    assert report["base_manifest"] is None
+
+
+def test_partial_compact_trio_is_refused(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {"ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32},
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    with pytest.raises(tool.CompactReleaseError, match="partial compact asset set"):
+        tool.verify_publish_ready(
+            release["release"], "0.9.11", public_keys=[keypair[1]]
+        )
+
+
+def test_target_own_manifest_is_not_a_distinct_base(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    """Payload + envelope + this build's own manifest is still incomplete."""
+
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {
+            "ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32,
+            "ClipperPayload-0.9.11.json": b'{"schema": 1}',
+            "ClipperManifest-0.9.11.json": b'{"version": "0.9.11"}',
+        },
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    with pytest.raises(tool.CompactReleaseError, match="no distinct older base manifest"):
+        tool.verify_publish_ready(
+            release["release"], "0.9.11", public_keys=[keypair[1]]
+        )
+
+
+def test_successor_with_payload_envelope_and_older_base_passes(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {
+            "ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32,
+            "ClipperPayload-0.9.11.json": b'{"schema": 1}',
+            "ClipperManifest-0.9.10.json": b'{"version": "0.9.10"}',
+            "ClipperManifest-0.9.11.json": b'{"version": "0.9.11"}',
+        },
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    report = tool.verify_publish_ready(
+        release["release"], "0.9.11", public_keys=[keypair[1]]
+    )
+    assert report["compact_assets_present"] is True
+    assert report["base_manifest"] == "ClipperManifest-0.9.10.json"
+    assert report["own_manifest_present"] is True
+
+
+def test_multiple_base_manifests_are_refused_as_stale(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {
+            "ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32,
+            "ClipperPayload-0.9.11.json": b'{"schema": 1}',
+            "ClipperManifest-0.9.9.json": b'{"version": "0.9.9"}',
+            "ClipperManifest-0.9.10.json": b'{"version": "0.9.10"}',
+        },
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    with pytest.raises(tool.CompactReleaseError, match="multiple or non-monotonic"):
+        tool.verify_publish_ready(
+            release["release"], "0.9.11", public_keys=[keypair[1]]
+        )
 
 
 def test_publish_gate_refuses_divergent_checksum_files(

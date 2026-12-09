@@ -20,7 +20,6 @@ NSI = PACKAGING / "clipper.nsi"
 def _nsi() -> str:
     return NSI.read_text(encoding="utf-8")
 
-
 def test_launcher_provisioning_is_opt_in() -> None:
     nsi = _nsi()
     assert "!ifdef STABLE_LAUNCHER_DIR" in nsi
@@ -43,6 +42,39 @@ def test_launcher_folder_is_computed_at_runtime() -> None:
     assert 'CopyFiles /SILENT "$INSTDIR\\_launcher_stage' not in nsi
 
 
+def test_launcher_target_is_proven_before_any_write() -> None:
+    nsi = _nsi()
+    # The sibling target is decided before the app is closed and before any
+    # payload write. A reparse point or a foreign non-empty folder is refused,
+    # so Setup cannot write through it or clean it later.
+    check_at = nsi.index("Function CheckLauncherTarget")
+    call_at = nsi.index("Call CheckLauncherTarget")
+    close_at = nsi.index("Call CloseClipper")
+    payload_at = nsi.index('File /r "desktop-dist\\Clipper\\*.*"')
+    assert check_at < call_at < close_at < payload_at
+    assert '!insertmacro TestReparsePoint "$StableDir" cltlink' in nsi
+    assert '!insertmacro TestLauncherOwned "$StableDir" cltown' in nsi
+    assert "launcher_target_refused" in nsi
+    # The marker set is the three files this build ships, not a bare exe name.
+    assert 'IfFileExists "${PATH}\\ClipperLauncher.build.json"' in nsi
+    # A re-check right before writing closes the check/write gap.
+    assert '!insertmacro TestReparsePoint "$StableDir" launcherrelink' in nsi
+    assert "launcher_link_refused" in nsi
+
+
+def test_launcher_cleanup_never_follows_links_or_removes_the_root() -> None:
+    nsi = _nsi()
+    # Known files and the bundle tree only; the tree is removed with the
+    # reparse-safe walker, and the folder itself only when empty.
+    assert "Call DeleteTreeSafe" in nsi
+    assert 'Push "$StableDir\\_internal"' in nsi
+    assert 'RMDir /r "$StableDir' not in nsi
+    assert 'RMDir "$StableDir"' in nsi
+    # No wholesale deletion of the install or of the parent folder.
+    assert 'RMDir /r "$INSTDIR"' not in nsi
+    assert 'RMDir /r "$R2"' not in nsi
+
+
 def test_build_script_does_not_bake_a_build_path() -> None:
     script = (PACKAGING / "build_installer.ps1").read_text(encoding="utf-8")
     # The launcher directory must not be derived from $Release.
@@ -57,6 +89,9 @@ def test_shortcuts_point_at_the_stable_entry() -> None:
     nsi = _nsi()
     assert 'CreateShortCut "$SMPROGRAMS\\Clipper.lnk" "$StableDir\\ClipperLauncher.exe" "route"' in nsi
     assert 'CreateShortCut "$DESKTOP\\Clipper.lnk" "$StableDir\\ClipperLauncher.exe" "route"' in nsi
+    # First-run uses the same stable entry once it is provisioned.
+    assert '!define MUI_FINISHPAGE_RUN "$StableDir\\ClipperLauncher.exe"' in nsi
+    assert '!define MUI_FINISHPAGE_RUN_PARAMETERS "route"' in nsi
 
 
 def test_config_carries_paths_not_keys() -> None:
@@ -87,9 +122,15 @@ def test_uninstaller_removes_only_the_launcher_folder() -> None:
     nsi = _nsi()
     assert 'Delete "$StableDir\\launcher.json"' in nsi
     assert 'Delete "$StableDir\\ClipperLauncher.exe"' in nsi
-    # The launcher's own runtime is removed, but never the whole install tree.
-    assert 'RMDir /r "$StableDir\\_internal"' in nsi
+    assert 'Delete "$StableDir\\ClipperLauncher.build.json"' in nsi
+    # The bundle tree is removed with the reparse-safe walker, never a bare
+    # recursive RMDir that would follow a junction.
+    assert "Call un.DeleteTreeSafe" in nsi
+    assert 'RMDir /r "$StableDir' not in nsi
     assert 'RMDir /r "$INSTDIR"' not in nsi
+    # A link or a folder without all three markers is left untouched.
+    assert '!insertmacro TestReparsePoint "$StableDir" unlauncherlink' in nsi
+    assert '!insertmacro TestLauncherOwned "$StableDir" unlauncherown' in nsi
     # And the uninstaller recomputes the same runtime path.
     assert "${un.GetParent} \"$INSTDIR\" $R2" in nsi
 
@@ -101,7 +142,7 @@ def test_app_paths_keeps_pointing_at_the_app() -> None:
     assert 'WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Clipper.exe" "" "$INSTDIR\\${APPEXE}"' in nsi
 
 
-def test_build_script_passes_launcher_defines() -> None:
+def test_build_script_passes_launcher_defines_and_gates() -> None:
     script = (PACKAGING / "build_installer.ps1").read_text(encoding="utf-8")
     for token in (
         "STABLE_LAUNCHER_DIR",
@@ -110,10 +151,40 @@ def test_build_script_passes_launcher_defines() -> None:
         "RECOVERY_ENABLED",
     ):
         assert token in script, token
-    # Recovery must never be provisioned without a pinned key.
-    assert "requires pinned release keys" in script
+    # Compact-enabled sources must ship the runner and opt-in recovery, and the
+    # bundle must prove its exact pinned keys from build metadata.
+    assert "COMPACT_UPDATES is enabled" in script
+    assert "Assert-LauncherBundle" in script
+    assert "ClipperLauncher.build.json" in script
+    assert "pinned_public_keys" in script
+    assert "requires a pinned release key" in script
     # Opt-in only.
     assert "[string]$StableLauncherSource = \"\"" in script
+
+
+def test_launcher_build_metadata_is_hash_and_key_complete() -> None:
+    script = (PACKAGING / "launcher" / "build_launcher.ps1").read_text(encoding="utf-8")
+    assert "ClipperLauncher.build.json" in script
+    assert "pinned_public_keys" in script
+    assert "Get-FileHash" in script
+    assert "sha256" in script
+    # A bundle without its own runtime is refused at build time.
+    assert "has no _internal runtime folder" in script
+    assert "_internal folder is empty" in script
+
+
+def test_build_script_rejects_incomplete_or_mismatched_bundles() -> None:
+    script = (PACKAGING / "build_installer.ps1").read_text(encoding="utf-8")
+    # Metadata, exact key equality, per-file hashes, and no unlisted riders.
+    assert "Assert-LauncherBundle" in script
+    assert "pinned_public_keys" in script
+    assert "Get-FileHash" in script
+    assert "unlisted file(s)" in script
+    assert "does not match its build metadata" in script
+    assert "reparse point" in script
+    # Compact sources cannot skip the runner or the recovery opt-in.
+    assert "must provision the stable launcher" in script
+    assert "-EnableRecovery is required" in script
 
 
 @pytest.mark.skipif(

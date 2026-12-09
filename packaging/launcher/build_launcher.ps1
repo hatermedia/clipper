@@ -112,13 +112,48 @@ $Exe = Join-Path $Dist "ClipperLauncher\ClipperLauncher.exe"
 if (-not (Test-Path $Exe)) {
     throw "Launcher executable was not produced: $Exe"
 }
+$BundleDir = Split-Path $Exe
+$Internal = Join-Path $BundleDir "_internal"
+if (-not (Test-Path -LiteralPath $Internal -PathType Container)) {
+    throw "Launcher bundle has no _internal runtime folder: $BundleDir"
+}
+if (@(Get-ChildItem -LiteralPath $Internal -Recurse -File).Count -eq 0) {
+    throw "Launcher bundle _internal folder is empty: $Internal"
+}
+
+# Build metadata is the build's proof of what it pinned and what it produced.
+# The installer verifies every listed file and the exact key set before it may
+# provision this bundle; the launcher itself ignores this file. It is a regular
+# JSON file, written without a BOM.
+$MetaPath = Join-Path $BundleDir "ClipperLauncher.build.json"
+$Entries = @()
+Get-ChildItem -LiteralPath $BundleDir -Recurse -File |
+    Where-Object { $_.FullName -ne $MetaPath } |
+    Sort-Object FullName |
+    ForEach-Object {
+        $relative = $_.FullName.Substring($BundleDir.Length + 1)
+        $Entries += [ordered]@{
+            path = $relative
+            bytes = [int64]$_.Length
+            sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+$Metadata = [ordered]@{
+    schema = 1
+    entry = "ClipperLauncher.exe"
+    pinned_public_keys = @($KeyList)
+    files = $Entries
+}
+$MetaJson = $Metadata | ConvertTo-Json -Depth 5
+[System.IO.File]::WriteAllText($MetaPath, $MetaJson, (New-Object System.Text.UTF8Encoding($false)))
 
 $Size = [math]::Round(((Get-ChildItem (Split-Path $Exe) -Recurse -File | Measure-Object Length -Sum).Sum / 1MB), 1)
 if (-not $Quiet) {
-    Write-Host ("Launcher bundle: {0} ({1} MB)" -f $Exe, $Size) -ForegroundColor Green
+    Write-Host ("Launcher bundle: {0} ({1} MB, {2} files)" -f $Exe, $Size, $Entries.Count) -ForegroundColor Green
 }
 [pscustomobject]@{
     Exe = $Exe
-    BundleDir = Split-Path $Exe
+    BundleDir = $BundleDir
+    Metadata = $MetaPath
     SizeMB = $Size
 }

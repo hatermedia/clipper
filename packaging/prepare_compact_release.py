@@ -91,6 +91,11 @@ INSTALLER = "ClipperSetup-{version}.exe"
 VERSIONED_SUMS = "SHA256SUMS-{version}.txt"
 GENERIC_SUMS = "SHA256SUMS.txt"
 
+# Manifest assets are version-named. The target's own manifest (emitted by
+# -EmitCompactManifest) is a base-release artifact, not part of a compact trio;
+# only a *different, older* version is a compact base.
+_MANIFEST_NAME_RE = re.compile(r"^ClipperManifest-(\d+(?:\.\d+)*)\.json$")
+
 
 class CompactReleaseError(RuntimeError):
     """The compact release assets are incomplete, unauthenticated, or unsafe."""
@@ -410,6 +415,45 @@ def _asset_names(version: str, base_version: str) -> tuple[str, str, str]:
     return names
 
 
+def _manifest_assets(release_dir: Path) -> dict[str, str]:
+    """Return {manifest filename: version} for real files in *release_dir*.
+
+    Symlinks are ignored: this tool reads and prunes regular build outputs only,
+    never a link that could point at an unrelated tree.
+    """
+
+    found: dict[str, str] = {}
+    for entry in sorted(release_dir.iterdir()):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        match = _MANIFEST_NAME_RE.fullmatch(entry.name)
+        if match:
+            found[entry.name] = match.group(1)
+    return found
+
+
+def _prune_stale_manifests(release_dir: Path, keep: set[str]) -> list[str]:
+    """Remove version-named manifests that are neither the target nor the base.
+
+    Re-staging a successor after changing the base version used to leave the old
+    base manifest and its checksum line behind, so a later publish could upload
+    two "base" manifests. The cleanup is deliberately narrow: only regular files
+    matching ``ClipperManifest-<version>.json``, only in the release directory,
+    and never the target's own manifest or the current base.
+    """
+
+    removed: list[str] = []
+    for name, _version in _manifest_assets(release_dir).items():
+        if name in keep:
+            continue
+        entry = release_dir / name
+        if entry.is_symlink():  # defensive; filtered above
+            continue
+        entry.unlink()
+        removed.append(name)
+    return removed
+
+
 def _stage_outputs(
     release_dir: Path,
     version: str,
@@ -430,6 +474,12 @@ def _stage_outputs(
         destination = release_dir / name
         if source.resolve() != destination.resolve():
             shutil.copyfile(source, destination)
+
+    # Keep the target's own manifest (it is the base for the next release) and
+    # the current base; drop any manifest left from an earlier staging run.
+    stale_manifests = _prune_stale_manifests(
+        release_dir, {names[2], BASE_MANIFEST.format(version=version)}
+    )
 
     versioned = release_dir / VERSIONED_SUMS.format(version=version)
     _require(
@@ -452,8 +502,15 @@ def _stage_outputs(
     replacements = {
         name.lower(): (name, _sha256(release_dir / name)) for name in names
     }
+    stale_lower = {name.lower() for name in stale_manifests}
     for sums in (versioned, generic):
         entries = _parse_checksum_lines(sums.read_bytes(), sums)
+        if stale_lower:
+            entries = [
+                (digest, name)
+                for digest, name in entries
+                if name.lower() not in stale_lower
+            ]
         entries = _replace_entries(entries, replacements)
         _write_checksums(sums, entries)
 
@@ -471,6 +528,7 @@ def _stage_outputs(
             {"name": name, "sha256": _sha256(release_dir / name)} for name in names
         ],
         "target_signed": signed,
+        "removed_stale_manifests": stale_manifests,
     }
 
 
@@ -543,14 +601,65 @@ def verify_publish_ready(
             f"release artifact is missing: {name}",
         )
 
-    compact = _asset_names(version, version)
-    staged_compact = [
-        compact_names for compact_names in compact if (release_dir / compact_names).is_file()
+    target_manifest = BASE_MANIFEST.format(version=version)
+    manifests = _manifest_assets(release_dir)
+    payload_names = (
+        PAYLOAD_ZIP.format(version=version),
+        PAYLOAD_ENVELOPE.format(version=version),
+    )
+    payload_present = [name for name in payload_names if (release_dir / name).is_file()]
+    target_v = update.parse_version(version)
+    older_bases = sorted(
+        (name, v)
+        for name, v in manifests.items()
+        if v != version and update.parse_version(v) < target_v
+    )
+    other_bases = [
+        name for name, v in manifests.items() if v != version and name not in {
+            b[0] for b in older_bases
+        }
     ]
-    if staged_compact:
+
+    # The target's own same-build manifest is *not* a compact asset. It is the
+    # normal base-release artifact (and the base for the next release), so a full
+    # 0.9.10 directory with only that manifest must pass this gate. A compact
+    # successor is recognized by its payload archive/envelope or by a distinct,
+    # older base manifest, and then all three are required.
+    compact_present = bool(payload_present) or bool(older_bases) or bool(other_bases)
+    base_name: str | None = None
+    if compact_present:
         _require(
-            len(staged_compact) == len(compact),
-            "a partial compact asset set is staged; stage all three or none",
+            len(payload_present) == len(payload_names),
+            "a partial compact asset set is staged: the payload archive and "
+            "envelope must both exist (or neither)",
+        )
+        _require(
+            bool(older_bases),
+            "the compact asset set has no distinct older base manifest; "
+            f"ClipperManifest-{version}.json is this build's own manifest, not a base",
+        )
+        _require(
+            len(older_bases) == 1 and not other_bases,
+            "the release directory contains multiple or non-monotonic base "
+            "manifests; remove the stale manifests before publishing",
+        )
+        base_name = older_bases[0][0]
+        for name in (*payload_names, base_name):
+            _require(
+                name.lower() in versioned_map,
+                f"the signed checksums do not list {name}",
+            )
+            _require(
+                (release_dir / name).is_file(),
+                f"compact release artifact is missing: {name}",
+            )
+
+    own_present = target_manifest in manifests
+    if own_present:
+        _require(
+            target_manifest.lower() in versioned_map,
+            f"the signed checksums do not list this build's own manifest "
+            f"{target_manifest}",
         )
 
     return {
@@ -559,7 +668,9 @@ def verify_publish_ready(
         "pinned_keys": len(pinned),
         "signature_verified": True,
         "checksum_entries": len(versioned_map),
-        "compact_assets_present": bool(staged_compact),
+        "compact_assets_present": compact_present,
+        "own_manifest_present": own_present,
+        "base_manifest": base_name,
     }
 
 

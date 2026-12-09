@@ -35,9 +35,16 @@ full-installer update; nothing about the 0.9.9 trust chain is weakened.
 ## Packaging
 
 - `-EmitCompactManifest` still produces the exact same-build payload manifest and
-  lists it in both checksum files.
+  lists it in both checksum files. That manifest is a full-release asset, not a
+  compact base: the publish gate accepts it for 0.9.10 and requires a distinct
+  older base for a successor.
 - `packaging/launcher/build_launcher.ps1` defaults to pinning
-  `UPDATE_PUBLIC_KEYS`, so the launcher and updater cannot drift.
+  `UPDATE_PUBLIC_KEYS` and records every bundle file hash and that key set in
+  `ClipperLauncher.build.json`. `build_installer.ps1` verifies it and refuses a
+  compact build without the launcher and `-EnableRecovery`.
+- Launcher install and uninstall never follow a reparse point, never adopt a
+  foreign non-empty sibling folder, and remove only known launcher files plus the
+  bundle's own `_internal` tree.
 - The tag release workflow refuses to auto-publish a compact-capable checkout: it
   does not build or provision the launcher. Build and publish 0.9.10 from
   validated artifacts with the offline key.
