@@ -163,7 +163,9 @@ The supported route:
   it sees the release already exists and stops.
 - **A CI build path** would need a reviewed launcher-build and provisioning step
   before it may publish a compact-capable version. That is deliberately not part
-  of this change; the read-only asset gate is the only new workflow.
+  of this change; the read-only asset gate is the only new workflow. Setting the
+  `CLIPPER_SIGNING_KEY` secret does not change this: the compact guard stops the
+  run before the signing step, so a tag push still cannot publish these bits.
 
 ## Compact update assets (0.9.10+)
 
@@ -232,8 +234,8 @@ Do not publish an asset set whose `releasable` flag is `false`. This checkout
 pins the 0.9.9 release key, so `publish-check` refuses any artifact not signed by
 that key and refuses an unsigned or mismatched checksum pair; an empty
 `UPDATE_PUBLIC_KEYS` is no longer the failure mode to expect. The exact
-0.9.10 acceptance — including interruption, fallback, uninstall, and downloaded
-digests — is in [`E2E_0.9.10.md`](E2E_0.9.10.md).
+0.9.10 acceptance  -  including interruption, fallback, uninstall, and downloaded
+digests  -  is in [`E2E_0.9.10.md`](E2E_0.9.10.md).
 
 ## GitHub release
 
