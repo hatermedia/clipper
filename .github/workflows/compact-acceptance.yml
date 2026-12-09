@@ -65,11 +65,11 @@ jobs:
             *) echo "draft target is not the 309de5d baseline" >&2; exit 1 ;;
           esac
           expected="ClipperSetup-0.9.9.exe
-ClipperSetup-0.9.10-testkey.exe
-successor-0.9.11-local.zip
-test-public-key.hex
-NOT-FOR-RELEASE.txt
-ASSETS.sha256"
+          ClipperSetup-0.9.10-testkey.exe
+          successor-0.9.11-local.zip
+          test-public-key.hex
+          NOT-FOR-RELEASE.txt
+          ASSETS.sha256"
           actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
           test "$actual" = "$(printf '%s\n' "$expected" | sort)"
           mkdir -p "$LANE_ROOT/assets"
