@@ -429,7 +429,8 @@ function Invoke-QaRun {
         [string]$DesktopName = '',
         [int]$Timeout = 900,
         [string]$DismissMarker = '',
-        [switch]$AllowDismiss
+        [switch]$AllowDismiss,
+        [switch]$DismissCompletion
     )
     $shotDir = Join-Path $shotRoot $Scenario
     New-Item -ItemType Directory -Force -Path $shotDir | Out-Null
@@ -441,6 +442,7 @@ function Invoke-QaRun {
     $retriedShots = @{}
     $seen = @{}
     $dismissed = New-Object System.Collections.Generic.List[object]
+    $markerDismissed = $false
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline) {
         if ([ClipperQa.Native]::HasExited($launch.Handle)) { break }
@@ -482,8 +484,8 @@ function Invoke-QaRun {
                 }
                 $retriedShots[$key] = $true
             }
+            $joined = (@($snap.Texts) -join "`n")
             if ($AllowDismiss -and $DismissMarker) {
-                $joined = (@($snap.Texts) -join "`n")
                 $shotReady = [bool]($windowObjects[$key].screenshot -and $windowObjects[$key].screenshot.non_blank)
                 $retryDone = $retriedShots.ContainsKey($key) -and $retriedShots[$key]
                 if ($snap.ClassName -eq '#32770' -and $joined -like "*$DismissMarker*" -and ($shotReady -or $retryDone)) {
@@ -493,9 +495,25 @@ function Invoke-QaRun {
                         $dismissed.Add([pscustomobject]@{
                             hwnd = $snap.Hwnd
                             method = $method
+                            kind = 'dialog'
                             at_ms = $stopwatch.ElapsedMilliseconds
                         })
+                        $markerDismissed = $true
                     }
+                }
+            }
+            if ($DismissCompletion -and $markerDismissed -and $snap.ClassName -eq '#32770' -and $joined -notlike "*$DismissMarker*") {
+                # NSIS leaves an aborted instfiles page up after the refusal dialog.
+                # A user clicks its Close button; record that click explicitly.
+                $already = $dismissed | Where-Object { $_.hwnd -eq $snap.Hwnd }
+                if (-not $already) {
+                    $method = Close-QaDialog -Hwnd $snap.Hwnd
+                    $dismissed.Add([pscustomobject]@{
+                        hwnd = $snap.Hwnd
+                        method = $method
+                        kind = 'completion'
+                        at_ms = $stopwatch.ElapsedMilliseconds
+                    })
                 }
             }
         }
@@ -629,6 +647,17 @@ function Get-QaVisibleWindows {
     return @($Run.windows | Where-Object { $_.visible })
 }
 
+function Write-QaWindowDump {
+    param($Run)
+    Write-Host "windows for $($Run.scenario): count=$($Run.windows.Count)"
+    foreach ($w in $Run.windows) {
+        $width = [Math]::Abs($w.rect[2] - $w.rect[0])
+        $height = [Math]::Abs($w.rect[3] - $w.rect[1])
+        Write-Host ("  hwnd={0} class='{1}' title='{2}' visible={3} {4}x{5} texts=[{6}]" -f `
+            $w.hwnd, $w.class, $w.title, $w.visible, $width, $height, ((@($w.texts) -join ' | ')))
+    }
+}
+
 # ---------------------------------------------------------------- desktop probe
 
 Write-Step 'Render / desktop probe'
@@ -721,10 +750,11 @@ New-Item -ItemType Directory -Force -Path $launcherDir | Out-Null
 Set-Content -LiteralPath (Join-Path $launcherDir 'notes.txt') -Value 'Not a Clipper launcher folder' -NoNewline
 $beforeS1 = Get-QaInstallState
 $runS1 = Invoke-QaRun -Scenario 'attended-blocked' -FilePath $workSetup -Arguments '/CLIPPERPROGRESS' `
-    -Desktop $desktopHandle -DesktopName $desktopName -Timeout $TimeoutSeconds `
-    -DismissMarker $failureMarker -AllowDismiss
+    -Desktop $desktopHandle -DesktopName $desktopName -Timeout ([Math]::Min($TimeoutSeconds, 300)) `
+    -DismissMarker $failureMarker -AllowDismiss -DismissCompletion
 $afterS1 = Get-QaInstallState
 $behaviorRuns += $runS1
+Write-QaWindowDump -Run $runS1
 
 $s1Visible = Get-QaVisibleWindows -Run $runS1
 $dialogWindows = @(Get-QaScenarioWindows -Run $runS1 -Marker $failureMarker | Where-Object { $_.visible })
@@ -752,6 +782,7 @@ $runS2 = Invoke-QaRun -Scenario 'silent-blocked' -FilePath $workSetup -Arguments
     -Desktop $desktopHandle -DesktopName $desktopName -Timeout 180
 $afterS2 = Get-QaInstallState
 $behaviorRuns += $runS2
+Write-QaWindowDump -Run $runS2
 $silenceIsAuthoritative = ($mode -eq 'private') -or ($probe.window_seen -and $probe.non_blank)
 Add-Assertion -Name 'S2_exit_code_4' -Ok ($runS2.exit_code -eq 4) -Detail "exit=$($runS2.exit_code)"
 $s2Visible = @($runS2.windows | Where-Object { $_.visible }).Count
@@ -765,6 +796,7 @@ Rename-Item -LiteralPath $launcherDir -NewName ((Split-Path -Leaf $launcherDir) 
 $runS3 = Invoke-QaRun -Scenario 'attended-success' -FilePath $workSetup -Arguments '/CLIPPERPROGRESS' `
     -Desktop $desktopHandle -DesktopName $desktopName -Timeout $TimeoutSeconds
 $behaviorRuns += $runS3
+Write-QaWindowDump -Run $runS3
 $afterS3 = Get-QaInstallState
 $s3Visible = Get-QaVisibleWindows -Run $runS3
 $progressWindows = @($s3Visible | Where-Object {
@@ -797,6 +829,7 @@ Write-Step 'S4 silent upgrade with /S /CLIPPERPROGRESS'
 $runS4 = Invoke-QaRun -Scenario 'silent-success' -FilePath $workSetup -Arguments '/S /CLIPPERPROGRESS' `
     -Desktop $desktopHandle -DesktopName $desktopName -Timeout $TimeoutSeconds
 $behaviorRuns += $runS4
+Write-QaWindowDump -Run $runS4
 $afterS4 = Get-QaInstallState
 Add-Assertion -Name 'S4_exit_code_0' -Ok ($runS4.exit_code -eq 0) -Detail "exit=$($runS4.exit_code)"
 $s4Visible = @($runS4.windows | Where-Object { $_.visible }).Count
@@ -827,11 +860,11 @@ if (Test-Path -LiteralPath $semanticsPath) {
 Add-Assertion -Name 'S5_helper_semantics_exit' -Ok ($semanticsExit -eq 0) -Detail "exit=$semanticsExit"
 if ($helperSemantics) {
     Add-Assertion -Name 'S5_candidate_attended_mode' `
-        -Ok ($helperSemantics.candidate.attended -and $helperSemantics.candidate.progress_args -eq '/CLIPPERPROGRESS' -and $helperSemantics.candidate.split) `
-        -Detail (ConvertTo-Json -InputObject $helperSemantics.candidate -Compress)
+        -Ok ($helperSemantics.candidate.attended.attended -and $helperSemantics.candidate.attended.progress_args -eq '/CLIPPERPROGRESS' -and $helperSemantics.candidate.attended.split) `
+        -Detail (ConvertTo-Json -InputObject $helperSemantics.candidate.attended -Compress)
     Add-Assertion -Name 'S5_candidate_cli_stays_silent' `
-        -Ok ($helperSemantics.candidate_silent.progress_args -eq '/S') `
-        -Detail (ConvertTo-Json -InputObject $helperSemantics.candidate_silent -Compress)
+        -Ok ($helperSemantics.candidate.silent.progress_args -eq '/S') `
+        -Detail (ConvertTo-Json -InputObject $helperSemantics.candidate.silent -Compress)
     if ($helperSemantics.old) {
         Add-Assertion -Name 'S5_old_installer_stays_silent' `
             -Ok ((-not $helperSemantics.old.attended) -and $helperSemantics.old.progress_args -eq '/S' -and (-not $helperSemantics.old.split)) `
@@ -873,6 +906,7 @@ if ($mode -ne 'interactive') {
     $runS6 = Wait-QaHelperRun -Scenario 'helper-blocked' -ProcessName ([System.IO.Path]::GetFileNameWithoutExtension($workSetup)) `
         -Desktop ([IntPtr]::Zero) -Timeout $HelperTimeoutSeconds -DismissMarker $failureMarker
     $helperE2E = $runS6
+Write-QaWindowDump -Run $runS6
     $afterS6 = Get-QaInstallState
 
     $statusPath = Join-Path $env:LOCALAPPDATA 'Clipper\update-result.json'
@@ -890,7 +924,7 @@ if ($mode -ne 'interactive') {
         -Detail "windows=$($runS6.windows.Count)"
     Add-Assertion -Name 'S6_helper_status_recorded' `
         -Ok ($null -ne $statusResult -and $statusResult.outcome -eq 'installer-failed' -and $statusResult.detail -eq 'installer failed: 4') `
-        -Detail (if ($statusResult) { ConvertTo-Json -InputObject $statusResult -Compress } else { 'no update-result.json' })
+        -Detail $(if ($statusResult) { ConvertTo-Json -InputObject $statusResult -Compress } else { 'no update-result.json' })
     Add-Assertion -Name 'S6_helper_left_install_untouched' -Ok (Test-QaStateEqual -Before $beforeS6 -After $afterS6) `
         -Detail (Format-QaStateDiff -Before $beforeS6 -After $afterS6)
 
