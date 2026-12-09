@@ -191,8 +191,13 @@ publishes, never tags, and never downloads anything. It only works on a release
 directory you already built:
 
 1. Build with the same-build manifest. The compact-enabled source also requires
-   the launcher, so use the full command in the 0.9.10 section above (it must
-   include `-StableLauncherSource ... -EnableRecovery` and the signing key):
+   the launcher. Stage the pinned GPL corresponding-source tarballs in
+   `packaging\release\ffmpeg-source\` first (the release workflow does this;
+   locally copy the pinned archives). The build now discovers them from
+   `packaging\FFMPEG_SOURCE_MANIFEST.txt`, verifies their hashes, copies the
+   canonical manifest to the release root, and writes both checksum files with
+   bare GitHub asset basenames. No manual checksum pre-seed is needed, and
+   unknown, stale, duplicate, or path-bearing entries are refused:
 
    ```powershell
    $launcher = .\packaging\launcher\build_launcher.ps1

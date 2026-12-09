@@ -273,53 +273,30 @@ foreach ($name in @(
     $artifact = Join-Path $Dist $name
     if (Test-Path $artifact) { $Artifacts += $artifact }
 }
-$Sums = Join-Path $Release "SHA256SUMS.txt"
-# When a manifest is emitted, prune any signature made for an earlier checksum
-# file: it would otherwise look current next to a rewritten versioned file.
 $VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
+# Canonical checksum metadata is assembled by a tested packaging tool: pinned
+# GPL sources and their manifest are emitted as bare GitHub asset basenames,
+# artifacts are re-hashed, and stale/unknown/duplicate entries are refused
+# instead of being carried forward.
+$ArtifactPaths = @($Artifacts)
 if ($EmitCompactManifest) {
-    Remove-Item -LiteralPath "$VersionedSums.sig" -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath "$Sums.sig" -ErrorAction SilentlyContinue
-}
-$Names = @($Artifacts | ForEach-Object { Split-Path $_ -Leaf })
-$Lines = @()
-if (Test-Path $Sums) {
-    $Lines = @(Get-Content $Sums | Where-Object {
-        if (-not $_) { return $false }
-        # Drop installer/zip/wheel lines from older versions so the checksum
-        # file only describes the release being staged.
-        if ($_ -match '\s+(ClipperSetup-.*\.exe|clipper-.*-windows-x64-native\.zip|clipper_gg-.*\.(whl|tar\.gz))$') {
-            return $false
-        }
-        foreach ($name in $Names) {
-            if ($_ -match ("\s+" + [regex]::Escape($name) + "$")) { return $false }
-        }
-        return $true
-    })
-}
-foreach ($artifact in $Artifacts) {
-    $Hash = (Get-FileHash $artifact -Algorithm SHA256).Hash.ToLower()
-    $Name = Split-Path $artifact -Leaf
-    $Lines += "$Hash  $Name"
-    Write-Host "SHA-256: $Hash  $Name" -ForegroundColor DarkGray
-}
-Set-Content -Path $Sums -Value $Lines -Encoding ascii
-$VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
-Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
-if ($EmitCompactManifest) {
-    # The payload manifest is a release artifact in its own right: list it
-    # explicitly so the signed checksums describe it.
     $ManifestPath = Join-Path $Release "ClipperManifest-$Version.json"
     if (-not (Test-Path $ManifestPath)) {
         throw "Manifest was not generated, so it cannot be listed: $ManifestPath"
     }
-    $ManifestHash = (Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLower()
-    $ManifestName = Split-Path $ManifestPath -Leaf
-    $Lines = @($Lines | Where-Object { $_ -notmatch ("\s+" + [regex]::Escape($ManifestName) + "$") })
-    $Lines += "$ManifestHash  $ManifestName"
-    Set-Content -Path $Sums -Value $Lines -Encoding ascii
-    Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
-    Write-Host "Listed payload manifest: $ManifestName $ManifestHash" -ForegroundColor DarkGray
+    $ArtifactPaths += $ManifestPath
+}
+$ArtifactArgs = @()
+foreach ($path in $ArtifactPaths) { $ArtifactArgs += @("--artifact", $path) }
+Write-Host "Assembling canonical checksum metadata ..." -ForegroundColor Cyan
+& $Python (Join-Path $PSScriptRoot "release_checksums.py") build `
+    --release-dir $Release `
+    --version $Version `
+    --source-manifest (Join-Path $PSScriptRoot "FFMPEG_SOURCE_MANIFEST.txt") `
+    @ArtifactArgs
+if ($LASTEXITCODE -ne 0) { throw "Canonical checksum assembly failed" }
+if ($EmitCompactManifest) {
+    Write-Host "Listed payload manifest: ClipperManifest-$Version.json" -ForegroundColor DarkGray
 }
 if ($SigningKey) {
     & $Python (Join-Path $PSScriptRoot "sign_release.py") sign $VersionedSums --key $SigningKey

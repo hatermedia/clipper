@@ -49,16 +49,21 @@ def test_manifest_emission_is_opt_in() -> None:
     assert "$EmitCompactManifest = $true" not in script
 
 
-def test_manifest_is_listed_in_checksums_and_signature_is_pruned() -> None:
-    """Optional emission must not leave a stale .sig or an unlisted artifact."""
+def test_manifest_is_listed_by_the_canonical_checksum_assembler() -> None:
+    """The manifest is listed and stale signatures are pruned, via one tool."""
 
     script = _read("build_installer.ps1")
-    # A stale signature for a rewritten sums file is removed before re-signing.
-    assert 'Remove-Item -LiteralPath "$VersionedSums.sig"' in script
-    assert 'Remove-Item -LiteralPath "$Sums.sig"' in script
-    # The manifest is added to both checksum files explicitly.
-    assert "$ManifestHash  $ManifestName" in script
+    assert "release_checksums.py" in script
+    assert "--source-manifest" in script
+    assert "FFMPEG_SOURCE_MANIFEST.txt" in script
+    assert "Canonical checksum assembly failed" in script
     assert "Listed payload manifest" in script
+    # The assembler owns signature pruning so a rewrite can never leave a stale
+    # .sig; the build still signs only after assembly.
+    tool = _read("release_checksums.py")
+    assert "removed_signatures" in tool
+    assert "SHA256SUMS.txt.sig" in tool
+    assert 'sign_release.py") sign' in script
 
 
 def test_manifest_missing_at_checksum_time_fails_the_build() -> None:
