@@ -1,0 +1,182 @@
+name: clipper-0.9.11-loopback-preflight
+
+# Narrow QA-only preflight. It proves runner rights/cleanup and that the
+# packaged public 0.9.10 Qt app reaches a same-version loopback response with
+# authenticated TLS. No signed candidate, no upgrade, no host reads/installs.
+on:
+  push:
+    branches:
+      - qa/preflight-0.9.11-loopback
+
+permissions: {}
+
+concurrency:
+  group: clipper-0.9.11-loopback-preflight
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPO: hatermedia/clipper
+  EXPECTED_REF: refs/heads/qa/preflight-0.9.11-loopback
+  BASE_COMMIT: 309de5d655b2f286d57aca9c5f71a85a5069f78b
+
+jobs:
+  fetch:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/preflight-0.9.11-loopback'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - name: Checkout QA preflight branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable checkout and 0.9.10 base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
+          if printf '%s\n' "$changed" | grep -vE '^(lane/preflight/.*|\.github/workflows/preflight-0911-loopback\.yml)$' | grep -q .; then
+            echo "QA preflight branch changes files outside lane/preflight and the test workflow:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
+      - name: Fetch + pin-verify public 0.9.10 (no execution)
+        shell: pwsh
+        run: |
+          ./lane/preflight/fetch-public.ps1 `
+            -PinsPath ./lane/preflight/pins.json `
+            -OutDir "$env:RUNNER_TEMP/clipper-preflight/assets" `
+            -RepoRoot .
+
+      - name: Stage lane identity
+        shell: pwsh
+        run: |
+          $root = "$env:RUNNER_TEMP/clipper-preflight"
+          $identity = [ordered]@{
+            repository  = $env:GITHUB_REPOSITORY
+            ref         = $env:GITHUB_REF
+            sha         = $env:GITHUB_SHA
+            base_commit = $env:BASE_COMMIT
+          }
+          $identity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'lane/identity.json') -Encoding utf8
+
+      - name: Bundle lane
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/clipper-preflight/lane.tgz" lane
+
+      - name: Upload lane bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-preflight-lane
+          path: ${{ runner.temp }}/clipper-preflight/lane.tgz
+          retention-days: 1
+
+      - name: Upload pinned public installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-preflight-assets
+          path: ${{ runner.temp }}/clipper-preflight/assets/*
+          retention-days: 1
+
+      - name: Upload fetch evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-preflight-fetch-evidence
+          path: |
+            ${{ runner.temp }}/clipper-preflight/input.json
+            ${{ runner.temp }}/clipper-preflight/fetch.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  preflight:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/preflight-0.9.11-loopback'
+    needs: fetch
+    runs-on: windows-latest
+    permissions: {}
+    timeout-minutes: 60
+    steps:
+      - name: Download lane (no checkout, no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-preflight-lane
+          path: ${{ runner.temp }}\clipper-preflight
+
+      - name: Extract lane
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          tar -xzf "$env:RUNNER_TEMP\clipper-preflight\lane.tgz" -C "$env:RUNNER_TEMP\clipper-preflight"
+
+      - name: Download pinned installer (no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-preflight-assets
+          path: ${{ runner.temp }}\clipper-preflight\assets
+
+      - name: Verify identity without a token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          $root = "$env:RUNNER_TEMP\clipper-preflight"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          if ($id.repository -ne $env:GITHUB_REPOSITORY) { throw 'repository identity mismatch' }
+          if ($id.ref -ne $env:GITHUB_REF) { throw 'ref identity mismatch' }
+          if ($id.sha -ne $env:GITHUB_SHA) { throw 'commit identity mismatch' }
+          if ($id.base_commit -ne '309de5d655b2f286d57aca9c5f71a85a5069f78b') { throw 'base identity mismatch' }
+          if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
+
+      - name: Run loopback preflight
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\clipper-preflight"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          & "$root\lane\preflight\run-preflight.ps1" `
+            -Installer "$root\assets\ClipperSetup-0.9.10.exe" `
+            -LaneRoot $root `
+            -ExpectedSha $id.sha `
+            -ExpectedBase $id.base_commit `
+            -PinsPath "$root\lane\preflight\pins.json"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-preflight-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\clipper-preflight\detail\summary.json
+            ${{ runner.temp }}\clipper-preflight\detail\preflight.log
+            ${{ runner.temp }}\clipper-preflight\detail\loopback\loopback-access.jsonl
+            ${{ runner.temp }}\clipper-preflight\detail\loopback\cleanup.json
+            ${{ runner.temp }}\clipper-preflight\detail\loopback\loopback.out.txt
+            ${{ runner.temp }}\clipper-preflight\detail\loopback\loopback.err.txt
+            ${{ runner.temp }}\clipper-preflight\detail\*.out.txt
+            ${{ runner.temp }}\clipper-preflight\detail\*.err.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Publish summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "$env:RUNNER_TEMP\clipper-preflight\detail\summary.json"
+          if (Test-Path -LiteralPath $summary) {
+            $d = Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json
+            $lines = @('### Clipper 0.9.11 loopback preflight', '', ('- ok: **' + $d.ok + '**'), ('- installed: `' + $d.installed_version + '`'), ('- failures: ' + @($d.failures).Count))
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 loopback preflight`n`nNo summary.json.'
+          }
