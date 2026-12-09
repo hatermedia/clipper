@@ -4,6 +4,43 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.11] - 2026-12-10
+
+The first compact successor release. 0.9.11 is published as a signed compact
+target for the 0.9.10 base and stays a normal full installer for every other
+install. The pinned trust anchor and the compact eligibility rules are
+unchanged.
+
+### Compact updates
+
+- Ship the complete signed compact set for a successor (payload archive,
+  envelope, and the distinct 0.9.10 base manifest), so an exact 0.9.10 install
+  with the provisioned launcher can update without the full installer download.
+- Keep every other path on the full installer: 0.9.9 and earlier, portable and
+  wheel installs, a modified 0.9.10 tree, or an install without the launcher.
+
+### Installer and updater
+
+- **Restart and install** now hands off to Setup's own progress window
+  (`/CLIPPERPROGRESS`) instead of a silent install. Setup closes that window when
+  it finishes and reopens Clipper; `/S` stays silent for scripted callers, and
+  older installers ignore the unknown switch.
+- A launcher folder Setup did not create (it holds other files, or it is a link)
+  is still left untouched, and the refusal now names that folder and asks for it
+  to be renamed as a backup before retrying.
+- After an install that stopped, the update bar reports that the update did not
+  install instead of showing it as ready, and the status line explains that Setup
+  continues in its own window.
+
+### Upgrade notes
+
+- 0.9.10 to 0.9.11 is the first compact-eligible hop. It requires the exact
+  0.9.10 payload tree and the provisioned launcher; otherwise 0.9.11 installs
+  normally.
+- 0.9.9 and earlier receive 0.9.11 as a full-installer update.
+
+Release notes: `docs/RELEASE_NOTES_v0.9.11.md`.
+
 ## [0.9.10] - 2026-12-09
 
 The compact-capable base release. 0.9.10 is still a **full** installer built from
