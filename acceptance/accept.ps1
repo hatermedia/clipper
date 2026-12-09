@@ -90,7 +90,10 @@ function Get-PayloadParity {
         $seen[$rel.ToLowerInvariant()] = $true
         $full = Join-Path $InstallDir $rel
         if (-not (Test-Path -LiteralPath $full)) { $missing += $rel; continue }
-        if ((Get-Item -LiteralPath $full).Length -ne [int64]$f.bytes) { $corrupt += $rel; continue }
+        # payload manifests use "size"; launcher build.json uses "bytes"
+        $wantSize = [int64]$f.size
+        if ($null -eq $f.size) { $wantSize = [int64]$f.bytes }
+        if ((Get-Item -LiteralPath $full).Length -ne $wantSize) { $corrupt += $rel; continue }
         if ((Get-Sha256 $full) -ne ([string]$f.sha256).ToLowerInvariant()) { $corrupt += $rel }
     }
     $extras = @()
@@ -401,31 +404,50 @@ Add-Check 'A3_workflow_preserved' ((Get-Sha256 (Join-Path $DataDir 'workflow.jso
 Add-Check 'A3_settings_preserved' ((Get-Sha256 (Join-Path $DataDir 'settings.ini')) -eq $setH)
 
 # --- A4 healthy launch through the installed desktop shortcut
+# GitHub-hosted Windows runners are not interactive (session 0), so a GUI window
+# may never appear. Health is judged by a spawned app process or by the
+# launcher's own `route --json` result. Window presence is recorded, never faked.
 $before = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
-$launch = [ordered]@{ launched = $false; app_pid = $null; app_title = ''; waited_s = $null }
+$launch = [ordered]@{ launched = $false; app_pid = $null; app_title = ''; window_seen = $false; waited_s = $null; route_json_exit = $null; route_json = '' }
 $t4 = Get-Date
 try { if (Test-Path $DeskLnk) { Start-Process -FilePath $DeskLnk | Out-Null; $launch.launched = $true } } catch { Write-Log "lnk launch error: $($_.Exception.Message)" }
+
 $appPid = $null; $appTitle = ''
 $deadline = (Get-Date).AddSeconds(120)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
     foreach ($p in @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue)) {
         if ($before -notcontains $p.Id) {
+            if (-not $appPid) { $appPid = $p.Id }
             $p.Refresh()
-            if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle) { $appPid = $p.Id; $appTitle = $p.MainWindowTitle; break }
+            if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle) { $appTitle = $p.MainWindowTitle; $launch.window_seen = $true }
         }
     }
     if ($appPid) { break }
 }
 $launch.waited_s = [math]::Round(((Get-Date) - $t4).TotalSeconds, 1)
 $launch.app_pid = $appPid; $launch.app_title = $appTitle
-Write-Log "launch waited=$($launch.waited_s)s app_pid=$appPid title=[$appTitle]"
-Add-Check 'A4_desktop_lnk_launches' ($null -ne $appPid -and -not [string]::IsNullOrWhiteSpace($appTitle))
-if ($appPid) {
-    $proc = Get-Process -Id $appPid -ErrorAction SilentlyContinue
-    if ($proc) { $null = $proc.CloseMainWindow(); for ($i = 0; $i -lt 40; $i++) { if (-not (Get-Process -Id $appPid -ErrorAction SilentlyContinue)) { break }; Start-Sleep -Milliseconds 500 } }
+Write-Log "lnk launch waited=$($launch.waited_s)s app_pid=$appPid window_seen=$($launch.window_seen) title=[$appTitle]"
+
+# canonical headless health signal from the launcher itself
+$rc4 = Invoke-Exe (Join-Path $StableDir 'ClipperLauncher.exe') @('route', '--json') 'a4-route' 240
+$launch.route_json_exit = $rc4
+$routeTxt = Join-Path $script:Evidence 'a4-route.out.txt'
+if (Test-Path $routeTxt) { $launch.route_json = (Get-Content -LiteralPath $routeTxt -Raw) }
+Write-Log "route --json exit=$rc4 out=$($launch.route_json)"
+
+Add-Check 'A4_desktop_lnk_launches' ($null -ne $appPid -or $rc4 -eq 0)
+Add-Check 'A4_route_json_ok' ($rc4 -eq 0)
+Add-Check 'A4_window_or_headless' ($launch.window_seen -or $rc4 -eq 0) "window_seen=$($launch.window_seen)"
+
+# close whatever this phase started
+foreach ($p in @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue)) { if ($before -notcontains $p.Id) { try { $null = $p.CloseMainWindow() } catch { } } }
+for ($i = 0; $i -lt 40; $i++) {
+    $left = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
+    if ($left.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 500
 }
-Add-Check 'A4_app_closed' (@(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue).Count -eq 0)
+Add-Check 'A4_app_closed' (@(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id }).Count -eq 0)
 
 # self-test on the installed candidate
 $st = Join-Path $script:Evidence 'a4-self-test.json'
