@@ -11,11 +11,11 @@ no uploads, no browser.
 
 *Workflow demo: select footage, detect highlights, preview, and export. [Watch the full MP4](https://raw.githubusercontent.com/hatermedia/clipper/main/docs/media/demo.mp4).*
 
-**Website:** [hatermedia.github.io/clipper](https://hatermedia.github.io/clipper/) | **Latest release:** [v0.9.10](https://github.com/hatermedia/clipper/releases/tag/v0.9.10)
+**Website:** [hatermedia.github.io/clipper](https://hatermedia.github.io/clipper/) | **Latest release:** [v0.9.11](https://github.com/hatermedia/clipper/releases/tag/v0.9.11)
 
 ## Install
 
-**Windows 10/11 installer (recommended):** [Download ClipperSetup-0.9.10.exe](https://github.com/hatermedia/clipper/releases/download/v0.9.10/ClipperSetup-0.9.10.exe)
+**Windows 10/11 installer (recommended):** [Download ClipperSetup-0.9.11.exe](https://github.com/hatermedia/clipper/releases/download/v0.9.11/ClipperSetup-0.9.11.exe)
 
 - Per-user install, no admin prompt
 - Installs to `%LOCALAPPDATA%\Programs\Clipper`
@@ -29,10 +29,10 @@ YAMNet, and the runtime they need. The installed app is about 1.05 GB (1.0 GiB),
 including the 145 MB Whisper model. The installer is compressed per file, so an
 upgrade does not wait behind one solid compression block.
 
-0.9.10 is a **full installer** and the compact-capable base: it provisions the
-stable launcher and pins the release key. Smaller compact downloads from it
-become available when a compatible successor release is published; until then,
-updates use the full installer.
+0.9.11 is a **compact successor** to 0.9.10. An install of exactly 0.9.10 that
+uses the provisioned stable launcher can update from the signed compact payload
+instead of the full installer; every other install keeps using the full
+installer. The release is signed with the same pinned release key.
 
 A multi-gigabyte vision model is **not** bundled. Clipper downloads its own
 llama.cpp runtime and a model only when you ask for them from the AI panel:
@@ -48,10 +48,10 @@ The llama.cpp runtime is a separate download of 749 MB (715 MiB), and about
 Running a newer installer over an older install reuses the same per-user folder
 and overwrites it in place. It does not create a second Clipper installation.
 
-Prefer a portable copy? [Download the native zip](https://github.com/hatermedia/clipper/releases/download/v0.9.10/clipper-0.9.10-windows-x64-native.zip)
+Prefer a portable copy? [Download the native zip](https://github.com/hatermedia/clipper/releases/download/v0.9.11/clipper-0.9.11-windows-x64-native.zip)
 and run `Clipper.exe`. Both packages include `BUILD_INFO.txt` with the version,
 full build commit, build date, platform, and tool versions; `Clipper.exe`
-reports 0.9.10 file and product versions in Windows Explorer.
+reports 0.9.11 file and product versions in Windows Explorer.
 
 Both the installer and the portable zip ship the graphical Clipper.exe only.
 The `clipper` command line described in
@@ -125,7 +125,7 @@ Clipper 0.9 adds the post-detection workflow:
 
 See [docs/WORKFLOW_0.9.md](docs/WORKFLOW_0.9.md) for behavior, storage, CLI
 examples, and current limitations, or the
-[0.9.10 release notes](docs/RELEASE_NOTES_v0.9.10.md) for the release summary.
+[0.9.11 release notes](docs/RELEASE_NOTES_v0.9.11.md) for the release summary.
 
 ## First run and local AI
 
