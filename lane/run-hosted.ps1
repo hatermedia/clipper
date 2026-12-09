@@ -1,4 +1,4 @@
-# run-hosted.ps1 - GitHub-hosted Windows 0.9.11 production compact lane.
+﻿# run-hosted.ps1 - GitHub-hosted Windows 0.9.11 production compact lane.
 # External QA only. Real signed prepublication assets, no token in this job.
 #
 # Caller supplies:
@@ -125,6 +125,7 @@ if (-not $script:Expected) {
     try { Stop-Transcript | Out-Null } catch { }
     exit 3
 }
+. (Join-Path $PSScriptRoot 'lib\verify.ps1')
 $ph = Test-PinsPlaceholders $script:Pins
 if (-not $ph.ok) {
     Write-Log ('pins placeholders remain: ' + ($ph.problems -join ' | '))
@@ -320,3 +321,5 @@ if ($env:GITHUB_STEP_SUMMARY) {
 Write-Log ('=== done: outcome=' + $outcome + ' ok=' + $ok + ' failures=' + $script:Failures.Count + ' blocked=' + $script:Blocked.Count + ' ===')
 try { Stop-Transcript | Out-Null } catch { }
 if ($ok) { exit 0 } else { exit 1 }
+
+
