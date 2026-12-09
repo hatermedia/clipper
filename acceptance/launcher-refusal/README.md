@@ -42,6 +42,10 @@ verbatim into `helper098.ps1.in`, fills the same values `launch_installer`
 would, writes it as UTF-8 BOM + CRLF and starts Windows PowerShell 5.1 with the
 same flags. The 0.9.10 installer process and its exit code are real.
 
+The 0.9.8 `update-state.json` pending record is **not** synthesized; the helper
+never reads it. The harness pins and verifies the installer bytes itself, then
+places the exact file at the 0.9.8 `_expected_cache_path` the helper consumes.
+
 - Refusal run: `relaunch=true`, exactly like the real helper. Refusal aborts
   before the install/relaunch, so no app starts.
 - Success run: `relaunch=false` (documented deviation). A first GUI launch on a

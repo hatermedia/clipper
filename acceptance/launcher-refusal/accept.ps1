@@ -817,12 +817,14 @@ $summary = [ordered]@{
         template = 'acceptance/launcher-refusal/helper098.ps1.in'
         refusal_relaunch = $true
         retry_relaunch = $false
+        pending_state_synthesized = $false
         installer_process = 'real public 0.9.10 ClipperSetup-0.9.10.exe'
     }
     checks = $script:Results
     limitations = @(
         '0.9.8 publishes no ClipperManifest and no Ed25519 .sig asset: it is pinned by release digest + SHA256SUMS; neither installer is Authenticode-signed.',
         'The frozen 0.9.8 app has no non-GUI update entry, so the helper script is a verbatim transcription started the same way, not a file emitted by the installed app.',
+        'The 0.9.8 update-state.json pending record is not synthesized; the helper does not read it and the harness pins/verifies the installer bytes directly.',
         'The success retry disables the helper relaunch leg to keep user-data assertions deterministic on a non-interactive runner; the app is exercised with --smoke-test.',
         'No uninstall, compact-update, GUI or publication behavior is covered by this run.'
     )
