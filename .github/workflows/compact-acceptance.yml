@@ -42,7 +42,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$BASE_COMMIT" HEAD
           changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
-          if printf '%s\n' "$changed" | grep -vE '^(lane/|\.github/workflows/compact-acceptance\.yml)$' | grep -q .; then
+          if printf '%s\n' "$changed" | grep -vE '^(lane/.*|\.github/workflows/compact-acceptance\.yml)$' | grep -q .; then
             echo "QA branch changes files outside lane/ and the test workflow:" >&2
             printf '%s\n' "$changed" >&2
             exit 1
