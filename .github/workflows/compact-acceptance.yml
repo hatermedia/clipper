@@ -1,0 +1,214 @@
+name: clipper-compact-acceptance-309de5d
+
+# Narrow QA lane: only a push to the temporary QA branch, only a private draft
+# asset source, and no GitHub token in the Windows acceptance job.
+on:
+  push:
+    branches:
+      - qa/compact-309de5d-20261209
+
+permissions: {}
+
+concurrency:
+  group: clipper-compact-qa-309de5d
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPO: hatermedia/clipper
+  EXPECTED_REF: refs/heads/qa/compact-309de5d-20261209
+  BASE_COMMIT: 309de5d655b2f286d57aca9c5f71a85a5069f78b
+  ASSET_TAG: qa-compact-309de5d-20261209
+  LANE_ROOT: ${{ runner.temp }}/clipper-compact-309de5d
+
+jobs:
+  fetch-assets:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/compact-309de5d-20261209'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 30
+    steps:
+      - name: Checkout QA branch (fetch only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify immutable checkout and 309de5d baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
+          if printf '%s\n' "$changed" | grep -vE '^(lane/|\.github/workflows/compact-acceptance\.yml)$' | grep -q .; then
+            echo "QA branch changes files outside lane/ and the test workflow:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
+      - name: Fetch exact private draft assets by REST ID
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$ASSET_TAG"
+          auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
+          release="$(curl -fsS "${auth[@]}" "$api")"
+          test "$(jq -r .draft <<<"$release")" = "true"
+          test "$(jq -r .tag_name <<<"$release")" = "$ASSET_TAG"
+          case "$(jq -r .target_commitish <<<"$release")" in
+            "$BASE_COMMIT"|309de5d*) ;;
+            *) echo "draft target is not the 309de5d baseline" >&2; exit 1 ;;
+          esac
+          expected="ClipperSetup-0.9.9.exe
+ClipperSetup-0.9.10-testkey.exe
+successor-0.9.11-local.zip
+test-public-key.hex
+NOT-FOR-RELEASE.txt
+ASSETS.sha256"
+          actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
+          test "$actual" = "$(printf '%s\n' "$expected" | sort)"
+          mkdir -p "$LANE_ROOT/assets"
+          while IFS= read -r asset; do
+            name="$(jq -r .name <<<"$asset")"
+            id="$(jq -r .id <<<"$asset")"
+            case "$name" in
+              ClipperSetup-0.9.9.exe|ClipperSetup-0.9.10-testkey.exe|successor-0.9.11-local.zip|test-public-key.hex|NOT-FOR-RELEASE.txt|ASSETS.sha256) ;;
+              *) echo "unexpected draft asset: $name" >&2; exit 1 ;;
+            esac
+            curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id" \
+              -o "$LANE_ROOT/assets/$name"
+          done < <(jq -c '.assets[]' <<<"$release")
+
+          declare -A pins=(
+            ["ClipperSetup-0.9.9.exe"]="7f7b424f7307fa0d611493789b5bcf21eae6e4c381a8aea6dc7fbc15ee38d33c"
+            ["ClipperSetup-0.9.10-testkey.exe"]="7deffd2e117efc50f1caa89a899a5e96184a8a8bde9dfee136e2e61ffada7c86"
+            ["successor-0.9.11-local.zip"]="0e6880a17903091d3c7f287bf179d64af4c32d8b4af7eb191e02ad80b63bffd6"
+            ["test-public-key.hex"]="d17d29721bffb2c440fd772e848c1f42ac28392528f13936ced38a4e0af8dc09"
+            ["NOT-FOR-RELEASE.txt"]="5592ad19a7969e7d09a6da5bff9b48eade852e9c052b2e9cba3932267b4c8282"
+            ["ASSETS.sha256"]="936c01d0a0693b9d33adc949924eb7ab355115688bb6000bc625d662b43d5175"
+          )
+          for name in "${!pins[@]}"; do
+            printf '%s  %s\n' "${pins[$name]}" "$LANE_ROOT/assets/$name" | sha256sum -c -
+          done
+          (cd "$LANE_ROOT/assets" && sha256sum -c ASSETS.sha256)
+
+      - name: Stage lane identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          jq -n \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg ref "$GITHUB_REF" \
+            --arg sha "$GITHUB_SHA" \
+            --arg base "$BASE_COMMIT" \
+            --arg tag "$ASSET_TAG" \
+            '{repository:$repository,ref:$ref,sha:$sha,base_commit:$base,asset_tag:$tag}' \
+            > lane/identity.json
+          tar -czf "$LANE_ROOT/lane.tgz" lane
+
+      - name: Upload lane bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-compact-lane
+          path: ${{ runner.temp }}/clipper-compact-309de5d/lane.tgz
+          retention-days: 1
+
+      - name: Upload assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-compact-assets
+          path: ${{ runner.temp }}/clipper-compact-309de5d/assets/*
+          retention-days: 1
+
+  accept:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/compact-309de5d-20261209'
+    needs: fetch-assets
+    runs-on: windows-latest
+    permissions: {}
+    timeout-minutes: 120
+    steps:
+      - name: Download lane bundle (no checkout, no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-compact-lane
+          path: ${{ runner.temp }}\clipper-compact-309de5d
+
+      - name: Extract lane bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          tar -xzf "$env:RUNNER_TEMP\clipper-compact-309de5d\lane.tgz" -C "$env:RUNNER_TEMP\clipper-compact-309de5d"
+
+      - name: Download pinned assets (no GitHub token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-compact-assets
+          path: ${{ runner.temp }}\clipper-compact-309de5d\assets
+
+      - name: Verify identity without a token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          $root = "$env:RUNNER_TEMP\clipper-compact-309de5d"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          if ($id.repository -ne $env:GITHUB_REPOSITORY) { throw 'repository identity mismatch' }
+          if ($id.ref -ne $env:GITHUB_REF) { throw 'ref identity mismatch' }
+          if ($id.sha -ne $env:GITHUB_SHA) { throw 'commit identity mismatch' }
+          if ($id.base_commit -ne '309de5d655b2f286d57aca9c5f71a85a5069f78b') { throw 'baseline identity mismatch' }
+          if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
+
+      - name: Run hosted compact acceptance
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\clipper-compact-309de5d"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          & "$root\lane\run-hosted.ps1" `
+            -LaneRoot $root `
+            -AssetsDir "$root\assets" `
+            -ExpectedSha $id.sha `
+            -ExpectedBase $id.base_commit
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-compact-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\summary.json
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\results.jsonl
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\phases.log
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\transcript.txt
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\logs\**
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\REFUSED.json
+            ${{ runner.temp }}\clipper-compact-309de5d\detail\DONE
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Publish summary to job page
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "$env:RUNNER_TEMP\clipper-compact-309de5d\detail\summary.json"
+          if (Test-Path -LiteralPath $summary) {
+            $data = Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json
+            $lines = @(
+              '### Clipper hosted compact acceptance',
+              '',
+              ('- run: `' + $data.run_id + '`'),
+              ('- outcome: **' + $data.outcome + '** (ok=' + $data.ok + ')'),
+              ('- commit: `' + $data.sha + '`'),
+              ('- failures: ' + @($data.failures).Count + ', blocked: ' + @($data.blocked).Count)
+            )
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper hosted compact acceptance`n`nNo summary.json was produced.'
+          }

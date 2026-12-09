@@ -1,0 +1,74 @@
+{
+  "schema": 2,
+  "run_id": "clipper-sbx-accept-309de5d-20261209",
+  "baseline_version": "0.9.9",
+  "candidate_version": "0.9.10",
+  "successor_version": "0.9.11-local",
+  "launcher_subdir": "ClipperLauncher",
+  "assets": {
+    "baseline_setup": "ClipperSetup-0.9.9.exe",
+    "candidate_setup": "ClipperSetup-0.9.10-testkey.exe",
+    "fixture_zip": "successor-0.9.11-local.zip",
+    "downgrade_zip": "downgrade-0.9.9-local.zip",
+    "test_public_key": "test-public-key.hex",
+    "assets_sums": "ASSETS.sha256",
+    "notice": "NOT-FOR-RELEASE.txt"
+  },
+  "paths": {
+    "install_root_source": "launcher_config.install_dir",
+    "transaction_root_source": "launcher_config.transaction_root",
+    "stable_dir_source": "registry.StableLauncherDir",
+    "require_install_ownership_markers": true
+  },
+  "binding": {
+    "base_manifest_name_source": "target_sums+envelope.base_manifest_sha256",
+    "envelope_name_source": "target_sums+sha256(payload)",
+    "require_name_version_match": true,
+    "require_envelope_base_digest_match": true
+  },
+  "provisioning": {
+    "launcher_internal_required": true,
+    "recovery_enabled_required": true
+  },
+  "fixture_requires": [
+    "base-manifest.json",
+    "base/SHA256SUMS.txt",
+    "base/SHA256SUMS.txt.sig",
+    "target/payload.json",
+    "target/SHA256SUMS.txt",
+    "target/SHA256SUMS.txt.sig",
+    "target/staged"
+  ],
+  "fail_closed_cases": {
+    "corrupt_installed_base": "must_refuse",
+    "corrupt_staged_payload": "must_refuse",
+    "extra_staged_file": "must_refuse",
+    "unsafe_downgrade": "must_refuse_if_fixture_present"
+  },
+  "uninstall_scope": {
+    "txn_root_shared_with_user_state": true,
+    "install_app_owned_removed": true,
+    "launcher_removed": true,
+    "txn_user_state_must_survive": true,
+    "txn_unsafe_artifacts": ["staged", "backup-*", "failed-*"],
+    "txn_safe_terminal_journal": ["committed", "rolled_back"],
+    "txn_allowed_remnants": ["update.log", "update-result.json", "outcomes", "failed-*", "transaction.lock", "ClipperManifest-*.json", "SHA256SUMS-*.txt", "SHA256SUMS-*.txt.sig", "ClipperPayload-*.json"]
+  },
+  "checkpoint_proof": "injected_correlated_no_kill",
+  "route_actions": {
+    "cp1": ["recovered_and_launched"],
+    "cp2": ["recovered_and_launched"],
+    "healthy": ["launched"]
+  },
+  "transaction_lock_allowed": true,
+  "sentinel_files": [
+    "keep-me.txt",
+    "userdata/notes.txt"
+  ],
+  "txn_user_files": [
+    "user-state/library-probe.json",
+    "user-state/clips/sample.bin"
+  ],
+  "sentinel_bulk_count": 2000,
+  "sentinel_bulk_dir": "userdata/bulk"
+}

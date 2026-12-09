@@ -1,0 +1,11 @@
+{
+  "run_id": "clipper-sbx-accept-309de5d-20261209",
+  "harness": "clipper external disposable acceptance",
+  "created": "2026-12-09T00:00:00+11:00",
+  "purpose": "Compact-capable client acceptance: 0.9.9 -> 0.9.10 full installer, then 0.9.10 -> synthetic signed successor via the stable launcher runner, with interruption at both rename checkpoints.",
+  "never_release": true,
+  "network": "disabled by .wsb",
+  "host_state": "none intentionally mounted except C:\\input (RO) and C:\\output (RW)",
+  "key_policy": "disposable Ed25519 test key only; no real release key is present or requested",
+  "authoritative_scope": "actual installer + actual shortcut + actual stable launcher runner; no product source or binary is modified"
+}
