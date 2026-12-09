@@ -202,18 +202,24 @@ def test_installer_reports_abort_in_silent_mode() -> None:
 
 def test_installer_shows_progress_only_for_the_attended_switch() -> None:
     nsi = _read(PACKAGING / "clipper.nsi")
-    # The app's handoff asks for a visible Setup window; an installer without
-    # this switch ignores the unknown argument, and /S stays the silent default
-    # for CLI, scripted and automatic callers.
-    assert '${GetOptions} $R0 "/CLIPPERPROGRESS" $R1' in nsi
-    assert "SetSilent normal" in nsi
-    assert "SetAutoClose true" in nsi
     oninit = _function_body(nsi, "Function .onInit")
-    assert oninit.index("/CLIPPERPROGRESS") < oninit.index("FindRegistrableClipperDir")
+    # The app's handoff asks for a visible Setup window; an installer without
+    # this switch ignores the unknown argument.
+    assert '${GetOptions} $R0 "/CLIPPERPROGRESS" $R1' in nsi
+    progress = oninit.index("/CLIPPERPROGRESS")
+    # /S always wins, so CLI, scripted and automatic installs stay silent.
+    silent_guard = oninit.index("IfSilent oninit_progress_done")
+    assert progress < silent_guard
+    # SetSilent is never forced: a silent command line is never overridden.
+    assert "SetSilent normal" not in nsi
     # Closing the only page must not leave a window waiting for a click.
+    assert silent_guard < oninit.index("SetAutoClose true")
     assert oninit.index("SetAutoClose true") < oninit.index(
         "FindRegistrableClipperDir"
     )
+    # MUI's only inserted page is the progress page: no wizard prompts appear.
+    assert nsi.count("!insertmacro MUI_PAGE_") == 1
+    assert "!insertmacro MUI_PAGE_INSTFILES" in nsi
 
 
 def test_exit_four_names_the_launcher_folder_and_the_rename_retry() -> None:
@@ -222,15 +228,32 @@ def test_exit_four_names_the_launcher_folder_and_the_rename_retry() -> None:
     refused = section[
         section.index("launcher_target_refused:") : section.index("close_ok:")
     ]
-    # Both refusals keep error level 4 and the ownership guard, and explain that
-    # the user's own folder is renamed aside for a retry, never deleted.
+    # The pre-write refusal keeps error level 4 and the ownership guard, and
+    # explains that the user's own folder is renamed aside for a retry.
     assert "SetErrorLevel 4" in refused
-    assert "$StableDir already exists and is not a Clipper launcher folder" in refused
-    assert "Rename that folder as a backup" in refused
+    assert "$StableDir exists and is not a Clipper launcher folder" in refused
+    assert "Nothing was written to that folder" in refused
     assert "$StableDir.backup" in refused
     assert "Clipper only replaces launcher folders it created itself" in refused
     assert "Delete" not in refused
     assert "RMDir" not in refused
+
+
+def test_late_launcher_refusal_has_its_own_exit_after_payload() -> None:
+    nsi = _read(PACKAGING / "clipper.nsi")
+    section = nsi[nsi.index('Section "Clipper" SecMain') : nsi.index("SectionEnd")]
+    late = section[
+        section.index("launcher_link_refused:") : section.index("launcher_config:")
+    ]
+    # The reparse re-check runs after the payload extraction step, so it must not
+    # reuse exit 4 (which the app treats as untouched before writing).
+    assert "SetErrorLevel 5" in late
+    assert "SetErrorLevel 4" not in late
+    assert "Nothing was written to that folder" in late
+    assert "$StableDir.backup" in late
+    assert section.index('File /r "desktop-dist\\Clipper\\*.*"') < section.index(
+        "launcher_link_refused:"
+    )
 
 
 

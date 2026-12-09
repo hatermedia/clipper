@@ -1233,10 +1233,12 @@ def test_helper_failure_result_disarms_automatic_retry(
 
     status = update.pending_update_status(release, installer)
     assert not status.automatic_allowed
-    assert "installer failed" in status.reason
+    assert "closed before it finished" in status.reason
+    assert "installer failed" not in status.reason
     assert not status_file.exists()
     retry = update.load_state()["retry"]
     assert retry["outcome"] == "installer-failed"
+    assert retry["detail"] == "installer failed: 1"
     assert update.pending_retry_count(release) == 1
 
 
@@ -1980,23 +1982,37 @@ def test_helper_script_shows_native_setup_only_when_asked() -> None:
     assert "Fail-Update 'timeout'" in visible
 
 
-def test_helper_script_relaunches_the_app_after_a_failure() -> None:
-    script = _helper_lines()
-    # Failure is a durable result plus a reopened app, never a silent dead end.
+def test_helper_script_relaunches_only_after_a_pre_write_failure() -> None:
+    script = _helper_lines(split_launcher_exit=True)
     assert "function Complete-Run([int]$code, [bool]$relaunchApp)" in script
     assert "Complete-Run $code $relaunchApp" in script
     assert "if ($relaunchApp) { Start-ClipperIfWanted }" in script
-    assert "Start-Process -FilePath $exe" in script
-    assert "$installerRelaunch = -not ($proc.ExitCode -eq 2)" in script
-    # A copy Setup could not close is already running: do not start a second.
+    # Neither a running copy nor a partial install is started over.
+    assert "function Test-ClipperRunning { (Get-ClipperProcess).Count -gt 0 }" in script
+    assert "if (Test-ClipperRunning) { return }" in script
+    # Only known pre-write exits reopen the app:
+    assert "$launcherExitSplit = $true" in script
+    assert "if ($proc.ExitCode -eq 3) { $preWrite = $true }" in script
+    assert "if ($proc.ExitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }" in script
+    assert "$preWrite = $false" in script
+    # Cancel, timeout and a still-running copy never relaunch.
     assert "92 $false" in script
+    assert "93 $false" in script
+    # Pre-setup helper failures happen with no payload written.
+    assert (
+        "Fail-Update 'integrity-failed' 'installer changed after verification; "
+        "refusing to run it' 94" in script
+    )
+
+    old_setup = _helper_lines()
+    assert "$launcherExitSplit = $false" in old_setup
 
 
 def test_installer_progress_mode_is_version_gated() -> None:
-    assert update._installer_progress_supported(Path("ClipperSetup-0.9.11.exe"))
-    assert update._installer_progress_supported(Path("ClipperSetup-0.10.0.exe"))
-    assert not update._installer_progress_supported(Path("ClipperSetup-0.9.10.exe"))
-    assert not update._installer_progress_supported(Path("ClipperSetup-nightly.exe"))
+    assert update.installer_progress_supported(Path("ClipperSetup-0.9.11.exe"))
+    assert update.installer_progress_supported(Path("ClipperSetup-0.10.0.exe"))
+    assert not update.installer_progress_supported(Path("ClipperSetup-0.9.10.exe"))
+    assert not update.installer_progress_supported(Path("ClipperSetup-nightly.exe"))
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
@@ -2025,44 +2041,58 @@ def test_install_failure_message_names_the_exact_blocked_launcher_folder(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     launcher = tmp_path / "Programs" / "ClipperLauncher"
-    monkeypatch.setattr(update, "launcher_folder", lambda: launcher)
     monkeypatch.setattr(update, "install_folder", lambda: tmp_path / "Programs" / "Clipper")
 
     text = update.install_failure_message("installer-failed", "installer failed: 4")
     assert str(launcher) in text
     assert "backup" in text
-    assert "Restart and install" in text
-    # Ownership proof stays with Setup: the user renames their own folder.
-    assert "Clipper only replaces launcher folders it created itself" in text
-    assert "installer failed: 4" in text
+    # Conservative: only the launcher folder is promised untouched, because a
+    # pre-0.9.11 installer reports its late refusal with the same code.
+    assert "Nothing was written to that folder" in text
+    assert "before changing any files" not in text
+    # The raw helper detail is logged, never appended to the actionable text.
+    assert "installer failed" not in text
+
+
+def test_install_failure_message_distinguishes_the_late_launcher_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    launcher = tmp_path / "Programs" / "ClipperLauncher"
+    monkeypatch.setattr(update, "install_folder", lambda: tmp_path / "Programs" / "Clipper")
+
+    text = update.install_failure_message("installer-failed", "installer failed: 5")
+    assert str(launcher) in text
+    assert "launcher step" in text
+    assert "Nothing was written to that folder" in text
+    assert "backup" in text
 
 
 def test_install_failure_message_falls_back_without_a_resolved_folder(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(update, "launcher_folder", lambda: None)
     monkeypatch.setattr(update, "install_folder", lambda: None)
 
     text = update.install_failure_message("installer-failed", "installer failed: 4")
     assert "launcher folder" in text
     assert "backup" in text
+    assert "Nothing was written to that folder" in text
 
     assert "not empty" in update.install_failure_message(
         "installer-failed", "installer failed: 3"
     )
-    assert "close the running copy" in update.install_failure_message(
+    assert "could not close" in update.install_failure_message(
         "installer-failed", "installer failed: 2"
     )
     assert "closed before it finished" in update.install_failure_message(
         "installer-failed", "installer failed: 1"
     )
-    assert "Clipper did not exit" in update.install_failure_message("aborted")
     assert "took too long" in update.install_failure_message("timeout")
     assert "changed after Clipper verified it" in update.install_failure_message(
         "integrity-failed"
     )
-    assert "did not report a result" in update.install_failure_message("no-result")
-    assert "Automatic install did not complete" in update.install_failure_message("")
+    assert "did not finish" in update.install_failure_message("aborted")
+    assert "did not finish" in update.install_failure_message("no-result")
+    assert "did not finish" in update.install_failure_message("")
 
 
 def test_install_folder_mirrors_setup_registry_precedence(
@@ -2120,7 +2150,9 @@ def test_install_folder_mirrors_setup_registry_precedence(
 
     # The uninstall entry outranks the primary key, exactly as .onInit does.
     assert update.install_folder() == uninstall_dir
-    assert update.launcher_folder() == uninstall_dir.parent / "ClipperLauncher"
+    assert update._launcher_display_path(uninstall_dir) == str(
+        uninstall_dir.parent / "ClipperLauncher"
+    )
 
     # A stale entry without Clipper.exe is skipped, not trusted.
     entries[r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"] = {
@@ -2129,6 +2161,13 @@ def test_install_folder_mirrors_setup_registry_precedence(
     assert update.install_folder() == primary_dir
     del entries[r"Software\Clipper"]
     assert update.install_folder() == apppath_dir
+    # Setup drops 12 characters, so a value that is not "\Clipper.exe" must not
+    # resolve merely because a Clipper.exe happens to sit in the same folder.
+    bogus_dir = _install(tmp_path / "bogus")
+    entries[r"Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"] = {
+        "": str(bogus_dir / "Other.exe")
+    }
+    assert update.install_folder() == fallback_dir
     del entries[r"Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"]
     assert update.install_folder() == fallback_dir
 
@@ -2142,7 +2181,6 @@ def test_pending_status_explains_a_blocked_launcher_folder(
     installer = _write_cached(release)
     update.save_pending_update(release, installer)
     launcher = tmp_path / "Programs" / "ClipperLauncher"
-    monkeypatch.setattr(update, "launcher_folder", lambda: launcher)
     monkeypatch.setattr(update, "install_folder", lambda: tmp_path / "Programs" / "Clipper")
 
     status_file = update._update_status_path()
@@ -2164,5 +2202,8 @@ def test_pending_status_explains_a_blocked_launcher_folder(
     assert status.manual_allowed
     assert str(launcher) in status.reason
     assert "backup" in status.reason
+    # The raw helper detail stays in the recorded state and the log.
+    assert "installer failed" not in status.reason
+    assert update.load_state()["retry"]["detail"] == "installer failed: 4"
     assert not status_file.exists()
 

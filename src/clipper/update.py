@@ -2530,32 +2530,16 @@ def install_folder() -> Path | None:
             value = str(winreg.QueryValueEx(key, "")[0]).strip()
     except OSError:
         value = ""
-    if value:
-        exe = _existing_clipper_exe(Path(value).parent)
-        if exe is not None and exe.name.lower() == "clipper.exe":
+    # Setup drops the trailing "\Clipper.exe" (12 characters) and then requires a
+    # real Clipper.exe in the remainder; mirror that check exactly rather than
+    # guessing at the value's name.
+    if len(value) > 12:
+        exe = _existing_clipper_exe(value[:-12])
+        if exe is not None:
             return exe.parent
     local = os.environ.get("LOCALAPPDATA")
-    exe = _existing_clipper_exe(
-        Path(local) / "Programs" / "Clipper" if local else None
-    )
+    exe = _existing_clipper_exe(Path(local) / "Programs" / "Clipper" if local else None)
     return exe.parent if exe is not None else None
-
-
-def launcher_folder() -> Path | None:
-    """The sibling launcher folder Setup manages beside the install folder.
-
-    Setup places ``ClipperLauncher`` next to ``$INSTDIR``; exit code 4 is Setup
-    refusing to write there because the folder is not provably its own. This is
-    the same path arithmetic over :func:`install_folder`, never a new target.
-    """
-
-    folder = install_folder()
-    if folder is None:
-        return None
-    parent = folder.parent
-    if not str(parent):
-        return None
-    return parent / "ClipperLauncher"
 
 
 def _display_path(path: Path | None) -> str:
@@ -2582,93 +2566,81 @@ def _installer_exit_code(detail: str) -> int | None:
         return None
 
 
-def install_failure_message(outcome: str, detail: str = "") -> str:
-    """Plain-language result for a handoff that did not install, with the folder.
+def _launcher_display_path(folder: Path | None) -> str:
+    """The sibling launcher folder for *folder*, display-only."""
 
-    ``detail`` is the helper's durable result (for example ``installer failed:
-    4``). Setup's exit code 4 means the sibling launcher folder exists but is not
-    provably Clipper's, so the message names that exact folder and asks for a
-    rename-as-backup retry while leaving ownership proof to Setup. The text never
-    carries a command or an adopted path: folders come from
-    :func:`launcher_folder` / :func:`install_folder` and are only displayed.
+    if folder is None:
+        return ""
+    return _display_path(folder.parent / "ClipperLauncher")
+
+
+def install_failure_message(outcome: str, detail: str = "") -> str:
+    """Concise, actionable result for a handoff that did not install.
+
+    The installer's raw ``detail`` stays in ``update.log`` and the recorded retry
+    state; it is not appended here. Exit 4 is Setup refusing the launcher folder,
+    and exit 5 is the same refusal reached after the main payload step, so the
+    wording only promises that the launcher folder itself was untouched (an
+    older installer reports both cases as 4). The folder is resolved once, in
+    Setup's own registry order, and is displayed only - never adopted or run.
     """
 
     outcome = str(outcome or "")
-    detail = str(detail or "")
-    code = _installer_exit_code(detail)
-    launcher = _display_path(launcher_folder())
-    folder = _display_path(install_folder())
-    if outcome == "installer-failed" and code == 4:
+    code = (
+        _installer_exit_code(detail)
+        if outcome in ("", "installer-failed")
+        else None
+    )
+    if code in (4, 5):
+        launcher = _launcher_display_path(install_folder())
         if launcher:
-            message = (
-                f"Setup stopped before changing any files because {launcher} is "
-                "not a Clipper launcher folder (it holds other files, or it is a "
-                "link). Rename that folder as a backup - for example to "
-                f"{launcher}.backup - then choose Restart and install again. "
-                "Clipper only replaces launcher folders it created itself."
+            if code == 5:
+                return (
+                    f"Setup stopped at its launcher step: {launcher} is not a "
+                    "Clipper launcher folder. Nothing was written to that folder. "
+                    "Rename it as a backup, then retry."
+                )
+            return (
+                f"Setup could not use {launcher}: it is not a Clipper launcher "
+                "folder. Nothing was written to that folder. Rename it as a "
+                "backup, then retry."
             )
-        else:
-            message = (
-                "Setup stopped before changing any files because the Clipper "
-                "launcher folder beside the install folder is not a Clipper "
-                "launcher folder (it holds other files, or it is a link). Rename "
-                "that folder as a backup, then choose Restart and install again. "
-                "Clipper only replaces launcher folders it created itself."
+        if code == 5:
+            return (
+                "Setup stopped at its launcher step: the launcher folder is not a "
+                "Clipper launcher folder. Nothing was written to that folder. "
+                "Rename it as a backup, then retry."
             )
-    elif outcome == "installer-failed" and code == 3:
+        return (
+            "Setup could not use the launcher folder beside the install folder: "
+            "it is not a Clipper launcher folder. Nothing was written to that "
+            "folder. Rename it as a backup, then retry."
+        )
+    if code == 3:
+        folder = _display_path(install_folder())
         where = f" {folder}" if folder else " the install folder"
-        message = (
-            f"Setup stopped because{where} is not a confirmed Clipper "
-            "installation and is not empty. Nothing there was changed. Choose "
-            "an empty folder or uninstall the other software first, then choose "
-            "Restart and install again."
+        return (
+            f"Setup stopped because{where} is not a confirmed Clipper folder and "
+            "is not empty. Nothing there was changed. Choose an empty folder or "
+            "uninstall the other software, then retry."
         )
-    elif outcome == "installer-failed" and code == 2:
-        message = (
-            "Setup could not close the running copy of Clipper, so it stopped "
-            "before changing any files. Close Clipper, then choose Restart and "
-            "install again."
+    if code == 2:
+        return (
+            "Setup could not close the running copy of Clipper. Close Clipper, "
+            "then retry."
         )
-    elif outcome == "installer-failed" and code == 1:
-        message = (
-            "Setup was closed before it finished. Choose Restart and install to "
-            "try again."
+    if code == 1:
+        return "Setup was closed before it finished. Retry to install the update."
+    if outcome == "integrity-failed":
+        return (
+            "The installer changed after Clipper verified it, so it was not run. "
+            "Download the update again."
         )
-    elif outcome == "installer-failed" and code is not None:
-        message = (
-            f"Setup stopped with error {code} before it finished. Choose Restart "
-            "and install to try again."
-        )
-    elif outcome == "aborted":
-        message = (
-            "Clipper did not exit, so Setup stopped before changing any files. "
-            "Close Clipper, then choose Restart and install again."
-        )
-    elif outcome == "timeout":
-        message = (
-            "Setup took too long and was stopped. Choose Restart and install to "
-            "try again."
-        )
-    elif outcome == "integrity-failed":
-        message = (
-            "The installer changed after Clipper verified it, so Setup refused to "
-            "run it. Download the update again."
-        )
-    elif outcome == "launch-failed":
-        message = "Setup could not be started. Choose Restart and install to try again."
-    elif outcome == "no-result":
-        message = (
-            "Setup did not report a result. Choose Restart and install to try "
-            "again."
-        )
-    else:
-        message = (
-            "Automatic install did not complete; choose Restart and install to "
-            "try again."
-        )
-    if detail:
-        return f"{message} ({detail})"
-    return message
+    if outcome == "timeout":
+        return "Setup took too long and was stopped. Retry to install the update."
+    if outcome == "launch-failed":
+        return "Setup could not be started. Retry to install the update."
+    return "The last install attempt did not finish. Retry to install the update."
 
 
 def _ps_quote(value: str) -> str:
@@ -2769,11 +2741,13 @@ def _wait_for_helper_marker(
     return False
 
 
-def _installer_progress_supported(installer: Path | str) -> bool:
-    """True when this setup file belongs to a build that draws its own progress.
+def installer_progress_supported(installer: Path | str) -> bool:
+    """True when this setup file is a 0.9.11+ build with the attended handoff.
 
-    Gated on the installer's own versioned filename, never on caller input: a
-    pre-0.9.11 installer ignores the switch, so it must keep receiving ``/S``.
+    Those builds also keep their late launcher refusal on exit 5, so the helper
+    may treat exit 4 as pre-write for them. Gated on the installer's own
+    versioned filename, never on caller input: an older installer ignores the
+    switch, so it must keep receiving ``/S``.
     """
 
     name_version = _installer_name_version(Path(installer).name)
@@ -2798,6 +2772,7 @@ def _helper_script(
     attempt: int = 0,
     expected_sha256: str = "",
     progress: bool = False,
+    split_launcher_exit: bool = False,
 ) -> list[str]:
     installer_dir = installer_path.parent
     if exe.name.lower() == "clipper.exe":
@@ -2856,8 +2831,12 @@ def _helper_script(
         # copy that Setup could not close, which is already running.
         f"$exe = {_ps_quote(str(exe))}",
         f"$relaunchWanted = ${'true' if relaunch else 'false'}",
+        f"$launcherExitSplit = ${'true' if split_launcher_exit else 'false'}",
+        "function Test-ClipperRunning { (Get-ClipperProcess).Count -gt 0 }",
         "function Start-ClipperIfWanted {",
         "  if (-not $relaunchWanted) { return }",
+        "  # Never start over a copy that is still running.",
+        "  if (Test-ClipperRunning) { return }",
         "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }",
         "}",
         "function Complete-Run([int]$code, [bool]$relaunchApp) {",
@@ -2939,15 +2918,20 @@ def _helper_script(
         "if (-not $proc.WaitForExit($installerTimeoutMs)) {",
         "  Write-UpdateLog 'installer timed out; terminating it'",
         "  & \"$env:SystemRoot\\System32\\taskkill.exe\" /F /PID $proc.Id /T | Out-Null",
-        "  Fail-Update 'timeout' 'installer timed out; terminating it' 93",
+        "  Fail-Update 'timeout' 'installer timed out; terminating it' 93 $false",
         "}",
         "$proc.Refresh()",
         "if ($proc.ExitCode -ne 0) {",
-        # Exit 2 means Setup could not close Clipper, so that copy is still
-        # running and must not be started a second time.
-        "  $installerRelaunch = -not ($proc.ExitCode -eq 2)",
+        # Start the app again only when the install is known to have stopped
+        # before writing: exit 3 always, and exit 4 only for a build that keeps
+        # its late launcher refusal on a separate exit. Cancel, timeout, unknown
+        # and late errors may leave a partial payload, so the failure stays
+        # visible in the durable result instead of being papered over.
+        "  $preWrite = $false",
+        "  if ($proc.ExitCode -eq 3) { $preWrite = $true }",
+        "  if ($proc.ExitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }",
         "  Fail-Update 'installer-failed' ('installer failed: ' + $proc.ExitCode) "
-        "91 $installerRelaunch",
+        "91 $preWrite",
         "}",
         "Write-UpdateLog 'installer finished'",
         "if (Get-Command Write-UpdateStatus -ErrorAction SilentlyContinue) "
@@ -3053,16 +3037,23 @@ def launch_installer(
     installs and for installers older than 0.9.11, which stay silent exactly as
     before; CLI and scripted callers never pass it.
 
+    A failed handoff reopens the app only when the install is known to have
+    stopped before writing (helper-side verification/launch failures, Setup
+    exit 3, or exit 4 from a 0.9.11+ build that reports its late launcher
+    refusal on exit 5). Cancel, timeout, unknown and late errors may leave a
+    partial payload, so the durable result stays for the next launch instead of
+    restarting the app over it.
+
     Returns the helper script path (useful for diagnostics and tests).
     """
 
     if os.name != "nt":
         raise UpdateError("Silent install is only supported on Windows.")
     installer_path = _trusted_installer_location(installer, release)
-    if progress and not automatic and not _installer_progress_supported(installer_path):
+    supports_attended = installer_progress_supported(installer_path)
+    if progress and not automatic and not supports_attended:
         _update_log("installer has no progress mode; using a silent install")
-        progress = False
-    progress = bool(progress) and not automatic
+    progress = bool(progress) and supports_attended and not automatic
     trusted_digest = ""
     if release is not None:
         remembered = _verified_digest(installer_path)
@@ -3117,7 +3108,7 @@ def launch_installer(
     _update_log(
         f"install requested: {installer_path} relaunch={relaunch} "
         f"wait_pid={wait_pid} automatic={automatic} attempt={attempt} "
-        f"progress={progress}"
+        f"progress={progress} launcher_exit_split={supports_attended}"
     )
 
     lines = _helper_script(
@@ -3132,6 +3123,7 @@ def launch_installer(
         attempt=attempt,
         expected_sha256=trusted_digest,
         progress=progress,
+        split_launcher_exit=supports_attended,
     )
 
     try:

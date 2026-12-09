@@ -1001,21 +1001,51 @@ def test_install_update_asks_setup_for_visible_progress(
         item[0] == "status" and "Setup continues in its own window" in item[1]
         for item in calls
     )
+    # The target version is never promised before Setup succeeds.
+    assert not any(
+        item[0] == "status" and release.version in item[1] for item in calls
+    )
     assert ("enabled", False) in calls
     assert fake._update_shutdown is True
 
 
-def test_failed_install_says_so_on_the_update_bar(monkeypatch) -> None:
+def test_install_update_does_not_promise_setup_progress_to_old_installers(
+    qapp, monkeypatch, tmp_path: Path
+) -> None:
+    import clipper.desktop as desktop
+
+    fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
+    calls.clear()
+    release = _release("0.9.10")
+    installer = tmp_path / release.installer_name
+    fake.update_release = release
+    fake.update_installer = installer
+    fake.update_digest = "a" * 64
+    assert desktop.QApplication.instance() is qapp
+
+    MainWindow._install_update(fake)
+
+    statuses = [item[1] for item in calls if item[0] == "status"]
+    assert statuses
+    assert not any("own window" in text for text in statuses)
+    assert any("Clipper closes while Setup installs" in text for text in statuses)
+
+
+def test_failed_install_puts_the_reason_and_path_on_the_bar(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()
     reason = (
-        "Setup stopped before changing any files because C:\\Programs\\ClipperLauncher "
-        "is not a Clipper launcher folder. Rename that folder as a backup."
+        "Setup could not use C:\\Programs\\ClipperLauncher: it is not a Clipper "
+        "launcher folder. Nothing was written to that folder. Rename it as a "
+        "backup, then retry."
     )
 
     MainWindow._show_pending_manual(fake, _release(), reason)
 
+    # Primary reason and exact path are on the main bar, not only in a tooltip.
     assert "did not install" in state["label"]
+    assert "C:\\Programs\\ClipperLauncher" in state["label"]
+    assert "backup" in state["label"]
     assert state["action"] == "Restart and install"
     assert reason in state["tooltip"]
     assert ("status", f"Update: {reason}") in calls

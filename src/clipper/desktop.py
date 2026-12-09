@@ -174,6 +174,7 @@ from .update import (
     cleanup_download,
     download_installer,
     is_installed_build,
+    installer_progress_supported,
     launch_installer,
     load_pending_update,
     open_release_page,
@@ -5930,10 +5931,11 @@ class MainWindow(QMainWindow):
         self._update_intent = "install"
         self._update_reason = reason
         if reason:
-            # A resume after a failed attempt: say so on the bar itself instead
-            # of promising a ready install that already stopped once.
+            # Primary reason and the exact blocked folder belong on the bar
+            # itself, not only in the footer or a tooltip, so the retry action
+            # is readable where it is offered.
             self.update_label.setText(
-                f"Clipper {release.version} did not install."
+                f"Clipper {release.version} did not install. {reason}"
             )
         else:
             self.update_label.setText(
@@ -6021,13 +6023,21 @@ class MainWindow(QMainWindow):
                 kind="warning",
             )
             return
-        # Setup shows its own native progress window and reopens Clipper when it
-        # finishes or explains a refusal; this line stays up until the app quits.
+        # Setup may show its own native progress window and reopens Clipper when
+        # it finishes or explains a refusal; this line stays up until the app
+        # quits. Only promise Setup's window for a build that has the attended
+        # mode, and never claim the target version before the install succeeds.
         self.update_label.setText(f"Installing Clipper {release.version}…")
-        self.status.setText(
-            f"Update: Setup continues in its own window and reopens Clipper "
-            f"{release.version} when it finishes."
-        )
+        if installer_progress_supported(installer):
+            self.status.setText(
+                "Update: Setup continues in its own window and reopens Clipper "
+                "when it finishes."
+            )
+        else:
+            self.status.setText(
+                "Update: Clipper closes while Setup installs and reopens when it "
+                "finishes."
+            )
         self.update_action.setEnabled(False)
         self._update_shutdown = True
         QTimer.singleShot(1200, self.close)
