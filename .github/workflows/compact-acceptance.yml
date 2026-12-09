@@ -30,7 +30,7 @@ jobs:
       - name: Checkout QA branch (fetch only, no persisted credentials)
         uses: actions/checkout@v4
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Verify immutable checkout and 309de5d baseline
