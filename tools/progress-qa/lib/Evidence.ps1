@@ -17,11 +17,11 @@ function Initialize-QaNative {
 function Get-QaWindows {
     param(
         [Parameter(Mandatory = $true)][IntPtr]$Desktop,
-        [Parameter(Mandatory = $true)][int]$Pid
+        [Parameter(Mandatory = $true)][int]$ProcessId
     )
     Initialize-QaNative
     try {
-        return @([ClipperQa.Native]::Snapshot($Desktop, [uint32]$Pid))
+        return @([ClipperQa.Native]::Snapshot($Desktop, [uint32]$ProcessId))
     } catch {
         return @()
     }
