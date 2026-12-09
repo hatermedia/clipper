@@ -1926,30 +1926,36 @@ def run_compact_update(
     resolved_state_root = (
         Path(state_root) if state_root is not None else _default_state_root()
     )
-    # A previous interrupted attempt must be resolved before starting another.
-    update_activate.recover_interrupted_activation(
-        resolved_state_root,
-        install_dir=root,
-        public_keys=UPDATE_PUBLIC_KEYS,
-    )
+    try:
+        with update_activate.transaction_lock(resolved_state_root):
+            # A previous interrupted attempt must be resolved before another.
+            update_activate.recover_interrupted_activation(
+                resolved_state_root,
+                install_dir=root,
+                public_keys=UPDATE_PUBLIC_KEYS,
+            )
 
-    work_root = update_activate.prepare_activation_root(
-        root, candidate.release.version, state_root=resolved_state_root
-    )
-    staged = stage_compact_update(candidate, archive, work_root)
-    target_manifest = candidate.envelope.get("target_manifest") if candidate.envelope else None
-    if not isinstance(target_manifest, dict):
-        raise CompactUpdateUnavailable("The envelope has no target manifest.")
+            work_root = update_activate.prepare_activation_root(
+                root, candidate.release.version, state_root=resolved_state_root
+            )
+            staged = stage_compact_update(candidate, archive, work_root)
+            target_manifest = candidate.envelope.get("target_manifest") if candidate.envelope else None
+            if not isinstance(target_manifest, dict):
+                raise CompactUpdateUnavailable("The envelope has no target manifest.")
 
-    return update_activate.activate(
-        root,
-        staged.staging_root,
-        target_manifest,
-        version=candidate.release.version,
-        base_version=candidate.release.payload_base_version or "",
-        state_root=resolved_state_root,
-        base_manifest=candidate.base_manifest,
-    )
+            return update_activate.activate(
+                root,
+                staged.staging_root,
+                target_manifest,
+                version=candidate.release.version,
+                base_version=candidate.release.payload_base_version or "",
+                state_root=resolved_state_root,
+                base_manifest=candidate.base_manifest,
+            )
+    except update_activate.TransactionBusy as exc:
+        raise CompactUpdateUnavailable(
+            "another update transaction is active; refusing to run"
+        ) from exc
 
 
 def _default_state_root() -> Path:

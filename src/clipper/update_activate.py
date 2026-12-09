@@ -42,6 +42,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -209,6 +210,71 @@ def _advance(journal: ActivationJournal, state: str, detail: str = "") -> Activa
 
 def clear_journal(state_root: Path) -> None:
     journal_path(Path(state_root)).unlink(missing_ok=True)
+
+
+# --------------------------------------------------------------------------- #
+# Cross-process transaction lock
+# --------------------------------------------------------------------------- #
+class TransactionBusy(RuntimeError):
+    """Another launcher/updater process owns the transaction."""
+
+
+def transaction_lock_path(state_root: Path) -> Path:
+    return Path(state_root) / "transaction.lock"
+
+
+@contextmanager
+def transaction_lock(state_root: Path):
+    """Hold an OS-level exclusive lock for one update transaction.
+
+    The lock is advisory and released by the OS if the owner exits, so a crashed
+    stage/apply cannot wedge the launcher forever. If the lock cannot be opened
+    or acquired, ownership is uncertain: callers must not mutate or replace
+    anything. No PID probing is involved.
+    """
+
+    root = Path(state_root)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        handle = open(transaction_lock_path(root), "a+b")
+    except OSError as exc:
+        raise TransactionBusy("cannot open the transaction lock") from exc
+
+    locked = False
+    try:
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError as exc:
+            raise TransactionBusy("another update transaction is active") from exc
+        yield
+    finally:
+        if locked:
+            try:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        handle.close()
 
 
 # --------------------------------------------------------------------------- #

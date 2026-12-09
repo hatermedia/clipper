@@ -203,6 +203,7 @@ def signed(tmp_path, monkeypatch):
     return {
         "install": install, "target": target, "txn": txn, "runner": runner,
         "release": release, "archive": archive, "public": public,
+        "secret": secret,
         "base_manifest": base_manifest, "target_manifest": target_manifest,
         "config": config,
     }
@@ -535,3 +536,217 @@ def test_outcome_reader_ignores_corrupt_and_foreign_files(tmp_path) -> None:
     )
     assert compact_offer.read_apply_outcomes(tmp_path) == []
     assert compact_offer.latest_apply_outcome(tmp_path) is None
+
+
+# --------------------------------------------------------------------------- #
+# Route reconciliation + concurrency lock
+# --------------------------------------------------------------------------- #
+def _publish_next_release(
+    tmp_path, monkeypatch, secret: bytes, install: Path, version: str, base_version: str
+) -> update.ReleaseInfo:
+    """Publish a signed successor from the current live install. Test-only."""
+
+    target = _tree(
+        tmp_path / f"target-{version}", "next", version,
+        extra={"_internal/newer.pyd": b"NEWER" * 8},
+    )
+    base_manifest = _manifest(
+        install, base_version,
+        omit=("Uninstall.exe", "bin/notes.txt", "licenses/LICENSE.txt"),
+    )
+    target_manifest = _manifest(target, version)
+    plan = update_manifest.diff_manifests(base_manifest, target_manifest)
+    archive = tmp_path / f"ClipperPayload-{version}.zip"
+    packed = update_manifest.build_payload(target, plan, archive)
+    envelope = update_manifest.payload_envelope(
+        base_manifest, target_manifest, plan,
+        base_version=base_version, target_version=version,
+        archive_bytes=packed["archive_bytes"],
+    )
+    envelope_bytes = update_manifest.canonical_manifest_bytes(envelope)
+    base_bytes = update_manifest.canonical_manifest_bytes(base_manifest)
+    sums = (
+        f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  ClipperPayload-{version}.zip\n"
+        f"{hashlib.sha256(envelope_bytes).hexdigest()}  ClipperPayload-{version}.json\n"
+        f"{hashlib.sha256(base_bytes).hexdigest()}  ClipperManifest-{base_version}.json\n"
+    ).encode()
+    signature = signing.sign(secret, sums)
+    base_url = (
+        f"https://github.com/{update.GITHUB_REPO}/releases/download/v{version}"
+    )
+    metadata = {
+        "tag_name": f"v{version}", "name": f"v{version}",
+        "draft": False, "prerelease": False,
+        "html_url": f"https://github.com/hatermedia/clipper/releases/tag/v{version}",
+        "published_at": "2026-12-10T00:00:00Z",
+        "assets": [
+            {"name": f"ClipperSetup-{version}.exe", "browser_download_url": f"{base_url}/ClipperSetup-{version}.exe", "size": 100},
+            {"name": f"SHA256SUMS-{version}.txt", "browser_download_url": f"{base_url}/SHA256SUMS-{version}.txt", "size": len(sums)},
+            {"name": f"SHA256SUMS-{version}.txt.sig", "browser_download_url": f"{base_url}/SHA256SUMS-{version}.txt.sig", "size": len(signature)},
+            {"name": f"ClipperPayload-{version}.zip", "browser_download_url": f"{base_url}/ClipperPayload-{version}.zip", "size": packed["archive_bytes"]},
+            {"name": f"ClipperPayload-{version}.json", "browser_download_url": f"{base_url}/ClipperPayload-{version}.json", "size": len(envelope_bytes)},
+            {"name": f"ClipperManifest-{base_version}.json", "browser_download_url": f"{base_url}/ClipperManifest-{base_version}.json", "size": len(base_bytes)},
+        ],
+    }
+    files = {
+        f"{base_url}/SHA256SUMS-{version}.txt": sums,
+        f"{base_url}/SHA256SUMS-{version}.txt.sig": signature,
+        f"{base_url}/ClipperPayload-{version}.json": envelope_bytes,
+        f"{base_url}/ClipperManifest-{base_version}.json": base_bytes,
+    }
+    transport = _Transport(metadata, files)
+    archive_bytes = archive.read_bytes()
+    monkeypatch.setattr(update, "_fetch_json", transport.json)
+    monkeypatch.setattr(update, "_fetch_bytes", transport.bytes)
+    monkeypatch.setattr(
+        update, "_open_url", lambda url, timeout: _Response(archive_bytes)
+    )
+    return update.ReleaseInfo(
+        version=version, tag=f"v{version}", name=f"v{version}", notes="",
+        page_url=f"{base_url}", published_at="",
+        installer_name=f"ClipperSetup-{version}.exe",
+        installer_url=f"{base_url}/ClipperSetup-{version}.exe", installer_size=100,
+        checksums_name=f"SHA256SUMS-{version}.txt",
+        checksums_url=f"{base_url}/SHA256SUMS-{version}.txt",
+        signature_name=f"SHA256SUMS-{version}.txt.sig",
+        signature_url=f"{base_url}/SHA256SUMS-{version}.txt.sig",
+        payload_name=f"ClipperPayload-{version}.zip",
+        payload_url=f"{base_url}/ClipperPayload-{version}.zip",
+        payload_size=packed["archive_bytes"],
+        payload_envelope_name=f"ClipperPayload-{version}.json",
+        payload_envelope_url=f"{base_url}/ClipperPayload-{version}.json",
+        payload_base_version=base_version,
+        payload_base_manifest_name=f"ClipperManifest-{base_version}.json",
+        payload_base_manifest_url=f"{base_url}/ClipperManifest-{base_version}.json",
+    )
+
+
+def _stage_and_apply(release, config, install) -> dict:
+    archive, _ = compact_offer.download_offer(release, install_root=install)
+    compact_offer.stage_for_runner(
+        release, archive, config.transaction_root, install_root=install
+    )
+    return launcher_entry.apply_staged_update(config, wait_pid=0, apply=True)
+
+
+@requires_windows
+def test_route_reconciles_before_swap_then_route_again_and_next_update(
+    signed, monkeypatch
+) -> None:
+    _stage(signed)
+    backup = signed["txn"] / "backup-9.9.9"
+    os.replace(signed["install"], backup)
+    journal = update_activate.ActivationJournal(
+        root=signed["txn"], version="9.9.9", base_version="9.9.8",
+        target_manifest_sha256=update_manifest.manifest_digest(signed["target_manifest"]),
+        install_dir=signed["install"], staging_dir=signed["txn"] / "staged",
+        backup_dir=backup, state=update_activate.STATE_SWAPPED,
+    )
+    update_activate._write_journal(journal)
+
+    launched: list = []
+    monkeypatch.setattr(
+        launcher_entry, "launch", lambda config, argv=None: launched.append(True) or 0
+    )
+    first = launcher_entry.route(signed["config"])
+    assert first["action"] == "recovered_and_launched"
+    assert first["recovery"] == "rolled_back"
+    assert (signed["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+    assert not (signed["txn"] / "activation.json").exists()
+
+    second = launcher_entry.route(signed["config"])
+    assert second["action"] == "launched"
+    assert second["recovery"] == "none"
+
+    _mock_processes(monkeypatch)
+    result = _stage_and_apply(signed["release"], signed["config"], signed["install"])
+    assert result["applied"] is True
+    assert result["version"] == "9.9.9"
+    assert len(launched) == 2
+
+
+@requires_windows
+def test_route_reconciles_after_swap_then_route_again_and_next_update(
+    signed, monkeypatch
+) -> None:
+    _stage(signed)
+    backup = signed["txn"] / "backup-9.9.9"
+    os.replace(signed["install"], backup)
+    os.replace(signed["txn"] / "staged", signed["install"])
+    journal = update_activate.ActivationJournal(
+        root=signed["txn"], version="9.9.9", base_version="9.9.8",
+        target_manifest_sha256=update_manifest.manifest_digest(signed["target_manifest"]),
+        install_dir=signed["install"], staging_dir=signed["txn"] / "staged",
+        backup_dir=backup, state=update_activate.STATE_VERIFIED,
+    )
+    update_activate._write_journal(journal)
+
+    launched: list = []
+    monkeypatch.setattr(
+        launcher_entry, "launch", lambda config, argv=None: launched.append(True) or 0
+    )
+    first = launcher_entry.route(signed["config"])
+    assert first["action"] == "recovered_and_launched"
+    assert first["recovery"] == "committed"
+    assert (signed["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+    assert (signed["install"] / "bin/notes.txt").is_file()
+    assert not (signed["install"] / "_internal/removed.pyd").exists()
+    assert not (signed["txn"] / "activation.json").exists()
+
+    second = launcher_entry.route(signed["config"])
+    assert second["action"] == "launched"
+
+    _mock_processes(monkeypatch)
+    next_release = _publish_next_release(
+        signed["txn"].parent, monkeypatch, signed["secret"],
+        signed["install"], "9.9.10", "9.9.9",
+    )
+    result = _stage_and_apply(next_release, signed["config"], signed["install"])
+    assert result["applied"] is True
+    assert result["version"] == "9.9.10"
+
+
+@requires_windows
+def test_route_refuses_while_another_transaction_holds_the_lock(
+    signed, monkeypatch, tmp_path
+) -> None:
+    import subprocess
+    import sys
+    import time
+
+    marker = tmp_path / "lock-held"
+    code = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, sys.argv[3])\n"
+        "from clipper.update_activate import transaction_lock\n"
+        "with transaction_lock(Path(sys.argv[1])):\n"
+        "    Path(sys.argv[2]).write_text('held')\n"
+        "    time.sleep(8)\n"
+    )
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    holder = subprocess.Popen(
+        [sys.executable, "-c", code, str(signed["txn"]), str(marker), src]
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not marker.exists():
+            time.sleep(0.05)
+        assert marker.is_file()
+
+        launched: list = []
+        monkeypatch.setattr(
+            launcher_entry, "launch",
+            lambda config, argv=None: launched.append(True) or 0,
+        )
+        with pytest.raises(launcher_entry.EntryError):
+            launcher_entry.route(signed["config"])
+        assert launched == []
+        assert (signed["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
+    finally:
+        holder.terminate()
+        try:
+            holder.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            holder.kill()
+            holder.wait(timeout=10)

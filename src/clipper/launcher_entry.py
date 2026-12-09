@@ -253,6 +253,20 @@ def _legacy_signed_inputs(config: ProvisionedConfig):
 
 
 def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
+    """Recover a pending transaction while holding the transaction lock."""
+
+    from clipper.update_activate import TransactionBusy, transaction_lock
+
+    try:
+        with transaction_lock(config.transaction_root):
+            return _recover_authenticated(config, apply=apply)
+    except TransactionBusy as exc:
+        raise EntryError(
+            "another update transaction is active; refusing to recover"
+        ) from exc
+
+
+def _recover_authenticated(config: ProvisionedConfig, *, apply: bool) -> dict:
     """Run authenticated recovery. Delegates all trust checks to the package.
 
     A compact transaction is recovered through the signed envelope, with the
@@ -547,6 +561,37 @@ def apply_staged_update(
     apply: bool = True,
     relaunch: bool = False,
 ) -> dict:
+    """Apply a staged update while holding the transaction lock.
+
+    A concurrent stage/apply/reconciliation owns the transaction: no files are
+    replaced and no outcome is written when the lock cannot be acquired.
+    """
+
+    from clipper.update_activate import TransactionBusy, transaction_lock
+
+    try:
+        with transaction_lock(config.transaction_root):
+            return _apply_staged_update_with_outcome(
+                config,
+                wait_pid=wait_pid,
+                wait_timeout=wait_timeout,
+                apply=apply,
+                relaunch=relaunch,
+            )
+    except TransactionBusy as exc:
+        raise EntryError(
+            "another update transaction is active; refusing to apply"
+        ) from exc
+
+
+def _apply_staged_update_with_outcome(
+    config: ProvisionedConfig,
+    *,
+    wait_pid: int = 0,
+    wait_timeout: float = 120.0,
+    apply: bool = True,
+    relaunch: bool = False,
+) -> dict:
     """Swap a verified staged tree into place, then restart the verified app.
 
     This is the actual install step behind "Restart and install". It is
@@ -762,38 +807,95 @@ def _apply_staged_update(
     return plan
 
 
+def _reconcile_pending(config: ProvisionedConfig) -> str:
+    """Resolve a pending transaction through the signed activation authority.
+
+    This is deliberately not the legacy backup-only ``recover`` path: the journal
+    is only a hint, and a missing/corrupt signed chain yields ``unresolved`` with
+    no mutation and no launch.
+    """
+
+    from clipper import update_activate
+
+    try:
+        status = update_activate.recover_interrupted_activation(
+            config.transaction_root,
+            install_dir=config.install_dir,
+            public_keys=config.public_keys,
+        )
+    except Exception as exc:  # noqa: BLE001 - uncertainty is a refusal
+        raise EntryError(f"pending update could not be reconciled: {exc}") from exc
+    if status == "unresolved" or update_activate.recovery_needed(
+        config.transaction_root
+    ):
+        raise EntryError(
+            "pending update could not be verified; the install was left unchanged"
+        )
+    return status
+
+
 def route(config: ProvisionedConfig, *, argv: list[str] | None = None) -> dict:
     """The decision the installed shortcut makes.
 
     Order:
-      1. healthy install -> launch
-      2. interrupted transaction, recovery enabled -> recover, then launch
-      3. recovery disabled -> do not touch anything, report and exit non-zero
+      1. reconcile any pending signed transaction (before/after swap);
+      2. healthy install -> launch;
+      3. recovery disabled / no journal -> do not touch anything, report non-zero.
+
+    A pending transaction is handled while holding the same cross-process lock as
+    stage/apply. If another process owns that lock, or the signed chain does not
+    verify, nothing is moved and nothing is launched.
     """
 
-    if _install_healthy(config):
-        code = launch(config, argv=argv)
-        return {"action": "launched", "exit": code}
+    from clipper.update_activate import TransactionBusy, transaction_lock
 
-    if not config.recovery_enabled:
-        raise EntryError(
-            "Clipper is missing or incomplete and recovery is disabled in this build."
-        )
+    pending = _journal_present(config)
+    lock_exists = (
+        config.transaction_root / "transaction.lock"
+    ).is_file()
 
-    if not _journal_present(config):
-        raise EntryError(
-            "Clipper is missing or incomplete and there is no interrupted update to recover."
-        )
-
-    result = recover(config, apply=True)
-    if not result.get("applied"):
-        raise EntryError("recovery did not apply; the install was left unchanged")
-
-    if not _install_healthy(config):
-        raise EntryError("recovery completed but the install is still incomplete")
+    status = "none"
+    if pending or lock_exists:
+        try:
+            with transaction_lock(config.transaction_root):
+                if _journal_present(config):
+                    if not config.recovery_enabled:
+                        raise EntryError(
+                            "an interrupted update is pending but recovery is disabled "
+                            "in this build."
+                        )
+                    status = _reconcile_pending(config)
+                if not _install_healthy(config):
+                    raise EntryError(
+                        "Clipper is missing or incomplete after reconciliation."
+                    )
+        except TransactionBusy as exc:
+            raise EntryError(
+                "another update transaction is active; nothing was launched"
+            ) from exc
+        action = "recovered_and_launched" if status != "none" else "launched"
+    else:
+        if _install_healthy(config):
+            action = "launched"
+        elif not config.recovery_enabled:
+            raise EntryError(
+                "Clipper is missing or incomplete and recovery is disabled in this build."
+            )
+        elif not pending:
+            raise EntryError(
+                "Clipper is missing or incomplete and there is no interrupted update "
+                "to recover."
+            )
+        else:  # pragma: no cover - pending implies the lock branch above
+            raise EntryError("an interrupted update is pending")
 
     code = launch(config, argv=argv)
-    return {"action": "recovered_and_launched", "exit": code, "verified_files": result.get("verified_files", 0)}
+    return {
+        "action": action,
+        "exit": code,
+        "recovery": status,
+        "status": "recovered" if action == "recovered_and_launched" else "launched",
+    }
 
 
 def main(argv: list[str] | None = None) -> int:

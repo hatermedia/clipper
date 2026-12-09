@@ -1,4 +1,4 @@
-﻿"""Tests for the frozen stable entry's routing logic.
+"""Tests for the frozen stable entry's routing logic.
 
 These exercise config provisioning, the launch-versus-recover decision, and the
 disabled-feature fallback. They do not launch a real Clipper build; the launch
@@ -176,30 +176,50 @@ def test_route_refuses_missing_install_without_a_journal(tmp_path: Path, pinned)
         launcher_entry.route(config)
 
 
+def _compact_chain(txn: Path, install: Path, backup: Path, secret: bytes, *, signer: bytes | None = None) -> None:
+    import hashlib
+
+    stage = _install(txn / "staged", "new")
+    base_manifest = update_manifest.build_manifest(backup, "0.9.8")
+    target_manifest = update_manifest.build_manifest(stage, "0.9.9")
+    base_bytes = update_manifest.canonical_manifest_bytes(base_manifest)
+    (txn / "ClipperManifest-0.9.8.json").write_bytes(base_bytes)
+    envelope = {
+        "schema": 1,
+        "kind": "clipper-update-payload",
+        "base_version": "0.9.8",
+        "target_version": "0.9.9",
+        "base_manifest_sha256": update_manifest.manifest_digest(base_manifest),
+        "target_manifest_sha256": update_manifest.manifest_digest(target_manifest),
+        "target_manifest": target_manifest,
+    }
+    envelope_bytes = update_manifest.canonical_manifest_bytes(envelope)
+    (txn / "ClipperPayload-0.9.9.json").write_bytes(envelope_bytes)
+    sums = (
+        f"{hashlib.sha256(envelope_bytes).hexdigest()}  ClipperPayload-0.9.9.json\n"
+        f"{hashlib.sha256(base_bytes).hexdigest()}  ClipperManifest-0.9.8.json\n"
+    ).encode()
+    (txn / "SHA256SUMS-0.9.9.txt").write_bytes(sums)
+    (txn / "SHA256SUMS-0.9.9.txt.sig").write_text(
+        signing.sign(signer if signer is not None else secret, sums).hex() + "\n",
+        encoding="ascii",
+    )
+    (txn / "activation.json").write_bytes(json.dumps({
+        "schema": 1, "version": "0.9.9", "base_version": "0.9.8",
+        "target_manifest_sha256": update_manifest.manifest_digest(target_manifest),
+        "install_dir": str(install),
+        "staging_dir": str(txn / "staged"), "backup_dir": str(backup),
+        "state": "swapped",
+    }).encode())
+
+
 def test_route_recovers_then_launches(tmp_path: Path, pinned, monkeypatch) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.parent.mkdir(parents=True)
     txn = tmp_path / "txn"
     txn.mkdir()
     backup = _install(txn / "backup-0.9.8", "good")
-
-    # Signed inputs so the real recovery verifies.
-    import hashlib
-
-    manifest = update_manifest.build_manifest(backup, "0.9.8")
-    mbytes = json.dumps(manifest, sort_keys=True).encode()
-    (txn / "ClipperManifest-0.9.8.json").write_bytes(mbytes)
-    sums = (f"{hashlib.sha256(mbytes).hexdigest()}  ClipperManifest-0.9.8.json\n").encode()
-    (txn / "SHA256SUMS-0.9.8.txt").write_bytes(sums)
-    (txn / "SHA256SUMS-0.9.8.txt.sig").write_text(
-        signing.sign(pinned[0], sums).hex() + "\n", encoding="ascii"
-    )
-    (txn / "activation.json").write_bytes(json.dumps({
-        "schema": 1, "version": "0.9.8", "base_version": "0.9.7",
-        "target_manifest_sha256": "0" * 64,
-        "install_dir": str(install), "staging_dir": str(txn / "staged"),
-        "backup_dir": str(backup), "state": "swapped",
-    }).encode())
+    _compact_chain(txn, install, backup, pinned[0])
 
     config = launcher_entry.load_config(
         _config(tmp_path / "launcher", install, txn, (pinned[1],), True)
@@ -207,40 +227,33 @@ def test_route_recovers_then_launches(tmp_path: Path, pinned, monkeypatch) -> No
     monkeypatch.setattr(launcher_entry, "launch", lambda c, argv=None: 0)
     result = launcher_entry.route(config)
     assert result["action"] == "recovered_and_launched"
+    assert result["recovery"] == "rolled_back"
     assert (install / "Clipper.exe").read_bytes() == b"good-EXE" * 10
+    # Second route is a plain healthy launch, and the journal is gone.
+    second = launcher_entry.route(config)
+    assert second["action"] == "launched"
+    assert not (txn / "activation.json").exists()
 
 
-def test_route_fails_closed_with_wrong_key(tmp_path: Path, pinned) -> None:
+def test_route_fails_closed_with_wrong_key(tmp_path: Path, pinned, monkeypatch) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.parent.mkdir(parents=True)
     txn = tmp_path / "txn"
     txn.mkdir()
     backup = _install(txn / "backup-0.9.8", "good")
-
-    import hashlib
-
-    manifest = update_manifest.build_manifest(backup, "0.9.8")
-    mbytes = json.dumps(manifest, sort_keys=True).encode()
-    (txn / "ClipperManifest-0.9.8.json").write_bytes(mbytes)
-    sums = (f"{hashlib.sha256(mbytes).hexdigest()}  ClipperManifest-0.9.8.json\n").encode()
-    (txn / "SHA256SUMS-0.9.8.txt").write_bytes(sums)
-    # Signed by a DIFFERENT key than the one pinned into the launcher.
-    (txn / "SHA256SUMS-0.9.8.txt.sig").write_text(
-        signing.sign(os.urandom(32), sums).hex() + "\n", encoding="ascii"
-    )
-    (txn / "activation.json").write_bytes(json.dumps({
-        "schema": 1, "version": "0.9.8", "base_version": "0.9.7",
-        "target_manifest_sha256": "0" * 64,
-        "install_dir": str(install), "staging_dir": str(txn / "staged"),
-        "backup_dir": str(backup), "state": "swapped",
-    }).encode())
+    _compact_chain(txn, install, backup, pinned[0], signer=os.urandom(32))
 
     config = launcher_entry.load_config(
         _config(tmp_path / "launcher", install, txn, (pinned[1],), True)
     )
-    with pytest.raises(update_recovery.RecoveryRefused):
+    launched: list = []
+    monkeypatch.setattr(
+        launcher_entry, "launch", lambda c, argv=None: launched.append(True) or 0
+    )
+    with pytest.raises(launcher_entry.EntryError):
         launcher_entry.route(config)
-    # Nothing was moved.
+    # Nothing was moved or launched.
+    assert launched == []
     assert not install.exists()
     assert backup.is_dir()
 

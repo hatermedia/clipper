@@ -319,6 +319,31 @@ def stage_for_runner(
     transaction_root: Path,
     install_root: Path | None = None,
 ) -> dict:
+    """Stage an update while holding the shared transaction lock.
+
+    If another process owns the transaction, staging is refused without writing
+    anything.
+    """
+
+    from . import update_activate
+
+    try:
+        with update_activate.transaction_lock(transaction_root):
+            return _stage_for_runner(
+                release, archive, transaction_root, install_root=install_root
+            )
+    except update_activate.TransactionBusy as exc:
+        raise CompactOfferError(
+            "another update transaction is active; refusing to stage"
+        ) from exc
+
+
+def _stage_for_runner(
+    release: update.ReleaseInfo,
+    archive: Path,
+    transaction_root: Path,
+    install_root: Path | None = None,
+) -> dict:
     """Stage the verified archive into a layout the runner can actually consume.
 
     Everything lands directly under ``transaction_root``:
