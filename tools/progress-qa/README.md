@@ -65,10 +65,13 @@ evidence. A missing visible window, missing dialog, or blank capture fails
 `visual_evidence_complete` and the run exits non-zero. There is no “behavior
 passed, visual skipped” green state.
 
-## Pins and placeholders
+## Pins
 
-Fill these before the QA push. Real values are already inline: candidate commit,
-QA ref, public key, repo. Placeholders must be replaced:
+Pinned for the verified private draft release `475931718` (`v0.9.11`, target
+`562ec69…`): candidate `857631400`, versioned sums `857631495`, signature
+`857631547`, plus the published 0.9.10 comparison files. Values are inline in
+the workflow; no repository variables are used. The accept job mirrors the
+installer pins in its `EXPECTED_*` env block.
 
 | Workflow constant | Meaning |
 | --- | --- |
@@ -89,9 +92,9 @@ variables are used; the same values must be mirrored in the accept job's
 
 ## Rollout
 
-1. Fill the placeholders above (fetch job + accept job).
-2. Commit on `qa/0.9.11-progress-acceptance` (local now; push only when the lead
-   authorizes the exact QA route).
+1. Pins above are filled for the verified draft release.
+2. Commit on `qa/0.9.11-progress-acceptance` (push only when the lead authorizes
+   the exact QA route).
 3. Push the exact branch. The workflow runs automatically; there is no manual
    dispatch path and no other trigger.
 4. Inspect the `clipper-progress-acceptance` artifact. Green means behavior
