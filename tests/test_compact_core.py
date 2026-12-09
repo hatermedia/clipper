@@ -707,6 +707,35 @@ def test_route_reconciles_after_swap_then_route_again_and_next_update(
 
 
 @requires_windows
+def test_route_refuses_a_tampered_chain_after_swap(signed, monkeypatch) -> None:
+    _stage(signed)
+    backup = signed["txn"] / "backup-9.9.9"
+    os.replace(signed["install"], backup)
+    os.replace(signed["txn"] / "staged", signed["install"])
+    journal = update_activate.ActivationJournal(
+        root=signed["txn"], version="9.9.9", base_version="9.9.8",
+        target_manifest_sha256=update_manifest.manifest_digest(signed["target_manifest"]),
+        install_dir=signed["install"], staging_dir=signed["txn"] / "staged",
+        backup_dir=backup, state=update_activate.STATE_VERIFIED,
+    )
+    update_activate._write_journal(journal)
+    (signed["txn"] / "SHA256SUMS-9.9.9.txt.sig").write_bytes(b"0" * 64)
+
+    launched: list = []
+    monkeypatch.setattr(
+        launcher_entry, "launch", lambda config, argv=None: launched.append(True) or 0
+    )
+    with pytest.raises(launcher_entry.EntryError):
+        launcher_entry.route(signed["config"])
+    assert launched == []
+    # The verified target stays live, the backup is retained, and the journal is
+    # left for a future trusted reconciliation.
+    assert (signed["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+    assert backup.is_dir()
+    assert (signed["txn"] / "activation.json").exists()
+
+
+@requires_windows
 def test_route_refuses_while_another_transaction_holds_the_lock(
     signed, monkeypatch, tmp_path
 ) -> None:
