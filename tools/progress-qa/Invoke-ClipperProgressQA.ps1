@@ -444,7 +444,7 @@ function Invoke-QaRun {
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline) {
         if ([ClipperQa.Native]::HasExited($launch.Handle)) { break }
-        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -Pid $runPid)) {
+        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -ProcessId $runPid)) {
             $key = [string]$snap.Hwnd
             if (-not $seen.ContainsKey($key)) {
                 $seen[$key] = $true
@@ -503,7 +503,7 @@ function Invoke-QaRun {
     }
     $timedOut = -not [ClipperQa.Native]::HasExited($launch.Handle)
     if ($timedOut) {
-        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -Pid $runPid)) {
+        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -ProcessId $runPid)) {
             $null = Close-QaDialog -Hwnd $snap.Hwnd
         }
         Start-Sleep -Milliseconds 400
@@ -567,7 +567,7 @@ function Wait-QaHelperRun {
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline) {
         if ($null -eq (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) { break }
-        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -Pid $runPid)) {
+        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -ProcessId $runPid)) {
             $key = [string]$snap.Hwnd
             if (-not $seen.ContainsKey($key)) {
                 $seen[$key] = $true
@@ -660,7 +660,7 @@ while ((Get-Date) -lt $deadline) {
     $deadline = (Get-Date).AddSeconds(12)
     $probeWindow = $null
     while ((Get-Date) -lt $deadline -and -not $probeWindow) {
-        foreach ($snap in @(Get-QaWindows -Desktop ([IntPtr]::Zero) -Pid $probeProcess.Id)) {
+        foreach ($snap in @(Get-QaWindows -Desktop ([IntPtr]::Zero) -ProcessId $probeProcess.Id)) {
             if ($snap.Title -eq 'Clipper QA Probe') {
                 $probeWindow = $snap
                 break

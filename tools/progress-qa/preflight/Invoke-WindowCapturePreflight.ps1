@@ -382,7 +382,7 @@ function Invoke-PreflightRoute {
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         if (& $hasExited) { break }
-        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -Pid $childPid)) {
+        foreach ($snap in @(Get-QaWindows -Desktop $Desktop -ProcessId $childPid)) {
             $key = [string]$snap.Hwnd
             if ($seen.ContainsKey($key)) { continue }
             $seen[$key] = $true
