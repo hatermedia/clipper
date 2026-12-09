@@ -182,6 +182,7 @@ from .update import (
     signature_enforced,
     verified_installer_digest,
     verify_pending_update,
+    version_is_newer,
 )
 
 ASSET_DIR = Path(__file__).resolve().parent / "assets"
@@ -348,26 +349,6 @@ class ExportWorker(QThread):
             self.failed.emit("Cancelled")
         except Exception as exc:
             self.failed.emit(str(exc))
-
-
-def _record_update_outcome(action: str, **fields: object) -> None:
-    """Single seam for the core-owned durable update outcome contract.
-
-    The update core owns schema, persistence, and migration; the desktop only
-    names what the user saw. The contract is not merged yet, so this is a
-    deliberate no-op: the GUI never writes update state itself.
-
-    Expected interface, once the core worker reports it: one GUI-thread-safe
-    callable (:func:`clipper.update.record_update_outcome` or a
-    ``compact_offer`` equivalent) accepting ``action`` plus scalar ``fields``.
-    It must never raise and must not touch the install tree. Actions used here
-    are ``offered``, ``staged``, ``handoff`` and ``fallback``; fields are
-    ``version`` plus ``download_bytes``, ``verified_files``, or ``reason``.
-    The core's runner-written ``read_apply_outcomes`` contract can replace this
-    seam later without changing any call site.
-    """
-
-    return
 
 
 class UpdateCheckWorker(QThread):
@@ -2956,6 +2937,22 @@ class MainWindow(QMainWindow):
         self._compact_archive: Path | None = None
         self._compact_summary: dict = {}
         self._compact_staged: dict = {}
+        # One recognized runner apply outcome may steer this launch once: a
+        # failed/refused result becomes an explicit full-installer offer for the
+        # same version, and a success clears that fallback. The ack keeps a
+        # relaunch from re-showing an old attempt.
+        self._compact_outcome_fallback_version = ""
+        self._compact_outcome_message = ""
+        self._compact_outcome_ack_value = ""
+        try:
+            self._compact_outcome_fallback_version = str(
+                self.qsettings.value("compact_outcome_fallback_version", "") or ""
+            )
+            self._compact_outcome_message = str(
+                self.qsettings.value("compact_outcome_fallback_message", "") or ""
+            )
+        except Exception:  # noqa: BLE001 - settings are best effort
+            pass
         self.update_check_worker: UpdateCheckWorker | None = None
         self.update_download_worker: UpdateDownloadWorker | None = None
         self.pending_verify_worker: PendingVerifyWorker | None = None
@@ -3018,6 +3015,7 @@ class MainWindow(QMainWindow):
             # Real sessions keep auto-updates, the pending-install resume, and
             # the watch/game pollers. Diagnostics never schedule an installer
             # and never start a poller that could discover or mutate a queue.
+            QTimer.singleShot(600, self._surface_compact_outcome)
             QTimer.singleShot(800, self._resume_pending_update)
             QTimer.singleShot(2500, lambda: self.check_updates(manual=False))
             self.game_timer.start(5000)
@@ -5139,6 +5137,19 @@ class MainWindow(QMainWindow):
         self._compact_staged = {}
         self._update_intent = "download" if release.has_installer else "view"
 
+        # A recognized failed/refused compact outcome for this exact release
+        # keeps the ordinary full-installer path explicit: no compact offer, no
+        # automatic download or install, and no silent retry.
+        fallback_version = str(
+            getattr(self, "_compact_outcome_fallback_version", "") or ""
+        )
+        if fallback_version:
+            if release.version == fallback_version:
+                self._show_compact_outcome_fallback(release)
+                return
+            if version_is_newer(release.version, fallback_version):
+                self._clear_compact_outcome_fallback()
+
         # The check worker built the compact offer off the GUI thread. Only an
         # eligible signed offer may claim a smaller download; every other case
         # keeps the ordinary full-installer prompt.
@@ -5156,11 +5167,6 @@ class MainWindow(QMainWindow):
                 f"{self.compact_offer.label()} \u00b7 you have {__version__}"
             )
             self.update_action.setText("Download update")
-            _record_update_outcome(
-                "offered",
-                version=release.version,
-                download_bytes=int(self.compact_offer.download_bytes),
-            )
         elif release.has_installer:
             self.update_label.setText(
                 f"Clipper {release.version} is available · you have {__version__}"
@@ -5369,11 +5375,6 @@ class MainWindow(QMainWindow):
         self.update_action.setEnabled(True)
         self.update_bar.show()
         self._update_intent = "compact_install"
-        _record_update_outcome(
-            "staged",
-            version=release.version,
-            verified_files=int(staged.get("verified_files") or 0),
-        )
 
     def _compact_failed(
         self, message: str, generation: int, version: str | None = None
@@ -5397,10 +5398,6 @@ class MainWindow(QMainWindow):
         self._compact_staged = {}
         self.compact_offer = None
         reason = str(message or "").strip() or "the smaller update is unavailable"
-        if release is not None:
-            _record_update_outcome(
-                "fallback", version=release.version, reason=reason
-            )
         if release is None or not release.has_installer:
             self._view_release_only = True
             self._update_intent = "view"
@@ -5517,6 +5514,222 @@ class MainWindow(QMainWindow):
         # must not re-hash the installer on the GUI thread or reset the retry
         # budget, so it is a pure UI action.
         self.update_bar.hide()
+
+    # ---------------------------------------------- compact apply outcomes
+    def _compact_outcome_ack(self) -> str:
+        """The outcome signature this install has already shown once."""
+
+        try:
+            settings = getattr(self, "qsettings", None)
+            if settings is not None:
+                return str(settings.value("compact_outcome_ack", "") or "")
+        except Exception:  # noqa: BLE001 - settings are best effort
+            pass
+        return str(getattr(self, "_compact_outcome_ack_value", "") or "")
+
+    def _ack_compact_outcome(self, signature: str) -> None:
+        """Remember one surfaced attempt without ever writing update state."""
+
+        self._compact_outcome_ack_value = signature
+        try:
+            settings = getattr(self, "qsettings", None)
+            if settings is not None:
+                settings.setValue("compact_outcome_ack", signature)
+        except Exception:  # noqa: BLE001 - settings are best effort
+            pass
+
+    def _set_compact_outcome_fallback(self, version: str, message: str) -> None:
+        """Persist an explicit full-installer route for one failed version."""
+
+        self._compact_outcome_fallback_version = version
+        self._compact_outcome_message = message
+        try:
+            settings = getattr(self, "qsettings", None)
+            if settings is not None:
+                settings.setValue("compact_outcome_fallback_version", version)
+                settings.setValue("compact_outcome_fallback_message", message)
+        except Exception:  # noqa: BLE001 - settings are best effort
+            pass
+
+    def _clear_compact_outcome_fallback(self) -> None:
+        self._compact_outcome_fallback_version = ""
+        self._compact_outcome_message = ""
+        try:
+            settings = getattr(self, "qsettings", None)
+            if settings is not None:
+                settings.setValue("compact_outcome_fallback_version", "")
+                settings.setValue("compact_outcome_fallback_message", "")
+        except Exception:  # noqa: BLE001 - settings are best effort
+            pass
+
+    def _recognize_compact_outcome(self, outcome: object) -> dict | None:
+        """Validate one runner-written outcome, or return ``None``.
+
+        The reader already filters foreign and corrupt files. This stricter
+        layer rejects incomplete or contradictory records so only a plain,
+        internally consistent result can steer the UI. Raw ``detail`` text is
+        deliberately not carried forward: it may contain an exception name or a
+        local path and must never be shown.
+        """
+
+        if not isinstance(outcome, dict):
+            return None
+        if outcome.get("schema") != getattr(compact_offer, "OUTCOME_SCHEMA", 1):
+            return None
+        if outcome.get("kind") != getattr(
+            compact_offer, "OUTCOME_KIND", "compact-apply-outcome"
+        ):
+            return None
+        version = str(outcome.get("version") or "").strip()
+        if not re.fullmatch(r"\d+(?:\.\d+){1,3}", version):
+            return None
+        status = str(outcome.get("status") or "").strip().lower()
+        if status not in {"applied", "failed", "refused"}:
+            return None
+        applied = outcome.get("applied")
+        if not isinstance(applied, bool):
+            return None
+        if applied != (status == "applied"):
+            return None
+        relaunched = outcome.get("relaunched")
+        if not isinstance(relaunched, bool):
+            return None
+        try:
+            recorded_at = float(outcome.get("recorded_at"))
+        except (TypeError, ValueError):
+            return None
+        if recorded_at <= 0:
+            return None
+        return {
+            "version": version,
+            "status": status,
+            "relaunched": relaunched,
+            "recorded_at": recorded_at,
+            "signature": f"{version}|{recorded_at:.6f}|{status}",
+        }
+
+    def _compact_outcome_fallback_text(self, version: str, status: str) -> str:
+        if status == "refused":
+            return (
+                f"The smaller update to Clipper {version} was refused during "
+                "installation."
+            )
+        return f"The smaller update to Clipper {version} could not be installed."
+
+    def _show_compact_outcome_fallback(self, release: ReleaseInfo) -> None:
+        """Offer the same release through the normal full-installer path.
+
+        This only paints an explicit prompt. It never downloads, launches, or
+        retries anything; the user must click, and that path still verifies the
+        signed checksums before an installer can run.
+        """
+
+        self.compact_offer = None
+        self._compact_archive = None
+        self._compact_summary = {}
+        self._compact_staged = {}
+        self._view_release_only = False
+        message = str(getattr(self, "_compact_outcome_message", "") or "")
+        if release.has_installer:
+            self._update_intent = "download"
+            self.update_label.setText(
+                f"Clipper {release.version} is available \u00b7 "
+                "the smaller update could not be installed"
+            )
+            self.update_action.setText("Download update")
+        else:
+            self._update_intent = "view"
+            self._view_release_only = True
+            self.update_label.setText(
+                f"Clipper {release.version} is available \u00b7 "
+                "the smaller update could not be installed and this release "
+                "has no installer"
+            )
+            self.update_action.setText("View release")
+        self.update_action.setToolTip(message)
+        self.update_action.setEnabled(True)
+        self.update_bar.show()
+
+    def _surface_compact_outcome(self) -> None:
+        """Read one durable runner outcome on a normal relaunch and route it once.
+
+        The runner records a per-release result after a detached apply. A
+        failed/refused attempt for a still-pending newer version becomes an
+        explicit full-installer prompt; a successful attempt clears any fallback.
+        Nothing is ever downloaded, installed, or retried from here, and one
+        attempt is acknowledged in settings so later launches stay quiet.
+        """
+
+        if self._diagnostic or self._update_shutdown or self._closing:
+            return
+        if self.update_installer is not None:
+            return
+        if self._update_intent in {"compact_install", "install"}:
+            return
+        if (
+            self.update_download_worker is not None
+            and self.update_download_worker.isRunning()
+        ):
+            return
+        generation = self._update_generation
+        try:
+            outcome = compact_offer.latest_apply_outcome()
+        except Exception:  # noqa: BLE001 - a bad outcome never blocks startup
+            return
+        if self._update_generation_guard(generation):
+            return
+        result = self._recognize_compact_outcome(outcome)
+        if result is None:
+            return
+        version = str(result["version"])
+        status = str(result["status"])
+        signature = str(result["signature"])
+        acknowledged = signature == self._compact_outcome_ack()
+        if status == "applied":
+            # The new tree is live or the attempt is not this install's target:
+            # never fall back to replacing it with the old full installer.
+            self._clear_compact_outcome_fallback()
+            if version != __version__:
+                self._ack_compact_outcome(signature)
+                return
+            if result["relaunched"]:
+                self._ack_compact_outcome(signature)
+                return
+            if acknowledged:
+                return
+            message = (
+                f"Clipper {version} is installed, but it could not restart "
+                "automatically. Start Clipper again."
+            )
+            self.status.setText(f"Update: {message}")
+            show_message(
+                self,
+                "Update installed",
+                message,
+                kind="info",
+            )
+            self._ack_compact_outcome(signature)
+            return
+        # failed/refused: only a still-pending newer release is actionable.
+        if not version_is_newer(version, __version__):
+            if getattr(self, "_compact_outcome_fallback_version", "") == version:
+                self._clear_compact_outcome_fallback()
+            self._ack_compact_outcome(signature)
+            return
+        message = self._compact_outcome_fallback_text(version, status)
+        self._set_compact_outcome_fallback(version, message)
+        release = self.update_release
+        if isinstance(release, ReleaseInfo):
+            if release.version == version:
+                self._show_compact_outcome_fallback(release)
+            elif version_is_newer(release.version, version):
+                # The failed release is already superseded on screen; do not
+                # carry a stale full-installer fallback into the newer offer.
+                self._clear_compact_outcome_fallback()
+        if acknowledged:
+            return
+        self.status.setText(f"Update: {message} The full installer is available.")
+        self._ack_compact_outcome(signature)
 
     def _resume_pending_update(self) -> None:
         """Start one background pass over a cached update, then offer it.
@@ -5869,7 +6082,6 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Update: {reason}")
             return
 
-        _record_update_outcome("handoff", version=release.version)
         self.update_label.setText(f"Installing Clipper {release.version}…")
         self.update_action.setEnabled(False)
         self._update_shutdown = True

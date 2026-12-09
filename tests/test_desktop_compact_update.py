@@ -8,6 +8,7 @@ the test observes exactly what the GUI would receive over the queued signals.
 from __future__ import annotations
 
 import inspect
+import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -51,6 +52,46 @@ def _offer(*, version: str = "9.9.9", size: int = 28_000_000) -> compact_offer.C
     )
 
 
+class _Settings:
+    def __init__(self) -> None:
+        self.values: dict[str, object] = {}
+
+    def value(self, key: str, default: object = None) -> object:
+        return self.values.get(key, default)
+
+    def setValue(self, key: str, value: object) -> None:
+        self.values[key] = value
+
+
+def _outcome(
+    version: str,
+    status: str = "failed",
+    *,
+    applied: bool | None = None,
+    relaunched: bool = False,
+    recorded_at: float = 100.0,
+    **extra: object,
+) -> dict:
+    if applied is None:
+        applied = status == "applied"
+    value = {
+        "schema": 1,
+        "kind": "compact-apply-outcome",
+        "version": version,
+        "base_version": "9.9.8",
+        "status": status,
+        "applied": applied,
+        "relaunched": relaunched,
+        "verified_files": 3,
+        "detail": "OSError: C:\\Users\\secret\\Clipper\\payload.zip",
+        "install_dir": "C:\\Users\\secret\\Clipper",
+        "transaction_root": "C:\\Users\\secret\\ClipperData",
+        "recorded_at": recorded_at,
+    }
+    value.update(extra)
+    return value
+
+
 def _window(monkeypatch, *, release=None, generation: int = 0):
     calls: list[tuple] = []
     state: dict = {"label": "", "action": "", "tooltip": ""}
@@ -72,6 +113,10 @@ def _window(monkeypatch, *, release=None, generation: int = 0):
         _compact_archive=None,
         _compact_summary={},
         _compact_staged={},
+        _compact_outcome_fallback_version="",
+        _compact_outcome_message="",
+        _compact_outcome_ack_value="",
+        qsettings=_Settings(),
         queue_worker=None,
         pending_verify_worker=None,
         update_check_worker=None,
@@ -99,6 +144,15 @@ def _window(monkeypatch, *, release=None, generation: int = 0):
         "_compact_ready",
         "_compact_failed",
         "_compact_status",
+        "_compact_outcome_ack",
+        "_ack_compact_outcome",
+        "_set_compact_outcome_fallback",
+        "_clear_compact_outcome_fallback",
+        "_recognize_compact_outcome",
+        "_compact_outcome_fallback_text",
+        "_show_compact_outcome_fallback",
+        "_surface_compact_outcome",
+        "_update_action_clicked",
         "_download_ready",
         "_download_failed",
         "_download_progress",
@@ -476,6 +530,320 @@ def test_compact_install_without_a_verified_stage_never_starts_the_runner(
     assert started == []
     assert fake._update_shutdown is False
     assert state["action"] == "Download update"
+
+
+# --------------------------------------------------------------------------- #
+# Durable runner apply outcomes
+# --------------------------------------------------------------------------- #
+def test_failed_exact_version_outcome_routes_same_release_to_full_installer(
+    monkeypatch,
+) -> None:
+    release = _release("99.0.0")
+    fake, calls, state = _window(monkeypatch)
+    outcome = _outcome("99.0.0", "failed", recorded_at=111.0)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop,
+        "open_release_page",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("a failed outcome must not open a page by itself")
+        ),
+    )
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == "99.0.0"
+    assert fake.qsettings.value("compact_outcome_fallback_version") == "99.0.0"
+    assert fake.update_installer is None
+    assert fake.update_download_worker is None
+    statuses = [item[1] for item in calls if item[0] == "status"]
+    assert statuses and "could not be installed" in statuses[-1]
+    assert "secret" not in statuses[-1].lower()
+
+    # The normal check then offers the same release, but only through the full
+    # installer path. The compact payload is eligible and still ignored.
+    MainWindow._update_found(fake, release, _offer(version="99.0.0"), 0)
+
+    assert fake._update_intent == "download"
+    assert fake.compact_offer is None
+    assert state["action"] == "Download update"
+    assert "smaller update could not be installed" in state["label"]
+    assert "secret" not in state["tooltip"].lower()
+    assert "C:\\" not in state["tooltip"]
+    assert fake.update_installer is None
+    assert fake.update_download_worker is None
+
+    clicked: list[tuple[str, str]] = []
+    fake._download_update = lambda target: clicked.append(("full", target.version))
+    fake._download_compact = lambda target: clicked.append(("compact", target.version))
+    MainWindow._update_action_clicked(fake)
+    assert clicked == [("full", "99.0.0")]
+
+
+def test_surface_reads_the_real_core_outcome_reader(tmp_path, monkeypatch) -> None:
+    folder = tmp_path / "outcomes"
+    folder.mkdir()
+    (folder / "apply-99.0.0.json").write_text(
+        json.dumps(_outcome("99.0.0", "failed", recorded_at=123.0)),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer.update, "_default_state_root", lambda: tmp_path
+    )
+    fake, calls, state = _window(monkeypatch)
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == "99.0.0"
+    assert any(
+        item[0] == "status" and "could not be installed" in item[1] for item in calls
+    )
+
+
+def test_failed_outcome_with_release_already_selected_shows_full_prompt(
+    monkeypatch,
+) -> None:
+    release = _release("99.0.0")
+    fake, calls, state = _window(monkeypatch, release=release)
+    fake._update_intent = "download"
+    outcome = _outcome("99.0.0", "refused", recorded_at=112.0)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._update_intent == "download"
+    assert fake.compact_offer is None
+    assert state["action"] == "Download update"
+    assert "refused during installation" in state["tooltip"]
+    assert any(item[0] == "show_bar" for item in calls)
+    assert fake.update_download_worker is None
+
+
+def test_failed_outcome_surfaces_once_per_version_attempt(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    outcome = _outcome("99.0.0", "failed", recorded_at=111.0)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    MainWindow._surface_compact_outcome(fake)
+    first = [item for item in calls if item[0] == "status"]
+    assert first
+
+    MainWindow._surface_compact_outcome(fake)
+    assert [item for item in calls if item[0] == "status"] == first
+
+    # A later attempt for the same version has a new recorded_at, so it is a new
+    # recognized result and may surface once again.
+    newer_attempt = _outcome("99.0.0", "failed", recorded_at=222.0)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "latest_apply_outcome",
+        lambda *args, **kwargs: newer_attempt,
+    )
+    MainWindow._surface_compact_outcome(fake)
+    assert len([item for item in calls if item[0] == "status"]) == 2
+
+
+def test_stale_outcome_never_blocks_a_newer_compact_offer(monkeypatch) -> None:
+    release = _release("99.0.0")
+    fake, calls, state = _window(monkeypatch)
+    stale = _outcome("0.0.1", "failed", recorded_at=50.0)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: stale
+    )
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert not [item for item in calls if item[0] == "status"]
+
+    MainWindow._update_found(fake, release, _offer(version="99.0.0"), 0)
+
+    assert fake._update_intent == "compact_download"
+    assert fake.compact_offer is not None
+    assert "smaller update" in state["label"]
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        _outcome("99.0.0", "failed", applied=True),
+        _outcome("99.0.0", "applied", applied=False),
+        _outcome("not-a-version", "failed"),
+        {**_outcome("99.0.0", "failed"), "schema": 2},
+        {**_outcome("99.0.0", "failed"), "kind": "foreign"},
+        {**_outcome("99.0.0", "failed"), "recorded_at": 0},
+        {**_outcome("99.0.0", "failed"), "status": "maybe"},
+        {**_outcome("99.0.0", "failed"), "relaunched": 1},
+        {**_outcome("99.0.0", "failed"), "applied": 0},
+    ],
+)
+def test_invalid_outcome_never_routes(monkeypatch, outcome) -> None:
+    release = _release("99.0.0")
+    fake, calls, state = _window(monkeypatch)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert not [item for item in calls if item[0] == "status"]
+
+    MainWindow._update_found(fake, release, _offer(version="99.0.0"), 0)
+
+    assert fake._update_intent == "compact_download"
+    assert fake.compact_offer is not None
+
+
+def test_stale_failed_outcome_clears_a_persisted_fallback(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    fake._compact_outcome_fallback_version = "0.0.1"
+    fake._compact_outcome_message = "old failure"
+    fake.qsettings.setValue("compact_outcome_fallback_version", "0.0.1")
+    stale = _outcome("0.0.1", "failed", recorded_at=60.0)
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: stale
+    )
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert fake._compact_outcome_message == ""
+    assert fake.qsettings.value("compact_outcome_fallback_version") == ""
+    assert not [item for item in calls if item[0] == "status"]
+
+
+def test_newer_release_clears_a_failed_fallback_and_offers_compact(
+    monkeypatch,
+) -> None:
+    release = _release("99.0.0")
+    fake, calls, state = _window(monkeypatch)
+    fake._compact_outcome_fallback_version = "9.0.0"
+    fake._compact_outcome_message = "old failure"
+    fake.qsettings.setValue("compact_outcome_fallback_version", "9.0.0")
+
+    MainWindow._update_found(fake, release, _offer(version="99.0.0"), 0)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert fake.qsettings.value("compact_outcome_fallback_version") == ""
+    assert fake._update_intent == "compact_download"
+    assert "smaller update" in state["label"]
+
+
+def test_successful_outcome_clears_fallback_and_keeps_normal_offer(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch)
+    fake._compact_outcome_fallback_version = "99.0.0"
+    fake._compact_outcome_message = "old compact failure"
+    fake._update_intent = "download"
+    success = _outcome(
+        desktop.__version__,
+        "applied",
+        applied=True,
+        relaunched=True,
+        recorded_at=300.0,
+    )
+    messages: list[tuple] = []
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: success
+    )
+    monkeypatch.setattr(
+        desktop, "show_message", lambda *args, **kwargs: messages.append((args, kwargs))
+    )
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert fake._compact_outcome_message == ""
+    assert fake.qsettings.value("compact_outcome_fallback_version") == ""
+    assert messages == []
+
+    release = _release("99.0.0")
+    MainWindow._update_found(fake, release, _offer(version="99.0.0"), 0)
+    assert fake._update_intent == "compact_download"
+    assert "smaller update" in state["label"]
+
+
+def test_acknowledged_success_still_clears_a_persisted_fallback(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch)
+    success = _outcome(
+        desktop.__version__,
+        "applied",
+        applied=True,
+        relaunched=True,
+        recorded_at=301.0,
+    )
+    fake._compact_outcome_fallback_version = "99.0.0"
+    fake._compact_outcome_message = "old compact failure"
+    fake._ack_compact_outcome(f"{desktop.__version__}|301.000000|applied")
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: success
+    )
+    MainWindow._surface_compact_outcome(fake)
+
+    assert fake._compact_outcome_fallback_version == ""
+    assert fake.qsettings.value("compact_outcome_fallback_version") == ""
+
+
+def test_applied_without_relaunch_surfaces_once_and_never_falls_back(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch)
+    messages: list[tuple] = []
+    outcome = _outcome(
+        desktop.__version__,
+        "applied",
+        applied=True,
+        relaunched=False,
+        recorded_at=400.0,
+    )
+
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop, "show_message", lambda *args, **kwargs: messages.append((args, kwargs))
+    )
+
+    MainWindow._surface_compact_outcome(fake)
+    assert len(messages) == 1
+    rendered = " ".join(str(part) for part in messages[0])
+    assert "could not restart automatically" in rendered
+    assert "secret" not in rendered.lower()
+    assert fake._compact_outcome_fallback_version == ""
+    assert fake.update_download_worker is None
+
+    MainWindow._surface_compact_outcome(fake)
+    assert len(messages) == 1
+
+
+def test_outcome_fallback_never_bypasses_the_signed_full_installer() -> None:
+    fallback = inspect.getsource(MainWindow._show_compact_outcome_fallback)
+    surface = inspect.getsource(MainWindow._surface_compact_outcome)
+    assert "download_installer" not in fallback
+    assert "launch_installer" not in fallback
+    assert "verified_installer_digest" not in fallback
+    assert "_download_update(" not in surface
+    assert "_download_compact(" not in surface
+    assert "_install_compact(" not in surface
+    assert "launch_installer" not in surface
+    assert "UpdateDownloadWorker" in inspect.getsource(MainWindow._download_update)
+    assert "download_installer" in inspect.getsource(desktop.UpdateDownloadWorker.run)
+    source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
+    assert "QTimer.singleShot(600, self._surface_compact_outcome)" in source
 
 
 # --------------------------------------------------------------------------- #
