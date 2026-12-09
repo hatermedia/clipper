@@ -559,42 +559,84 @@ def _release_from_payload(payload: dict[str, Any]) -> ReleaseInfo:
         (item for item in assets if _PAYLOAD_ENVELOPE_NAME_RE.fullmatch(str(item.get("name", "")))),
         None,
     )
-    base_manifest_asset = next(
-        (
-            item
-            for item in assets
-            if _BASE_MANIFEST_NAME_RE.fullmatch(str(item.get("name", "")))
-        ),
-        None,
-    )
+    base_manifest_assets = [
+        item
+        for item in assets
+        if _BASE_MANIFEST_NAME_RE.fullmatch(str(item.get("name", "")))
+    ]
 
     payload_name = payload_url = envelope_name = envelope_url = None
     base_manifest_name = base_manifest_url = None
     payload_size = 0
     base_version = None
-    if payload_asset and envelope_asset and base_manifest_asset:
-        payload_name, payload_url, payload_size = _asset(
-            payload_asset, _PAYLOAD_NAME_RE, "payload"
-        )
-        envelope_name, envelope_url, _ = _asset(
-            envelope_asset, _PAYLOAD_ENVELOPE_NAME_RE, "payload envelope"
-        )
-        base_manifest_name, base_manifest_url, _ = _asset(
-            base_manifest_asset, _BASE_MANIFEST_NAME_RE, "base manifest"
-        )
-        payload_version = _PAYLOAD_NAME_RE.fullmatch(payload_name or "").group(1)  # type: ignore[union-attr]
-        base_version = _BASE_MANIFEST_NAME_RE.fullmatch(  # type: ignore[union-attr]
-            base_manifest_name or ""
-        ).group(1)
-        # The payload must be built for exactly this release, and the base manifest
-        # must describe a *different, older* version. Anything else is not a pair
-        # this updater can reason about.
-        if parse_version(payload_version) != parse_version(version):
-            raise UpdateError(
-                "The compact payload is not built for this release version."
+
+    def _compact_fields() -> dict[str, Any] | None:
+        """Return a complete compact trio, or ``None`` to fall back.
+
+        Malformed or ambiguous compact metadata must not hide the full
+        installer, so every failure here is a fallback rather than an error.
+        The base must be exactly one asset that is strictly older; a manifest
+        for the target version itself (or any newer one) is not a base.
+        """
+
+        if payload_asset is None or envelope_asset is None:
+            return None
+        try:
+            payload_name_value, payload_url_value, size = _asset(
+                payload_asset, _PAYLOAD_NAME_RE, "payload"
             )
-        if parse_version(base_version) >= parse_version(version):
-            raise UpdateError("The compact payload names a base that is not older.")
+            envelope_name_value, envelope_url_value, _ = _asset(
+                envelope_asset, _PAYLOAD_ENVELOPE_NAME_RE, "payload envelope"
+            )
+            payload_version = _PAYLOAD_NAME_RE.fullmatch(  # type: ignore[union-attr]
+                payload_name_value or ""
+            ).group(1)
+            envelope_version = _PAYLOAD_ENVELOPE_NAME_RE.fullmatch(  # type: ignore[union-attr]
+                envelope_name_value or ""
+            ).group(1)
+            if parse_version(payload_version) != parse_version(version):
+                return None
+            if parse_version(envelope_version) != parse_version(version):
+                return None
+
+            candidates: list[tuple[str, str, str]] = []
+            for item in base_manifest_assets:
+                name, url, _ = _asset(
+                    item, _BASE_MANIFEST_NAME_RE, "base manifest"
+                )
+                candidate_version = _BASE_MANIFEST_NAME_RE.fullmatch(  # type: ignore[union-attr]
+                    name or ""
+                ).group(1)
+                if parse_version(candidate_version) < parse_version(version):
+                    candidates.append((candidate_version, name, url))
+            # Exactly one strictly older base; extras, target-own manifests and
+            # competing old versions are all ambiguous and fall back.
+            if len(candidates) != 1:
+                return None
+            base_version_value, base_name_value, base_url_value = candidates[0]
+            return {
+                "payload_name": payload_name_value,
+                "payload_url": payload_url_value,
+                "payload_size": size,
+                "envelope_name": envelope_name_value,
+                "envelope_url": envelope_url_value,
+                "base_name": base_name_value,
+                "base_url": base_url_value,
+                "base_version": base_version_value,
+            }
+        except (UpdateError, ValueError, AttributeError):
+            return None
+
+    compact = _compact_fields()
+    if compact is not None:
+        payload_name = compact["payload_name"]
+        payload_url = compact["payload_url"]
+        payload_size = compact["payload_size"]
+        envelope_name = compact["envelope_name"]
+        envelope_url = compact["envelope_url"]
+        base_manifest_name = compact["base_name"]
+        base_manifest_url = compact["base_url"]
+        base_version = compact["base_version"]
 
     return ReleaseInfo(
         version=tag.lstrip("vV"),
@@ -1631,9 +1673,15 @@ def plan_compact_update(
     if embedded_digest != envelope.get("target_manifest_sha256"):
         return CompactPlan(False, "envelope_target_digest_mismatch")
 
-    plan = diff_manifests(base_manifest, embedded)
-    verification = verify_base(root, base_manifest, allow_extra=True,
-                               target_paths=plan.deliverables)
+    try:
+        plan = diff_manifests(base_manifest, embedded)
+        verification = verify_base(
+            root, base_manifest, allow_extra=True, target_paths=plan.deliverables
+        )
+    except (ManifestError, OSError):
+        # A linked, unreadable or otherwise unmanageable local tree can never be
+        # a compact base; the caller falls back to the full installer.
+        return CompactPlan(False, "base_unreadable")
     if not verification.ok:
         reason = (
             "base_missing" if verification.missing

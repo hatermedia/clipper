@@ -392,27 +392,85 @@ def _rescue_version(config: ProvisionedConfig) -> str:
     return ""
 
 
+_SYNCHRONIZE = 0x00100000
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_TIMEOUT = 0x00000102
+_ERROR_INVALID_PARAMETER = 87
+
+
+def _open_process_handle(pid: int):
+    """Open a non-destructive Windows process handle, or return ``None``.
+
+    ``os.kill(pid, 0)`` is NOT a liveness probe on Windows: it maps to
+    ``TerminateProcess`` and kills the target. Every Windows liveness/exit check
+    here uses ``OpenProcess`` plus ``WaitForSingleObject`` instead.
+    """
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(
+        _SYNCHRONIZE | _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+    )
+    if not handle:
+        return None, ctypes.get_last_error()
+    return handle, 0
+
+
+def _close_process_handle(handle) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.CloseHandle(handle)
+
+
+def _wait_windows_handle(handle, timeout_ms: int) -> int:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    return int(kernel32.WaitForSingleObject(handle, int(timeout_ms)))
+
+
 def _pid_alive(pid: int) -> bool:
     """True only when *pid* names a live process. Never signals it.
 
-    ``os.kill(pid, 0)`` is the portable liveness probe, but Windows reports two
-    very different failures through it:
-
-    * a missing process raises ``OSError`` (``ERROR_INVALID_PARAMETER``);
-    * a live process this process may not open raises ``PermissionError``.
-
-    ``PermissionError`` subclasses ``OSError``, so the "alive but not ours" case
-    must be caught FIRST. Otherwise an access-denied running app is misread as
-    exited and the install gets replaced underneath it, which is exactly the
-    failure this wait exists to prevent.
+    On Windows this opens a ``SYNCHRONIZE`` handle and asks whether it is
+    signalled (exited). Access denied is treated as alive: if the process cannot
+    be observed, there is no safe proof that it exited. The handle is always
+    closed.
     """
 
     if pid <= 0:
         return False
+    if os.name == "nt":
+        handle, error = _open_process_handle(pid)
+        if handle is None:
+            # Invalid parameter means no such process. Access denied (or any
+            # other failure) means we cannot prove it exited.
+            return error != _ERROR_INVALID_PARAMETER
+        try:
+            result = _wait_windows_handle(handle, 0)
+        finally:
+            _close_process_handle(handle)
+        if result == _WAIT_OBJECT_0:
+            return False
+        # WAIT_TIMEOUT = alive; WAIT_FAILED = cannot prove exit, so alive.
+        return True
+
+    # POSIX: signal 0 is a genuine, non-destructive existence probe.
     try:
         os.kill(pid, 0)
     except PermissionError:
-        # Alive, just not something we are allowed to open or signal.
         return True
     except OSError:
         return False
@@ -420,13 +478,38 @@ def _pid_alive(pid: int) -> bool:
 
 
 def _wait_for_exit(pid: int, timeout: float) -> bool:
-    """Return True when *pid* is gone, False on timeout. Never signals it."""
+    """Return True when *pid* is gone, False on timeout or an unsafe wait.
+
+    A Windows handle is opened once and held for the whole wait, so the observed
+    process object cannot be recycled into a different process mid-wait. An
+    access-denied or failed handle is never reported as a safe exit.
+    """
 
     import time
 
     if pid <= 0:
         return True
-    deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        handle, error = _open_process_handle(pid)
+        if handle is None:
+            return error == _ERROR_INVALID_PARAMETER
+        try:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while True:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                result = _wait_windows_handle(handle, min(remaining, 0xFFFFFFFE))
+                if result == _WAIT_OBJECT_0:
+                    return True
+                if result == _WAIT_TIMEOUT:
+                    if time.monotonic() >= deadline:
+                        return False
+                    continue
+                # WAIT_FAILED or an unexpected result: never claim exit.
+                return False
+        finally:
+            _close_process_handle(handle)
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
     while time.monotonic() < deadline:
         if not _pid_alive(pid):
             return True

@@ -272,6 +272,28 @@ def test_backup_with_wrong_bytes_is_refused(tmp_path: Path, keypair) -> None:
     assert not s["install"].exists()
 
 
+def test_reparse_backup_root_is_refused(tmp_path: Path, keypair, monkeypatch) -> None:
+    s = _scenario(tmp_path, keypair)
+    original = recovery._is_reparse
+
+    def linked(path):
+        try:
+            if Path(path).resolve() == s["backup"].resolve():
+                return True
+        except OSError:
+            pass
+        return original(path)
+
+    monkeypatch.setattr(recovery, "_is_reparse", linked)
+    with pytest.raises(recovery.RecoveryRefused):
+        recovery.recover(
+            install_dir=s["install"], transaction_root=s["txn"],
+            inputs=s["inputs"], public_keys=s["keys"], apply=True,
+        )
+    assert not s["install"].exists()
+    assert s["backup"].is_dir()
+
+
 # --------------------------------------------------------------------------- #
 # Path and root discipline
 # --------------------------------------------------------------------------- #

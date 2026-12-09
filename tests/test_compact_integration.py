@@ -168,6 +168,7 @@ def signed_release(tmp_path, keypair, monkeypatch):
             "install_dir": str(install),
             "transaction_root": str(txn),
             "exe_name": "Clipper.exe",
+            "recovery_enabled": True,
         }),
         encoding="utf-8",
     )

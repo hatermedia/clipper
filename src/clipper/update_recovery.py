@@ -423,6 +423,8 @@ def verify_backup_matches_manifest(
     backup_dir = Path(backup_dir)
     if not backup_dir.is_dir():
         raise RecoveryRefused("backup directory does not exist")
+    if _is_reparse(backup_dir):
+        raise RecoveryRefused("backup root is a reparse point")
 
     expected = {entry["path"]: entry for entry in manifest["files"]}
     seen: set[str] = set()

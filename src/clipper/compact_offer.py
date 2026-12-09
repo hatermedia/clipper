@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -93,6 +94,34 @@ def _nearest_existing(path: Path) -> Path:
     return current
 
 
+def _is_reparse(path: Path) -> bool:
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _nested(a: Path, b: Path) -> bool:
+    try:
+        left = Path(a).resolve()
+        right = Path(b).resolve()
+    except OSError:
+        return True
+    try:
+        left.relative_to(right)
+        return True
+    except ValueError:
+        pass
+    try:
+        right.relative_to(left)
+        return True
+    except ValueError:
+        return False
+
+
 def _same_volume(a: Path, b: Path) -> bool:
     try:
         return os.stat(_nearest_existing(a)).st_dev == os.stat(
@@ -112,9 +141,10 @@ def _free_bytes(path: Path) -> int:
 def _provisioned_runner(install_root: Path) -> dict | None:
     """Return the runner, config, and exact roots the installer provisioned.
 
-    A runner without a config, a config for a different install, or a relative
-    path is not a stable hand-off target. Returning ``None`` makes the caller use
-    the full installer instead.
+    A runner without a config, a config for a different install, a disabled
+    recovery switch, no pinned trust key, or linked/nested roots is not a stable
+    hand-off target. Returning ``None`` makes the caller use the full installer
+    instead.
     """
 
     root = Path(install_root)
@@ -122,7 +152,7 @@ def _provisioned_runner(install_root: Path) -> dict | None:
     if exe is None:
         return None
     config = exe.parent / "launcher.json"
-    if not config.is_file():
+    if not config.is_file() or _is_reparse(config) or _is_reparse(exe):
         return None
     try:
         raw = json.loads(config.read_text(encoding="utf-8-sig"))
@@ -143,6 +173,27 @@ def _provisioned_runner(install_root: Path) -> dict | None:
             return None
     except OSError:
         return None
+    if _is_reparse(install) or _is_reparse(transaction):
+        return None
+    if _nested(install, transaction):
+        return None
+    # The stable runner may only apply a compact update when its provisioned
+    # switch is on and this build has a pinned release key. Without either there
+    # is no safe rollback authority, so the compact route stays closed.
+    if not update.signature_enforced():
+        return None
+    if raw.get("recovery_enabled") is not True:
+        return None
+    configured_keys = raw.get("public_keys") or []
+    if not isinstance(configured_keys, list):
+        return None
+    if configured_keys:
+        normalised = tuple(
+            str(key).strip().lower() for key in configured_keys if str(key).strip()
+        )
+        pinned = tuple(key.lower() for key in update.UPDATE_PUBLIC_KEYS)
+        if not normalised or normalised != pinned:
+            return None
     return {
         "runner": exe,
         "config": config,

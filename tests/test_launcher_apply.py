@@ -19,6 +19,11 @@ import pytest
 from clipper import launcher_entry, signing, update_manifest
 
 
+requires_windows = pytest.mark.skipif(
+    os.name != "nt", reason="activation is Windows-only by design"
+)
+
+
 @pytest.fixture()
 def pinned(monkeypatch):
     secret = os.urandom(32)
@@ -222,42 +227,87 @@ def test_apply_refuses_when_the_signed_base_manifest_is_missing(tmp_path, pinned
 # --------------------------------------------------------------------------- #
 # Wait semantics
 # --------------------------------------------------------------------------- #
-def test_pid_alive_treats_access_denied_as_alive(monkeypatch) -> None:
-    """A live process we may not open must never be reported as exited.
+def test_pid_alive_treats_access_denied_as_no_safe_exit(monkeypatch) -> None:
+    """A process we cannot open must never be reported as exited.
 
-    ``PermissionError`` subclasses ``OSError``, so a broad OSError check would
-    misread an access-denied running app as gone and replace the install under
-    it. This pins the branch order that prevents that.
+    On Windows ``os.kill(pid, 0)`` would terminate it, so liveness is a
+    non-destructive handle query. Access denied means "cannot prove exit".
     """
 
-    def denied(pid: int, sig: int) -> None:
-        raise PermissionError(13, "Access is denied")
-
-    monkeypatch.setattr(launcher_entry.os, "kill", denied)
+    if os.name != "nt":
+        pytest.skip("Windows process handles only")
+    monkeypatch.setattr(
+        launcher_entry, "_open_process_handle", lambda pid: (None, 5)
+    )
     assert launcher_entry._pid_alive(4242) is True
     # And _wait_for_exit must therefore time out rather than report "gone".
     assert launcher_entry._wait_for_exit(4242, 0.2) is False
 
 
 def test_pid_alive_treats_a_missing_process_as_exited(monkeypatch) -> None:
-    def missing(pid: int, sig: int) -> None:
-        raise OSError(22, "The parameter is incorrect")
+    if os.name != "nt":
+        pytest.skip("Windows process handles only")
 
-    monkeypatch.setattr(launcher_entry.os, "kill", missing)
+    def missing(pid: int):
+        return None, 87  # ERROR_INVALID_PARAMETER
+
+    monkeypatch.setattr(launcher_entry, "_open_process_handle", missing)
     assert launcher_entry._pid_alive(4242) is False
     assert launcher_entry._wait_for_exit(4242, 5.0) is True
+
+
+@requires_windows
+def test_windows_liveness_probe_never_terminates_a_real_process() -> None:
+    """Bounded real subprocess regression for the non-destructive probe."""
+
+    import subprocess
+    import sys
+
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert proc.poll() is None
+        assert launcher_entry._pid_alive(proc.pid) is True
+        # A timeout must not report exit, and must not kill the child.
+        assert launcher_entry._wait_for_exit(proc.pid, 0.2) is False
+        assert proc.poll() is None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    assert launcher_entry._wait_for_exit(proc.pid, 2.0) is True
 
 
 def test_wait_for_exit_returns_when_the_process_exits(monkeypatch) -> None:
     """A process observed gone during the wait is reported exited."""
 
     calls = {"n": 0}
+    if os.name == "nt":
+        monkeypatch.setattr(
+            launcher_entry, "_open_process_handle", lambda pid: (123, 0)
+        )
+        monkeypatch.setattr(
+            launcher_entry, "_close_process_handle", lambda handle: None
+        )
 
-    def alive(pid: int) -> bool:
-        calls["n"] += 1
-        return calls["n"] < 2
+        def wait(handle, timeout_ms: int) -> int:
+            calls["n"] += 1
+            return 0x102 if calls["n"] < 2 else 0x00000000
 
-    monkeypatch.setattr(launcher_entry, "_pid_alive", alive)
+        monkeypatch.setattr(launcher_entry, "_wait_windows_handle", wait)
+    else:
+
+        def alive(pid: int) -> bool:
+            calls["n"] += 1
+            return calls["n"] < 2
+
+        monkeypatch.setattr(launcher_entry, "_pid_alive", alive)
     assert launcher_entry._wait_for_exit(4242, 5.0) is True
     assert calls["n"] == 2
     # A zero PID means "no app to wait for" and is never polled.

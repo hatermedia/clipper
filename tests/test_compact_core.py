@@ -343,6 +343,50 @@ def test_wrong_or_nonstandard_roots_fall_back_to_full_installer(signed, tmp_path
     ) is None
 
 
+def test_runner_gate_requires_recovery_trust_and_separate_roots(signed, monkeypatch) -> None:
+    config_path = signed["runner"].parent / "launcher.json"
+
+    def write(**overrides) -> None:
+        raw = {
+            "schema": 1,
+            "install_dir": str(signed["install"]),
+            "transaction_root": str(signed["txn"]),
+            "exe_name": "Clipper.exe",
+            "recovery_enabled": True,
+        }
+        raw.update(overrides)
+        config_path.write_text(json.dumps(raw), encoding="utf-8")
+
+    write(recovery_enabled=False)
+    assert compact_offer.build_offer(
+        signed["release"], install_root=signed["install"],
+        transaction_root=signed["txn"],
+    ) is None
+    with pytest.raises(compact_offer.CompactOfferError):
+        _stage(signed)
+
+    write(public_keys=["00" * 32])
+    with pytest.raises(compact_offer.CompactOfferError):
+        _stage(signed)
+
+    # A transaction root nested inside the install is not a stable hand-off.
+    nested = signed["install"] / "updates"
+    nested.mkdir()
+    write(transaction_root=str(nested))
+    with pytest.raises(compact_offer.CompactOfferError):
+        _stage(signed)
+
+
+def test_no_pinned_key_disables_the_compact_route(signed, monkeypatch) -> None:
+    monkeypatch.setattr(update, "UPDATE_PUBLIC_KEYS", ())
+    assert compact_offer.build_offer(
+        signed["release"], install_root=signed["install"],
+        transaction_root=signed["txn"],
+    ) is None
+    with pytest.raises(compact_offer.CompactOfferError):
+        _stage(signed)
+
+
 def test_cross_volume_is_refused(signed, monkeypatch) -> None:
     monkeypatch.setattr(compact_offer, "_same_volume", lambda a, b: False)
     assert compact_offer.build_offer(

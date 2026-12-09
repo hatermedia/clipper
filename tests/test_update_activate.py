@@ -487,6 +487,40 @@ def test_journal_rejects_unknown_schema(tmp_path: Path) -> None:
     assert update_activate.read_journal(state) is None
 
 
+def _journal_value(tmp_path: Path, **overrides) -> dict:
+    value = {
+        "schema": 1,
+        "version": "9.9.9",
+        "base_version": "9.9.8",
+        "target_manifest_sha256": "a" * 64,
+        "install_dir": str(tmp_path / "install"),
+        "staging_dir": str(tmp_path / "staged"),
+        "backup_dir": str(tmp_path / "backup-9.9.9"),
+        "state": "prepared",
+    }
+    value.update(overrides)
+    return value
+
+
+def test_journal_rejects_an_unsafe_version(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "activation.json").write_text(
+        json.dumps(_journal_value(tmp_path, version="../escape")), encoding="utf-8"
+    )
+    assert update_activate.read_journal(state) is None
+
+
+def test_journal_rejects_relative_paths(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "activation.json").write_text(
+        json.dumps(_journal_value(tmp_path, backup_dir="relative-backup")),
+        encoding="utf-8",
+    )
+    assert update_activate.read_journal(state) is None
+
+
 @requires_windows
 def test_prepare_activation_root_is_same_volume(layout) -> None:
     root = update_activate.prepare_activation_root(

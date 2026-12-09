@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -70,6 +71,9 @@ _replace = os.replace
 # Files the installer creates that a payload never ships. They are carried
 # forward from the old tree so an activated install still uninstalls cleanly.
 INSTALLER_GENERATED = frozenset({"Uninstall.exe"})
+
+# One strict label is used for every version that becomes a path component.
+_SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 
 
 class ActivationError(RuntimeError):
@@ -116,14 +120,28 @@ class ActivationJournal:
         if not isinstance(value, dict) or value.get("schema") != 1:
             raise ActivationError("Unrecognised activation journal.")
         try:
+            version = str(value["version"])
+            base_version = str(value["base_version"])
+            install_dir = Path(value["install_dir"])
+            staging_dir = Path(value["staging_dir"])
+            backup_dir = Path(value["backup_dir"])
+            if not _SAFE_VERSION.fullmatch(version) or not _SAFE_VERSION.fullmatch(
+                base_version
+            ):
+                raise ActivationError("Activation journal has an unsafe version.")
+            if not all(
+                path.is_absolute()
+                for path in (install_dir, staging_dir, backup_dir)
+            ):
+                raise ActivationError("Activation journal paths must be absolute.")
             return cls(
                 root=root,
-                version=str(value["version"]),
-                base_version=str(value["base_version"]),
+                version=version,
+                base_version=base_version,
                 target_manifest_sha256=str(value["target_manifest_sha256"]),
-                install_dir=Path(value["install_dir"]),
-                staging_dir=Path(value["staging_dir"]),
-                backup_dir=Path(value["backup_dir"]),
+                install_dir=install_dir,
+                staging_dir=staging_dir,
+                backup_dir=backup_dir,
                 state=str(value["state"]),
                 detail=str(value.get("detail", "")),
                 started=float(value.get("started", 0.0)),
@@ -342,7 +360,7 @@ def prepare_activation_root(install_dir: Path, version: str, *, state_root: Path
 
     install_dir = Path(install_dir)
     safe_version = str(version).strip()
-    if not safe_version or any(c in safe_version for c in ("/", "\\", ":", "..")):
+    if not _SAFE_VERSION.fullmatch(safe_version):
         raise ActivationError("Refusing an unsafe activation version label.")
     candidates = []
     if state_root is not None:
@@ -394,6 +412,8 @@ def activate(
     state_root = Path(state_root)
     version = str(version)
     base_version = str(base_version)
+    if not _SAFE_VERSION.fullmatch(version) or not _SAFE_VERSION.fullmatch(base_version):
+        raise ActivationError("Refusing an unsafe activation version label.")
 
     if not _is_owned_install_dir(install_dir):
         raise ActivationBlocked(

@@ -456,6 +456,20 @@ def test_plan_tolerates_installer_generated_extra(
     assert plan.eligible is True, plan.reason
 
 
+@pytest.mark.parametrize("error", [update_manifest.ManifestError, OSError])
+def test_plan_falls_back_when_base_is_unreadable_or_reparse(
+    monkeypatch, trusted, bundle, stored_install, error
+) -> None:
+    def unreadable(*args, **kwargs):
+        raise error("simulated linked or unreadable base")
+
+    monkeypatch.setattr(update, "verify_base", unreadable)
+    _fake_metadata(monkeypatch, _release(bundle), bundle)
+    plan = update.plan_compact_update(_release(bundle))
+    assert plan.eligible is False
+    assert plan.reason == "base_unreadable"
+
+
 def test_plan_refuses_unknown_file_in_a_write_target(
     monkeypatch, trusted, tmp_path, install
 ) -> None:
@@ -513,7 +527,7 @@ def test_release_payload_ignores_partial_compact_trio() -> None:
     assert release.has_compact_payload is False
 
 
-def test_release_payload_rejects_payload_for_another_version() -> None:
+def test_release_payload_falls_back_for_payload_for_another_version() -> None:
     payload = {
         "tag_name": "v9.9.9",
         "assets": [
@@ -524,11 +538,13 @@ def test_release_payload_rejects_payload_for_another_version() -> None:
             {"name": "ClipperManifest-9.9.8.json", "browser_download_url": f"https://github.com/{update.GITHUB_REPO}/releases/download/v9.9.9/ClipperManifest-9.9.8.json", "size": 10},
         ],
     }
-    with pytest.raises(update.UpdateError):
-        update._release_from_payload(payload)
+    release = update._release_from_payload(payload)
+    # Malformed compact metadata never hides the full installer.
+    assert release.has_compact_payload is False
+    assert release.has_installer is True
 
 
-def test_release_payload_rejects_base_not_older() -> None:
+def test_release_payload_falls_back_for_base_not_older() -> None:
     payload = {
         "tag_name": "v9.9.9",
         "assets": [
@@ -539,8 +555,52 @@ def test_release_payload_rejects_base_not_older() -> None:
             {"name": "ClipperManifest-9.9.9.json", "browser_download_url": f"https://github.com/{update.GITHUB_REPO}/releases/download/v9.9.9/ClipperManifest-9.9.9.json", "size": 10},
         ],
     }
-    with pytest.raises(update.UpdateError):
-        update._release_from_payload(payload)
+    release = update._release_from_payload(payload)
+    assert release.has_compact_payload is False
+    assert release.has_installer is True
+
+
+def _compact_assets(*, base_manifests: list[str], target: str = "9.9.9") -> dict:
+    base_url = f"https://github.com/{update.GITHUB_REPO}/releases/download/v{target}"
+    assets = [
+        {"name": f"ClipperSetup-{target}.exe", "browser_download_url": f"{base_url}/ClipperSetup-{target}.exe", "size": 10},
+        {"name": f"SHA256SUMS-{target}.txt", "browser_download_url": f"{base_url}/SHA256SUMS-{target}.txt", "size": 10},
+        {"name": f"ClipperPayload-{target}.zip", "browser_download_url": f"{base_url}/ClipperPayload-{target}.zip", "size": 10},
+        {"name": f"ClipperPayload-{target}.json", "browser_download_url": f"{base_url}/ClipperPayload-{target}.json", "size": 10},
+    ]
+    for name in base_manifests:
+        assets.append(
+            {"name": name, "browser_download_url": f"{base_url}/{name}", "size": 10}
+        )
+    return {"tag_name": f"v{target}", "assets": assets}
+
+
+@pytest.mark.parametrize(
+    "base_manifests",
+    [
+        ["ClipperManifest-9.9.9.json", "ClipperManifest-9.9.8.json"],
+        ["ClipperManifest-9.9.8.json", "ClipperManifest-9.9.9.json"],
+        ["ClipperManifest-9.9.9.json"],
+        ["ClipperManifest-9.9.8.json", "ClipperManifest-9.9.7.json"],
+        ["ClipperManifest-9.9.8.json", "ClipperManifest-9.9.8.json"],
+    ],
+)
+def test_release_payload_base_selection_is_exactly_one_strictly_older(
+    base_manifests
+) -> None:
+    release = update._release_from_payload(_compact_assets(base_manifests=base_manifests))
+    older = [
+        name for name in base_manifests
+        if name != "ClipperManifest-9.9.9.json"
+    ]
+    if len(older) == 1:
+        # Target-own manifests are ignored, extras do not disturb one older base.
+        assert release.has_compact_payload is True
+        assert release.payload_base_version == "9.9.8"
+        return
+    # No base, competing bases, or duplicate bases are ambiguous: full fallback.
+    assert release.has_compact_payload is False
+    assert release.has_installer is True
 
 
 # --------------------------------------------------------------------------- #

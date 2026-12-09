@@ -168,6 +168,7 @@ def test_handoff_returns_runner_and_config(tmp_path) -> None:
             "install_dir": str(install),
             "transaction_root": str(txn),
             "exe_name": "Clipper.exe",
+            "recovery_enabled": True,
         }),
         encoding="utf-8",
     )
