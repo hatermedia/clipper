@@ -1,0 +1,94 @@
+﻿# QA-only acceptance workflow. Lives on the dedicated QA branch, never on main.
+#
+# Draft visibility: a read-only GITHUB_TOKEN usually cannot list a DRAFT release.
+# So the job is split:
+#   fetch  -> ubuntu-latest, job-scoped contents: write ONLY to see the draft.
+#             Downloads + pin-verifies + signature-verifies. Starts NO executable.
+#   accept -> windows-latest, contents: read, NO token in the environment.
+#             Consumes the uploaded artifact and re-verifies every byte locally.
+#
+# If the manager instead publishes a pre-release (non-draft) or confirms a read
+# token can see the assets, change only the fetch job to `contents: read`;
+# everything else stays identical.
+name: qa-accept-0.9.10
+
+on:
+  push:
+    branches:
+      - qa/accept-0.9.10-309de5d
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-accept-0.9.10
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    name: fetch pinned draft assets
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write   # scoped to this job only; needed to see the DRAFT
+    steps:
+      - name: Checkout QA branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download + verify draft assets (no execution)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ACCEPT_RELEASE_TAG: "v0.9.10"
+        run: |
+          ./acceptance/fetch-assets.ps1 -PinsPath ./acceptance/pins.json -OutDir "$env:RUNNER_TEMP/clipper-assets"
+
+      - name: Upload pinned input artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-input-assets
+          path: ${{ runner.temp }}/clipper-assets
+          if-no-files-found: error
+          retention-days: 7
+
+  accept:
+    name: windows acceptance
+    needs: fetch
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout QA branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Download pinned input artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-input-assets
+          path: ${{ runner.temp }}/clipper-assets
+
+      - name: Production acceptance (0.9.9 -> 0.9.10)
+        shell: pwsh
+        # Deliberately NO GITHUB_TOKEN here: local, already-verified artifacts.
+        run: |
+          ./acceptance/accept.ps1 `
+            -PinsPath ./acceptance/pins.json `
+            -AssetDir "$env:RUNNER_TEMP/clipper-assets" `
+            -ReleaseRoot "$env:RUNNER_TEMP/clipper-accept"
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-accept-${{ github.run_id }}
+          path: ${{ runner.temp }}/clipper-accept
+          if-no-files-found: warn
+          retention-days: 14
+

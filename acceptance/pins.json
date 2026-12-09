@@ -1,0 +1,40 @@
+﻿{
+    "baseline":  {
+                     "version":  "0.9.9",
+                     "installer":  {
+                                       "name":  "ClipperSetup-0.9.9.exe",
+                                       "sha256":  "7f7b424f7307fa0d611493789b5bcf21eae6e4c381a8aea6dc7fbc15ee38d33c"
+                                   },
+                     "manifest":  {
+                                      "name":  "ClipperManifest-0.9.9.json",
+                                      "sha256":  "0d3584bf144c0dc2b576bc4568beda9c174d070416c90ba4396a377fb2a62b0a"
+                                  }
+                 },
+    "candidate":  {
+                      "version":  "0.9.10",
+                      "commit":  "309de5d655b2f286d57aca9c5f71a85a5069f78b",
+                      "commit_short":  "309de5d",
+                      "installer":  {
+                                        "name":  "ClipperSetup-0.9.10.exe",
+                                        "sha256":  "9bd361a525af3aa478ff61029e5fe81bc46a5b3d1e2802506d7fa57b630a9ff0"
+                                    },
+                      "manifest":  {
+                                       "name":  "ClipperManifest-0.9.10.json",
+                                       "sha256":  "5d237cf3117da57b7a5486e1750866442280e76c7754337c2f29ad74cc6d5061"
+                                   },
+                      "checksums":  {
+                                        "name":  "SHA256SUMS-0.9.10.txt",
+                                        "sha256":  "b4f700d28589664aee25ac99c889b6e1af686d553f108dfc054f5b3127767843"
+                                    },
+                      "signature":  {
+                                        "name":  "SHA256SUMS-0.9.10.txt.sig"
+                                    }
+                  },
+    "pinned_public_key":  "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
+    "expected":  {
+                     "repository":  "hatermedia/clipper",
+                     "ref":  "refs/heads/qa/accept-0.9.10-309de5d",
+                     "commit":  "309de5d655b2f286d57aca9c5f71a85a5069f78b"
+                 },
+    "poll_seconds":  150
+}
