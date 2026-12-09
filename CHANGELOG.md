@@ -4,6 +4,34 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.9] - 2026-12-09
+
+A signed-trust bootstrap release. The Windows build pins the offline Ed25519
+release key, so every later update must carry a valid signature from that key.
+The same build publishes an exact payload manifest for audit and future compact
+work. This release does **not** enable compact updates, does not provision the
+experimental stable launcher, and makes no compact-readiness claim.
+
+### Security
+
+- Pin the 0.9.9 release public key in `UPDATE_PUBLIC_KEYS`. An installed 0.9.9
+  app refuses update checksums that are unsigned or signed by another key.
+- Publish `SHA256SUMS-0.9.9.txt.sig` next to the checksums and list it in the
+  release assets.
+
+### Packaging
+
+- Add `-EmitCompactManifest` to `build_installer.ps1`. It writes
+  `ClipperManifest-0.9.9.json` from the exact tree NSIS packages and lists it in
+  the signed checksums. The installer itself is unchanged.
+- Add `packaging/verify_release.py`, a fail-closed gate that refuses to pass an
+  unsigned release, a signature from an unpinned key, mismatched checksum files,
+  or a missing/tampered installer, portable zip, or manifest.
+- The tag release workflow now refuses to build a key-pinned release without a
+  signing secret, and refuses to publish without a valid signature and exact
+  manifest. The supported bootstrap path is a local build plus the manual gate,
+  not a tag-triggered auto-publish.
+
 ## [0.9.8] - 2026-12-08
 
 A Windows hardening release. Setup refuses install targets it cannot prove it

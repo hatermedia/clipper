@@ -44,6 +44,13 @@ or whose frozen app does not contain the current source.
 
 ## Release signing (updater trust)
 
+> **0.9.9 bootstrap:** the release public key is already pinned in
+> `src/clipper/update.py`. Do not run `keygen` again. The exact build, signing,
+> validation, and manual publish order is in
+> [`BOOTSTRAP_0.9.9.md`](BOOTSTRAP_0.9.9.md). A key-pinned checkout may not
+> auto-publish from a tag without a CI signing secret; the supported bootstrap
+> path builds locally and publishes from validated artifacts.
+
 The in-app updater checks the installer's SHA-256 against the release's
 `SHA256SUMS-X.Y.Z.txt`. On its own that only detects corruption: anyone who can
 publish a GitHub release could also publish matching checksums. A detached

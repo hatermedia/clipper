@@ -3,7 +3,10 @@ param(
     [switch]$SkipBuild,
     # Offline Ed25519 release key (packaging\sign_release.py keygen). When set,
     # SHA256SUMS-<version>.txt.sig is written for upload with the release.
-    [string]$SigningKey = ""
+    [string]$SigningKey = "",
+    # Emit the compact-update base manifest from the exact tree NSIS packages.
+    # Off by default: enabling it adds an asset, it does not change the installer.
+    [switch]$EmitCompactManifest
 )
 
 $ErrorActionPreference = "Stop"
@@ -82,6 +85,21 @@ if (-not (Test-Path $Makensis)) {
 }
 
 New-Item -ItemType Directory -Force $Release | Out-Null
+
+# Emit the payload manifest from the exact tree NSIS is about to package, before
+# makensis runs. The manifest lists payload files only; files NSIS generates at
+# install time (Uninstall.exe) are excluded. This must happen in the same build
+# as the installer so the manifest describes the exact bytes users receive,
+# without relying on reproducible rebuilds.
+if ($EmitCompactManifest) {
+    $ManifestPath = Join-Path $Release "ClipperManifest-$Version.json"
+    Write-Host "Writing payload manifest $ManifestPath ..." -ForegroundColor Cyan
+    & $Python (Join-Path $PSScriptRoot "check_payload_parity.py") manifest `
+        --dist $AppDir --version $Version --out $ManifestPath
+    if ($LASTEXITCODE -ne 0) { throw "Payload manifest generation failed" }
+    if (-not (Test-Path $ManifestPath)) { throw "Manifest was not written: $ManifestPath" }
+}
+
 Set-Location $PSScriptRoot
 Write-Host "Building ClipperSetup-$Version.exe ..." -ForegroundColor Cyan
 & $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "clipper.nsi"
@@ -104,6 +122,13 @@ foreach ($name in @(
     if (Test-Path $artifact) { $Artifacts += $artifact }
 }
 $Sums = Join-Path $Release "SHA256SUMS.txt"
+# When a manifest is emitted, prune any signature made for an earlier checksum
+# file: it would otherwise look current next to a rewritten versioned file.
+$VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
+if ($EmitCompactManifest) {
+    Remove-Item -LiteralPath "$VersionedSums.sig" -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "$Sums.sig" -ErrorAction SilentlyContinue
+}
 $Names = @($Artifacts | ForEach-Object { Split-Path $_ -Leaf })
 $Lines = @()
 if (Test-Path $Sums) {
@@ -129,6 +154,21 @@ foreach ($artifact in $Artifacts) {
 Set-Content -Path $Sums -Value $Lines -Encoding ascii
 $VersionedSums = Join-Path $Release "SHA256SUMS-$Version.txt"
 Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
+if ($EmitCompactManifest) {
+    # The payload manifest is a release artifact in its own right: list it
+    # explicitly so the signed checksums describe it.
+    $ManifestPath = Join-Path $Release "ClipperManifest-$Version.json"
+    if (-not (Test-Path $ManifestPath)) {
+        throw "Manifest was not generated, so it cannot be listed: $ManifestPath"
+    }
+    $ManifestHash = (Get-FileHash $ManifestPath -Algorithm SHA256).Hash.ToLower()
+    $ManifestName = Split-Path $ManifestPath -Leaf
+    $Lines = @($Lines | Where-Object { $_ -notmatch ("\s+" + [regex]::Escape($ManifestName) + "$") })
+    $Lines += "$ManifestHash  $ManifestName"
+    Set-Content -Path $Sums -Value $Lines -Encoding ascii
+    Set-Content -Path $VersionedSums -Value $Lines -Encoding ascii
+    Write-Host "Listed payload manifest: $ManifestName $ManifestHash" -ForegroundColor DarkGray
+}
 if ($SigningKey) {
     & $Python (Join-Path $PSScriptRoot "sign_release.py") sign $VersionedSums --key $SigningKey
     if ($LASTEXITCODE -ne 0) { throw "Signing $VersionedSums failed" }

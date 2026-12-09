@@ -14,6 +14,20 @@ import pytest
 from clipper import signing, update
 
 
+@pytest.fixture(autouse=True)
+def _legacy_unsigned_update_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep legacy download/update tests on their historical unsigned policy.
+
+    0.9.9 pins the release key, so the shipped default now enforces signatures.
+    These tests exercise the unsigned transport and Authenticode branches with
+    synthetic payloads; they are not evidence about the bootstrap trust anchor.
+    `tests/test_bootstrap_policy.py` asserts the real pin.
+    """
+
+    monkeypatch.setattr(update, "UPDATE_PUBLIC_KEYS", ())
+
+
+
 class FakeResponse(io.BytesIO):
     def __init__(
         self,

@@ -8,6 +8,19 @@ import pytest
 
 from clipper import signing, update
 
+
+@pytest.fixture(autouse=True)
+def _legacy_unsigned_update_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the synthetic installer tests on the historical unsigned policy.
+
+    0.9.9 pins the release key, so the shipped default now enforces signatures.
+    These tests exercise Authenticode and synthetic installer branches with no
+    release metadata; `tests/test_bootstrap_policy.py` asserts the real pin.
+    """
+
+    monkeypatch.setattr(update, "UPDATE_PUBLIC_KEYS", ())
+
+
 # RFC 8032 section 7.1 test vectors.
 RFC_VECTORS = [
     (

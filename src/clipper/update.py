@@ -48,7 +48,11 @@ MAX_SIGNATURE_BYTES = 4096
 # When at least one key is listed, every update must ship a valid
 # ``<checksums name>.sig`` asset or it is refused. Generate the key pair with
 # ``python packaging/sign_release.py keygen`` and keep the private key offline.
-UPDATE_PUBLIC_KEYS: tuple[str, ...] = ()
+# 0.9.9 bootstrap trust anchor. The private half is held offline by the release
+# custodian and is never committed, passed to CI, or written by this checkout.
+UPDATE_PUBLIC_KEYS: tuple[str, ...] = (
+    "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
+)
 # Optional Authenticode publisher (certificate subject substring). When set, the
 # installer must carry a valid signature from that publisher.
 UPDATE_PUBLISHER = ""

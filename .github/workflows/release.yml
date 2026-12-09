@@ -534,6 +534,16 @@ jobs:
           $version = $tag -replace '^v', ''
           Write-Host "Building Clipper $version from tag $tag"
 
+          # A key-pinned build must never publish unsigned metadata. If this
+          # checkout pins a release key, a CI signing key is mandatory; without
+          # one the supported path is a local/offline build plus the manual
+          # publish gate, not a tag-triggered auto-publish.
+          $pinnedKeys = (& .\.venv\Scripts\python.exe -c "import clipper.update as u; print(len(u.UPDATE_PUBLIC_KEYS))" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not read UPDATE_PUBLIC_KEYS ($LASTEXITCODE)." }
+          if ($pinnedKeys -ne '0' -and -not $env:CLIPPER_SIGNING_KEY) {
+            throw "This source pins $pinnedKeys release key(s), but CLIPPER_SIGNING_KEY is not set. Refusing to build an unsigned release. Build locally and publish through packaging/verify_release.py, or configure a CI signing key."
+          }
+
           $params = @{}
           if ($env:CLIPPER_SIGNING_KEY) {
             # sign_release.py reads the key from a file path. The secret may be
@@ -553,6 +563,9 @@ jobs:
               Write-Host "Signing with the key file supplied in CLIPPER_SIGNING_KEY"
             }
             $params['SigningKey'] = $key
+            # A signed release is also the bootstrap base: always describe the
+            # exact NSIS payload tree in the same build.
+            $params['EmitCompactManifest'] = $true
           }
           else {
             Write-Host "CLIPPER_SIGNING_KEY is not set; checksums will be unsigned."
@@ -584,6 +597,11 @@ jobs:
           }
           $sig = Join-Path $releaseDir "SHA256SUMS-$version.txt.sig"
           if (Test-Path $sig) { Write-Host "Signature present: $sig" }
+          $manifest = Join-Path $releaseDir "ClipperManifest-$version.json"
+          if (Test-Path $manifest) {
+            $hash = (Get-FileHash $manifest -Algorithm SHA256).Hash.ToLower()
+            Write-Host "Payload manifest $manifest ($hash)"
+          }
 
       # A green build is not a releasable installer. Before anything is
       # published, the candidate artifacts from the previous step are
@@ -612,6 +630,8 @@ jobs:
           $zip = Join-Path $releaseDir "clipper-$version-windows-x64-native.zip"
           $versionedSums = Join-Path $releaseDir "SHA256SUMS-$version.txt"
           $genericSums = Join-Path $releaseDir 'SHA256SUMS.txt'
+          $manifest = Join-Path $releaseDir "ClipperManifest-$version.json"
+          $python = Join-Path $env:GITHUB_WORKSPACE '.venv\Scripts\python.exe'
           $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Clipper'
           $installExe = Join-Path $installDir 'Clipper.exe'
           $uninstallKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper'
@@ -843,6 +863,14 @@ jobs:
           Invoke-SilentInstaller $setup "candidate installer $version"
           Assert-InstalledVersion $version "candidate installer $version" $head
           Invoke-SmokeTest $installExe $installDir "installed candidate"
+          if (Test-Path $manifest) {
+            Write-Host "Verifying the installed tree against $manifest"
+            & $python (Join-Path $env:GITHUB_WORKSPACE 'packaging\check_payload_parity.py') verify `
+              --manifest $manifest --installed $installDir
+            if ($LASTEXITCODE -ne 0) {
+              throw "Installed payload does not match the same-build manifest (exit code $LASTEXITCODE)."
+            }
+          }
 
           # --- Portable zip -------------------------------------------------
           $portableRoot = Join-Path $env:RUNNER_TEMP "clipper-portable-$version"
@@ -866,6 +894,14 @@ jobs:
               throw "Portable BUILD_INFO.txt commit does not match $head."
             }
             Invoke-SmokeTest $portableExe $portableRoot 'portable build'
+            if (Test-Path $manifest) {
+              Write-Host "Verifying the portable tree against $manifest"
+              & $python (Join-Path $env:GITHUB_WORKSPACE 'packaging\check_payload_parity.py') verify `
+                --manifest $manifest --installed $portableRoot
+              if ($LASTEXITCODE -ne 0) {
+                throw "Portable payload does not match the same-build manifest (exit code $LASTEXITCODE)."
+              }
+            }
           }
           finally {
             Remove-Item -Recurse -Force $portableRoot -ErrorAction SilentlyContinue
@@ -930,6 +966,32 @@ jobs:
           # explicitly so a stale code from curl/git cannot fail the step.
           exit 0
 
+      # Mandatory gate: a build that pins a trust anchor may only publish a
+      # release whose metadata is signed by that key and whose manifest and
+      # artifacts agree. Without this, a tag push with no signing secret would
+      # upload an unsigned release that installed apps must refuse. The gate
+      # also fails closed if the signature or manifest is missing.
+      - name: Signed release gate
+        if: steps.exists.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_TAG -replace '^v', ''
+          $pinnedKeys = (& .\.venv\Scripts\python.exe -c "import clipper.update as u; print(len(u.UPDATE_PUBLIC_KEYS))" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not read UPDATE_PUBLIC_KEYS ($LASTEXITCODE)." }
+          if ($pinnedKeys -eq '0') {
+            Write-Host "No release key is pinned in this checkout; legacy unsigned publication is unchanged."
+            exit 0
+          }
+          Write-Host "This checkout pins $pinnedKeys release key(s); requiring signed metadata and the exact manifest."
+          & .\.venv\Scripts\python.exe (Join-Path $env:GITHUB_WORKSPACE 'packaging\verify_release.py') `
+            --release-dir (Join-Path $env:GITHUB_WORKSPACE 'packaging\release') `
+            --version $version --require-portable --require-manifest
+          if ($LASTEXITCODE -ne 0) {
+            throw "Signed release gate failed (exit code $LASTEXITCODE); refusing to publish."
+          }
+          exit 0
+
       - name: Publish release
         if: steps.exists.outputs.exists == 'false'
         shell: pwsh
@@ -981,7 +1043,16 @@ jobs:
           )
           $sig = Join-Path $releaseDir "SHA256SUMS-$version.txt.sig"
           if (Test-Path $sig) { $files += $sig }
-          else { Write-Host "No signature file ($sig); uploading unsigned checksums." }
+          else {
+            $pinnedKeys = (& .\.venv\Scripts\python.exe -c "import clipper.update as u; print(len(u.UPDATE_PUBLIC_KEYS))" | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw "Could not read UPDATE_PUBLIC_KEYS ($LASTEXITCODE)." }
+            if ($pinnedKeys -ne '0') {
+              throw "This checkout pins $pinnedKeys release key(s) but no signature exists; refusing to publish unsigned metadata."
+            }
+            Write-Host "No signature file ($sig); uploading unsigned checksums for a build that pins no key."
+          }
+          $manifest = Join-Path $releaseDir "ClipperManifest-$version.json"
+          if (Test-Path $manifest) { $files += $manifest }
 
           $files += @(Get-ChildItem -Path (Join-Path $releaseDir 'ffmpeg-source') -File -Filter '*.tar.gz' | Sort-Object Name | ForEach-Object { $_.FullName })
           $files += (Join-Path $releaseDir 'FFMPEG_SOURCE_MANIFEST.txt')
