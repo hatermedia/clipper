@@ -587,7 +587,7 @@ $summary = [ordered]@{
     candidate = [ordered]@{ version = $candVer; commit = $candCommit; installer_sha = (Get-Sha256 $candInstaller) }
     launch = $launch
     app_paths_value = $appPath
-    uninstall_timing = [ordered]@{ stub = $stubExit; inst_gone_at_s = $instGoneAt; launcher_gone_at_s = $launchGoneAt; keys_gone_at_s = $keysGoneAt; poll_total_s = $total5 }
+    uninstall_timing = [ordered]@{ stub = $stubExit; payload_gone_at_s = $payloadGoneAt; launcher_gone_at_s = $launchGoneAt; keys_gone_at_s = $keysGoneAt; poll_total_s = $total5 }
     checks = $script:Results
     non_claims = [ordered]@{ compact_path_tested = $false; update_consent_flow_tested = $false; publication = $false }
 }
