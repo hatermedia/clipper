@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from . import update_activate
 from .update_activate import ActivationBlocked, ActivationJournal
 from .update_manifest import (
     ManifestError,
@@ -1432,6 +1433,11 @@ class CompactPlan:
     envelope: dict[str, Any] | None = None
     plan_summary: dict[str, Any] | None = None
     payload_bytes: int = 0
+    # The install root this plan was proved against. Stage and apply must use
+    # exactly this root, never a re-resolved registry value.
+    install_root: Path | None = None
+    base_manifest_name: str = ""
+    envelope_name: str = ""
     # The exact signed bytes this plan was validated against. The runner must
     # re-verify against these, not against anything re-fetched or re-derived, so
     # a later network response cannot change what gets installed.
@@ -1446,6 +1452,9 @@ class CompactPlan:
             "reason": self.reason,
             "version": self.release.version if self.release else None,
             "base_version": self.release.payload_base_version if self.release else None,
+            "install_root": str(self.install_root) if self.install_root else None,
+            "base_manifest_name": self.base_manifest_name or None,
+            "envelope_name": self.envelope_name or None,
             "plan": self.plan_summary,
             "payload_bytes": self.payload_bytes,
         }
@@ -1531,6 +1540,8 @@ def plan_compact_update(
         return CompactPlan(False, "not_an_installed_build")
     if not root.is_dir():
         return CompactPlan(False, "install_root_missing")
+    if _is_reparse_point(root):
+        return CompactPlan(False, "install_root_unsupported")
 
     local_version = _local_version_file_ok(root)
     if local_version is None:
@@ -1538,8 +1549,35 @@ def plan_compact_update(
     try:
         if parse_version(local_version) != parse_version(trusted.payload_base_version or ""):
             return CompactPlan(False, "base_version_mismatch")
+        if parse_version(trusted.version) <= parse_version(local_version):
+            return CompactPlan(False, "release_not_newer")
     except UpdateError:
         return CompactPlan(False, "base_version_invalid")
+
+    # Asset filenames are part of the signed chain: the envelope's filename must
+    # name the target version, and the base manifest's filename must name the
+    # exact base version. A mismatch would make the runner's on-disk chain
+    # impossible to lay out without rewriting a signed name.
+    try:
+        envelope_name = _safe_asset_name(
+            trusted.payload_envelope_name, _PAYLOAD_ENVELOPE_NAME_RE, "payload envelope"
+        )
+        base_name = _safe_asset_name(
+            trusted.payload_base_manifest_name, _BASE_MANIFEST_NAME_RE, "base manifest"
+        )
+    except UpdateError:
+        return CompactPlan(False, "compact_asset_name_invalid")
+    envelope_version = _PAYLOAD_ENVELOPE_NAME_RE.fullmatch(envelope_name).group(1)  # type: ignore[union-attr]
+    base_name_version = _BASE_MANIFEST_NAME_RE.fullmatch(base_name).group(1)  # type: ignore[union-attr]
+    try:
+        if parse_version(envelope_version) != parse_version(trusted.version):
+            return CompactPlan(False, "envelope_name_version_mismatch")
+        if parse_version(base_name_version) != parse_version(
+            trusted.payload_base_version or ""
+        ):
+            return CompactPlan(False, "base_manifest_name_version_mismatch")
+    except UpdateError:
+        return CompactPlan(False, "compact_asset_name_invalid")
 
     # Signed size of the payload archive, straight from the trusted release.
     payload_size = int(trusted.payload_size or 0)
@@ -1613,6 +1651,9 @@ def plan_compact_update(
         envelope=envelope,
         plan_summary=plan.summary(),
         payload_bytes=payload_size,
+        install_root=root,
+        base_manifest_name=base_name,
+        envelope_name=envelope_name,
         signed_manifest_bytes=base_manifest_bytes,
         signed_checksums_bytes=checksums_text.encode("utf-8"),
         signed_signature_bytes=signature_bytes,
@@ -1705,9 +1746,11 @@ def stage_compact_update(
 ) -> StageResult:
     """Materialise the target tree in *work_root* without touching the install.
 
-    Refuses unless the plan is still eligible, re-verifies the base immediately
-    before staging, and verifies every staged file against the target manifest.
-    The install tree is only ever read.
+    Refuses unless the plan is still eligible and bound to the exact install root
+    it was proved against, re-verifies the base immediately before staging, and
+    verifies every staged file against the target manifest. The install tree is
+    only ever read. Staging must share a volume with the install (the later swap
+    is a rename) and have room for the complete target tree.
     """
 
     if not candidate.eligible or candidate.base_manifest is None or candidate.envelope is None:
@@ -1715,9 +1758,27 @@ def stage_compact_update(
     if candidate.release is None:
         raise CompactUpdateUnavailable("No eligible compact update to stage.")
 
-    root = _local_install_root()
+    root = Path(candidate.install_root) if candidate.install_root is not None else None
     if root is None:
-        raise CompactUpdateUnavailable("Not an installed build.")
+        raise CompactUpdateUnavailable(
+            "The plan is not bound to an install root; re-run eligibility."
+        )
+    if not root.is_dir():
+        raise CompactUpdateUnavailable("The bound install root no longer exists.")
+    if _is_reparse_point(root):
+        raise CompactUpdateUnavailable("The bound install root is a reparse point.")
+
+    archive = Path(payload_archive)
+    if not archive.is_file() or _is_reparse_point(archive):
+        raise CompactUpdateUnavailable("The payload archive is missing or linked.")
+
+    work = Path(work_root)
+    if _is_reparse_point(work):
+        raise CompactUpdateUnavailable("The staging root is a reparse point.")
+    if not update_activate._same_volume(work, root):
+        raise CompactUpdateUnavailable(
+            "The staging root is on a different volume from the install."
+        )
 
     target_manifest = candidate.envelope.get("target_manifest")
     if not isinstance(target_manifest, dict):
@@ -1738,13 +1799,24 @@ def stage_compact_update(
                 "The compact plan would overwrite an installer-generated file."
             )
 
+    target_bytes = int(target_manifest.get("total_bytes") or 0)
+    available = update_activate._nearest_existing(work)
+    try:
+        free = shutil.disk_usage(available).free
+    except OSError as exc:
+        raise CompactUpdateUnavailable("Could not check free space for staging.") from exc
+    if free < target_bytes + 16 * 1024 * 1024:
+        raise CompactUpdateUnavailable(
+            "There is not enough free space on the install volume to stage the update."
+        )
+
     return stage_payload(
         root,
         candidate.base_manifest,
         target_manifest,
         plan,
-        Path(payload_archive),
-        Path(work_root),
+        archive,
+        work,
         link_mode="copy",
     )
 
@@ -1781,9 +1853,13 @@ def run_compact_update(
     archive = Path(payload_archive) if payload_archive is not None else download_compact_payload(
         candidate, timeout=timeout
     )
-    root = _local_install_root()
+    root = Path(candidate.install_root) if candidate.install_root is not None else None
     if root is None:
-        raise CompactUpdateUnavailable("Not an installed build.")
+        raise CompactUpdateUnavailable(
+            "The plan is not bound to an install root; re-run eligibility."
+        )
+    if not root.is_dir():
+        raise CompactUpdateUnavailable("The bound install root no longer exists.")
 
     if not activate_now:
         mapping_root = (
@@ -1803,7 +1879,11 @@ def run_compact_update(
         Path(state_root) if state_root is not None else _default_state_root()
     )
     # A previous interrupted attempt must be resolved before starting another.
-    update_activate.recover_interrupted_activation(resolved_state_root)
+    update_activate.recover_interrupted_activation(
+        resolved_state_root,
+        install_dir=root,
+        public_keys=UPDATE_PUBLIC_KEYS,
+    )
 
     work_root = update_activate.prepare_activation_root(
         root, candidate.release.version, state_root=resolved_state_root
@@ -1820,6 +1900,7 @@ def run_compact_update(
         version=candidate.release.version,
         base_version=candidate.release.payload_base_version or "",
         state_root=resolved_state_root,
+        base_manifest=candidate.base_manifest,
     )
 
 

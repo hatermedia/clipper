@@ -40,7 +40,12 @@ from typing import Iterable
 
 from .signing import parse_signature, verify as verify_ed25519
 from .update import parse_checksums
-from .update_manifest import ManifestError, load_manifest_bytes, validate_rel_path
+from .update_manifest import (
+    ManifestError,
+    load_manifest_bytes,
+    manifest_digest,
+    validate_rel_path,
+)
 
 # Files that live in the install root but are not described by a payload
 # manifest. They are tolerated when comparing a backup, never required.
@@ -246,6 +251,160 @@ def verify_signed_envelope(
         )
     except ManifestError as exc:
         raise RecoveryTrustError("envelope target manifest is malformed") from exc
+
+
+@dataclass(frozen=True)
+class SignedAuthority:
+    """The exact signed chain a compact transaction is allowed to rely on.
+
+    ``envelope`` is authenticated by the signed checksums, and ``base_manifest``
+    is selected by the digest the envelope records (never by filename order).
+    """
+
+    envelope_path: Path
+    envelope: dict
+    target_manifest: dict
+    base_manifest: dict
+    base_manifest_path: Path
+    checksums_path: Path
+    signature_path: Path
+    version: str
+    base_version: str
+
+    def inputs(self) -> "TrustedInputs":
+        return TrustedInputs(
+            self.base_manifest_path, self.checksums_path, self.signature_path
+        )
+
+
+def _asset_name_version(name: str, prefix: str, suffix: str) -> str | None:
+    if not (name.startswith(prefix) and name.endswith(suffix)):
+        return None
+    value = name[len(prefix) : len(name) - len(suffix)]
+    if (
+        not value
+        or value in {".", ".."}
+        or any(char in value for char in ("/", "\\", ":"))
+        or any(char in value for char in ('"', "*", "?", "<", ">", "|"))
+    ):
+        return None
+    return value
+
+
+def select_signed_authority(
+    transaction_root: Path,
+    public_keys: Iterable[str],
+) -> SignedAuthority:
+    """Select the one signed envelope and the base manifest it records.
+
+    The transaction root may contain artifacts from an earlier attempt. Rather
+    than trusting filename order, every envelope is verified against the signed
+    checksums and the embedded target digest. Exactly one verified release must
+    remain; ambiguity or a missing base manifest is refused, never guessed.
+    """
+
+    root = Path(transaction_root)
+    keys = tuple(k.strip() for k in public_keys if str(k).strip())
+    if not keys:
+        raise RecoveryTrustError("no trusted public key is configured")
+    if not root.is_dir():
+        raise RecoveryTrustError("transaction root does not exist")
+
+    verified: list[tuple[Path, str, dict, TrustedInputs]] = []
+    for envelope_path in sorted(root.glob("ClipperPayload-*.json")):
+        if _is_reparse(envelope_path):
+            continue
+        version = _asset_name_version(
+            envelope_path.name, "ClipperPayload-", ".json"
+        )
+        if version is None:
+            continue
+        inputs = default_inputs(root, version)
+        if not inputs.checksums_path.is_file():
+            continue
+        try:
+            target_manifest = verify_signed_envelope(inputs, envelope_path, keys)
+        except (RecoveryRefused, OSError):
+            continue
+        verified.append((envelope_path, version, target_manifest, inputs))
+
+    if not verified:
+        raise RecoveryTrustError(
+            "no signed compact envelope in the transaction root verifies"
+        )
+    identities = {
+        (version, manifest_digest(manifest))
+        for _path, version, manifest, _inputs in verified
+    }
+    if len(identities) > 1:
+        raise RecoveryTrustError(
+            "multiple unrelated signed compact envelopes are present"
+        )
+    envelope_path, version, target_manifest, inputs = verified[0]
+    if str(target_manifest.get("version")) != version:
+        raise RecoveryTrustError(
+            "signed envelope version does not match its filename"
+        )
+
+    try:
+        envelope = json.loads(
+            _read_bounded(envelope_path, MAX_MANIFEST_BYTES).decode("utf-8")
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RecoveryTrustError("signed envelope is malformed") from exc
+    if not isinstance(envelope, dict):
+        raise RecoveryTrustError("signed envelope is malformed")
+
+    expected_digest = str(envelope.get("base_manifest_sha256") or "")
+    base_version = str(envelope.get("base_version") or "")
+    if not expected_digest or not base_version:
+        raise RecoveryTrustError(
+            "the signed update does not name the base manifest it replaces"
+        )
+
+    matches: list[tuple[Path, dict]] = []
+    for candidate in sorted(root.glob("ClipperManifest-*.json")):
+        if _is_reparse(candidate):
+            continue
+        try:
+            manifest = load_manifest_bytes(
+                _read_bounded(candidate, MAX_MANIFEST_BYTES)
+            )
+        except (RecoveryRefused, ManifestError):
+            continue
+        if str(manifest.get("version")) != base_version:
+            continue
+        if manifest_digest(manifest) != expected_digest:
+            continue
+        matches.append((candidate, manifest))
+    if len(matches) != 1:
+        raise RecoveryTrustError(
+            "the signed base manifest is missing or ambiguous"
+        )
+    base_path, base_manifest = matches[0]
+    expected_base_name = f"ClipperManifest-{base_version}.json"
+    if base_path.name.lower() != expected_base_name.lower():
+        raise RecoveryTrustError(
+            "the signed base manifest does not keep its signed filename"
+        )
+    # The base manifest's own digest must also be listed in the same signed
+    # checksums file, so a stale copy cannot stand in for it.
+    verify_signed_manifest(
+        TrustedInputs(base_path, inputs.checksums_path, inputs.signature_path),
+        keys,
+    )
+
+    return SignedAuthority(
+        envelope_path=envelope_path,
+        envelope=envelope,
+        target_manifest=target_manifest,
+        base_manifest=base_manifest,
+        base_manifest_path=base_path,
+        checksums_path=inputs.checksums_path,
+        signature_path=inputs.signature_path,
+        version=version,
+        base_version=base_version,
+    )
 
 
 def verify_backup_matches_manifest(

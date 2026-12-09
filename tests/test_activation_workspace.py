@@ -109,6 +109,7 @@ def test_run_compact_update_staging_uses_the_supplied_state_root(
                   "target_version": "9.9.9"},
         plan_summary={},
         payload_bytes=archive.stat().st_size,
+        install_root=install,
     )
 
     import clipper.update as update_module

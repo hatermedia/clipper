@@ -162,6 +162,15 @@ def signed_release(tmp_path, keypair, monkeypatch):
     runner = tmp_path / "Programs" / "ClipperLauncher" / "ClipperLauncher.exe"
     runner.parent.mkdir(parents=True)
     runner.write_bytes(b"MZ")
+    (runner.parent / "launcher.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "install_dir": str(install),
+            "transaction_root": str(txn),
+            "exe_name": "Clipper.exe",
+        }),
+        encoding="utf-8",
+    )
 
     release = update.ReleaseInfo(
         version="9.9.9", tag="v9.9.9", name="v9.9.9", notes="", page_url="p",
@@ -209,7 +218,7 @@ def test_offer_stage_runner_chain(signed_release) -> None:
 
     # 3. The runner's required artifacts exist exactly where it looks.
     assert (txn / "staged").is_dir()
-    assert (txn / "ClipperManifest-9.9.9.json").is_file()
+    assert (txn / "ClipperManifest-9.9.8.json").is_file()
     assert (txn / "SHA256SUMS-9.9.9.txt").is_file()
     assert (txn / "SHA256SUMS-9.9.9.txt.sig").is_file()
     assert (txn / "ClipperPayload-9.9.9.json").is_file()

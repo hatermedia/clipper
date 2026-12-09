@@ -154,13 +154,28 @@ def test_handoff_refuses_without_a_runner(tmp_path) -> None:
 def test_handoff_returns_runner_and_config(tmp_path) -> None:
     install = tmp_path / "Programs" / "Clipper"
     install.mkdir(parents=True)
+    txn = tmp_path / "ClipperData"
+    txn.mkdir()
+    (txn / "staged").mkdir()
+    (txn / "ClipperPayload-9.9.9.json").write_text("{}", encoding="utf-8")
+    (txn / "ClipperManifest-9.9.8.json").write_text("{}", encoding="utf-8")
     runner = tmp_path / "Programs" / "ClipperLauncher" / "ClipperLauncher.exe"
     runner.parent.mkdir(parents=True)
     runner.write_bytes(b"MZ")
-    (runner.parent / "launcher.json").write_text("{}", encoding="utf-8")
+    (runner.parent / "launcher.json").write_text(
+        json.dumps({
+            "schema": 1,
+            "install_dir": str(install),
+            "transaction_root": str(txn),
+            "exe_name": "Clipper.exe",
+        }),
+        encoding="utf-8",
+    )
     handoff = compact_offer.hand_off_to_runner(install, wait_pid=4242)
     assert handoff["runner"] == str(runner)
     assert handoff["wait_pid"] == 4242
+    assert handoff["install_root"] == str(install)
+    assert handoff["transaction_root"] == str(txn)
 
 
 # --------------------------------------------------------------------------- #

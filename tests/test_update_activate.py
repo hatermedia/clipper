@@ -8,13 +8,14 @@ best-effort no-op outside Windows and must never affect the host during tests.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
 
 import pytest
 
-from clipper import update_activate, update_manifest
+from clipper import signing, update, update_activate, update_manifest
 
 requires_windows = pytest.mark.skipif(
     os.name != "nt", reason="activation is Windows-only by design"
@@ -69,6 +70,62 @@ def _no_registry(monkeypatch) -> list:
         lambda install_dir, version: recorded.append((str(install_dir), version)),
     )
     return recorded
+
+
+@pytest.fixture()
+def recovery_key(monkeypatch):
+    secret = os.urandom(32)
+    public = signing.public_key(secret).hex()
+    monkeypatch.setattr(update, "UPDATE_PUBLIC_KEYS", (public,))
+    return secret, public
+
+
+def _write_signed_chain(
+    state: Path,
+    secret: bytes,
+    *,
+    base_dir: Path,
+    target_manifest: dict,
+    version: str = "9.9.9",
+    base_version: str = "9.9.8",
+    omit: tuple[str, ...] = ("Uninstall.exe", "bin/my-notes.txt"),
+) -> None:
+    """Write the signed envelope/base/checksums chain recovery verifies.
+
+    The base manifest describes release payload only; installer-generated files
+    and user files are deliberately not declared, exactly as the build does.
+    """
+
+    base_manifest = update_manifest.build_manifest(base_dir, base_version)
+    if omit:
+        base_manifest["files"] = [
+            entry for entry in base_manifest["files"] if entry["path"] not in omit
+        ]
+        base_manifest["file_count"] = len(base_manifest["files"])
+        base_manifest["total_bytes"] = sum(
+            entry["size"] for entry in base_manifest["files"]
+        )
+    base_bytes = update_manifest.canonical_manifest_bytes(base_manifest)
+    (state / f"ClipperManifest-{base_version}.json").write_bytes(base_bytes)
+    envelope = {
+        "schema": 1,
+        "kind": "clipper-update-payload",
+        "base_version": base_version,
+        "target_version": version,
+        "base_manifest_sha256": update_manifest.manifest_digest(base_manifest),
+        "target_manifest_sha256": update_manifest.manifest_digest(target_manifest),
+        "target_manifest": target_manifest,
+    }
+    envelope_bytes = update_manifest.canonical_manifest_bytes(envelope)
+    (state / f"ClipperPayload-{version}.json").write_bytes(envelope_bytes)
+    sums = (
+        f"{hashlib.sha256(envelope_bytes).hexdigest()}  ClipperPayload-{version}.json\n"
+        f"{hashlib.sha256(base_bytes).hexdigest()}  ClipperManifest-{base_version}.json\n"
+    ).encode()
+    (state / f"SHA256SUMS-{version}.txt").write_bytes(sums)
+    (state / f"SHA256SUMS-{version}.txt.sig").write_bytes(
+        signing.sign(secret, sums)
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -257,8 +314,14 @@ def test_activate_rolls_back_when_verification_fails_after_swap(layout, monkeypa
 
 
 @requires_windows
-def test_recovery_restores_backup_when_install_is_missing(tmp_path, layout, monkeypatch) -> None:
+def test_recovery_restores_backup_when_install_is_missing(
+    tmp_path, layout, monkeypatch, recovery_key
+) -> None:
     _no_registry(monkeypatch)
+    _write_signed_chain(
+        layout["state"], recovery_key[0],
+        base_dir=layout["install"], target_manifest=layout["manifest"],
+    )
     # Simulate a crash between "install -> backup" and "staged -> install".
     backup = layout["state"] / "backup-9.9.9"
     os.replace(layout["install"], backup)
@@ -279,8 +342,14 @@ def test_recovery_restores_backup_when_install_is_missing(tmp_path, layout, monk
 
 
 @requires_windows
-def test_recovery_commits_when_target_is_already_live(tmp_path, layout, monkeypatch) -> None:
+def test_recovery_commits_when_target_is_already_live(
+    tmp_path, layout, monkeypatch, recovery_key
+) -> None:
     _no_registry(monkeypatch)
+    _write_signed_chain(
+        layout["state"], recovery_key[0],
+        base_dir=layout["install"], target_manifest=layout["manifest"],
+    )
     # Simulate a crash after the swap and verification, before commit.
     backup = layout["state"] / "backup-9.9.9"
     os.replace(layout["install"], backup)
@@ -300,10 +369,16 @@ def test_recovery_commits_when_target_is_already_live(tmp_path, layout, monkeypa
 
 
 @requires_windows
-def test_recovery_restores_backup_for_a_prepared_journal(layout, monkeypatch) -> None:
+def test_recovery_restores_backup_for_a_prepared_journal(
+    layout, monkeypatch, recovery_key
+) -> None:
     """A ``prepared`` journal means nothing was swapped in, so restore wins."""
 
     _no_registry(monkeypatch)
+    _write_signed_chain(
+        layout["state"], recovery_key[0],
+        base_dir=layout["install"], target_manifest=layout["manifest"],
+    )
     backup = layout["state"] / "backup-9.9.9"
     os.replace(layout["install"], backup)
     journal = update_activate.ActivationJournal(
@@ -325,10 +400,16 @@ def test_recovery_is_a_noop_without_a_journal(layout) -> None:
 
 
 @requires_windows
-def test_recovery_prefers_backup_for_an_incomplete_swapped_tree(layout, monkeypatch) -> None:
+def test_recovery_prefers_backup_for_an_incomplete_swapped_tree(
+    layout, monkeypatch, recovery_key
+) -> None:
     """A ``swapped`` journal with an incomplete live tree must roll back."""
 
     _no_registry(monkeypatch)
+    _write_signed_chain(
+        layout["state"], recovery_key[0],
+        base_dir=layout["install"], target_manifest=layout["manifest"],
+    )
     # Only a backup remains and the install is missing: restore it.
     backup = layout["state"] / "backup-9.9.9"
     os.replace(layout["install"], backup)
@@ -345,10 +426,16 @@ def test_recovery_prefers_backup_for_an_incomplete_swapped_tree(layout, monkeypa
 
 
 @requires_windows
-def test_recovery_rolls_back_a_half_swapped_tree(layout, monkeypatch) -> None:
+def test_recovery_rolls_back_a_half_swapped_tree(
+    layout, monkeypatch, recovery_key
+) -> None:
     """Both trees present but the live one incomplete: restore the backup."""
 
     _no_registry(monkeypatch)
+    _write_signed_chain(
+        layout["state"], recovery_key[0],
+        base_dir=layout["install"], target_manifest=layout["manifest"],
+    )
     backup = layout["state"] / "backup-9.9.9"
     os.replace(layout["install"], backup)
     # A live tree that exists but is structurally incomplete (no marker file).

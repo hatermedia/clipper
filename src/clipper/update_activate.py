@@ -37,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -218,6 +219,51 @@ def _same_volume(a: Path, b: Path) -> bool:
             return False
 
 
+def _is_reparse(path: Path) -> bool:
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _nearest_existing(path: Path) -> Path:
+    current = Path(path)
+    while not current.exists() and current.parent != current:
+        current = current.parent
+    return current
+
+
+def _has_free_space(path: Path, needed: int) -> bool:
+    try:
+        free = shutil.disk_usage(_nearest_existing(path)).free
+    except OSError:
+        return False
+    return free >= max(0, int(needed))
+
+
+def _nested(a: Path, b: Path) -> bool:
+    """True when either path is inside the other (resolved)."""
+
+    try:
+        left = Path(a).resolve()
+        right = Path(b).resolve()
+    except OSError:
+        return True
+    try:
+        left.relative_to(right)
+        return True
+    except ValueError:
+        pass
+    try:
+        right.relative_to(left)
+        return True
+    except ValueError:
+        return False
+
+
 def _is_owned_install_dir(install_dir: Path) -> bool:
     """Prove the folder is a Clipper install before touching it.
 
@@ -324,6 +370,7 @@ def activate(
     base_version: str,
     state_root: Path,
     allow_carry_forward: bool = True,
+    base_manifest: dict | None = None,
 ) -> ActivationJournal:
     """Swap a verified *staging_dir* into *install_dir*, transactionally.
 
@@ -332,7 +379,9 @@ def activate(
       * the install is a proven Clipper install;
       * staging is on the same volume as the install;
       * no other activation journal is mid-flight;
-      * the staged tree already matches *target_manifest*.
+      * the staged tree already matches *target_manifest*;
+      * when *base_manifest* is supplied, the live tree matches it and the
+        target version is strictly newer than the base.
 
     On success the install contains the target payload plus carried-forward
     non-payload files, the registry version is updated, and the backup is removed.
@@ -350,12 +399,42 @@ def activate(
         raise ActivationBlocked(
             "The target folder is not a proven Clipper installation."
         )
+    if _is_reparse(install_dir) or _is_reparse(staging_dir) or _is_reparse(state_root):
+        raise ActivationBlocked(
+            "Activation refuses a linked, junctioned, or reparse-point root."
+        )
+    if _nested(install_dir, state_root):
+        raise ActivationBlocked(
+            "The transaction root and the install root must be separate."
+        )
     if not staging_dir.is_dir():
         raise ActivationError("The staged tree does not exist.")
     if not _same_volume(staging_dir, install_dir):
         raise ActivationBlocked(
             "The staged tree is on a different volume; a rename would not be atomic."
         )
+
+    try:
+        from .update import parse_version
+
+        if parse_version(version) <= parse_version(base_version):
+            raise ActivationBlocked(
+                "The target version must be strictly newer than the base version."
+            )
+    except ActivationBlocked:
+        raise
+    except Exception:
+        # A non-numeric label is handled by the caller's signed plan.
+        pass
+
+    if base_manifest is not None:
+        if str(base_manifest.get("version") or "") != base_version:
+            raise ActivationError(
+                "The signed base manifest does not match the journal's base version."
+            )
+        # Re-prove the live tree against the signed base immediately before the
+        # first rename; extras (Uninstall.exe, user files) are tolerated.
+        _verify_tree(install_dir, base_manifest)
 
     existing = read_journal(state_root)
     if existing is not None and existing.state in {STATE_PREPARED, STATE_SWAPPED, STATE_VERIFIED}:
@@ -367,8 +446,20 @@ def activate(
     _verify_tree(staging_dir, target_manifest)
 
     backup_dir = state_root / f"backup-{version}"
+    if _is_reparse(backup_dir):
+        raise ActivationBlocked("The backup path is a reparse point.")
     if backup_dir.exists():
         shutil.rmtree(backup_dir, ignore_errors=True)
+
+    carried_estimate = sum(
+        size
+        for relative, _path, size in iter_payload_tree(install_dir)
+        if relative not in {entry["path"] for entry in target_manifest["files"]}
+    )
+    if not _has_free_space(state_root, carried_estimate + 8 * 1024 * 1024):
+        raise ActivationBlocked(
+            "There is not enough free space to carry user files forward safely."
+        )
 
     journal = ActivationJournal(
         root=state_root,
@@ -426,7 +517,9 @@ def activate(
         # 4. Carry forward installer-generated and user files.
         carried = 0
         if allow_carry_forward:
-            carried = _carry_forward(backup_dir, install_dir, target_manifest)
+            carried = _carry_forward(
+                backup_dir, install_dir, target_manifest, base_manifest
+            )
 
         _write_registry_version(install_dir, version)
         shutil.rmtree(backup_dir, ignore_errors=True)
@@ -440,18 +533,34 @@ def activate(
         raise
 
 
-def _carry_forward(backup_dir: Path, install_dir: Path, target_manifest: dict) -> int:
+def _carry_forward(
+    backup_dir: Path,
+    install_dir: Path,
+    target_manifest: dict,
+    base_manifest: dict | None = None,
+) -> int:
     """Copy backup files that the target payload does not own.
 
     This keeps ``Uninstall.exe`` (written by NSIS, never shipped) and any file a
     user placed at the root, under ``bin/`` or under ``licenses/``. A file that
     collides with a payload path is never overwritten.
+
+    When *base_manifest* is supplied, a path the signed base declared but the
+    target no longer ships is a payload removal, not user data: it is never
+    resurrected. Without it only ``_internal/`` removals are inferred, which is
+    why the runner always passes the signed base.
     """
 
     owned = {entry["path"] for entry in target_manifest["files"]}
+    declared = (
+        {entry["path"] for entry in base_manifest["files"]}
+        if base_manifest is not None
+        else set()
+    )
+    removed = declared - owned
     carried = 0
     for relative, source, _size in iter_payload_tree(backup_dir):
-        if relative in owned:
+        if relative in owned or relative in removed:
             continue
         if relative.startswith("_internal/"):
             # Stale bundle files are payload, not user data: drop them so a
@@ -467,30 +576,54 @@ def _carry_forward(backup_dir: Path, install_dir: Path, target_manifest: dict) -
 
 
 def _roll_back(journal: ActivationJournal, *, reason: str) -> ActivationJournal:
-    """Restore the backup if the swap got far enough to need it."""
+    """Restore the backup if the swap got far enough to need it.
+
+    The failed live tree is moved aside, never deleted. If either rename cannot
+    happen, the journal stays in flight so the independent recovery path can
+    finish it; it is never relabelled as a completed rollback.
+    """
 
     install_dir = journal.install_dir
     backup_dir = journal.backup_dir
+
+    def unresolved(detail: str) -> ActivationJournal:
+        try:
+            return _advance(journal, journal.state, detail)
+        except OSError:
+            return journal
+
     try:
         if backup_dir.is_dir() and install_dir.is_dir():
-            # The install directory holds the new or a partial tree. Move it out
-            # of the way, then restore the backup. A rename can fail if a handle
-            # is open, so fall back to removal before giving up.
-            failed_dir = journal.root / f"failed-{journal.version}"
-            shutil.rmtree(failed_dir, ignore_errors=True)
+            failed_dir = _unique_failed_dir(journal.root, journal.version)
             try:
                 _replace(install_dir, failed_dir)
             except OSError:
-                shutil.rmtree(install_dir, ignore_errors=True)
-            _replace(backup_dir, install_dir)
+                return unresolved(f"{reason}; backup retained")
+            try:
+                _replace(backup_dir, install_dir)
+            except OSError:
+                return unresolved(f"{reason}; backup retained")
         elif backup_dir.is_dir() and not install_dir.is_dir():
-            _replace(backup_dir, install_dir)
+            try:
+                _replace(backup_dir, install_dir)
+            except OSError:
+                return unresolved(f"{reason}; backup retained")
     except OSError:
-        pass
+        return unresolved(f"{reason}; backup retained")
     try:
         return _advance(journal, STATE_ROLLED_BACK, reason)
     except OSError:
         return journal
+
+
+def _unique_failed_dir(root: Path, version: str) -> Path:
+    base = Path(root) / f"failed-{version}"
+    candidate = base
+    counter = 1
+    while candidate.exists():
+        candidate = base.with_name(f"{base.name}-{counter}")
+        counter += 1
+    return candidate
 
 
 # --------------------------------------------------------------------------- #
@@ -505,8 +638,110 @@ def recovery_needed(state_root: Path) -> bool:
     }
 
 
-def recover_interrupted_activation(state_root: Path) -> str:
+def _authority_for(state_root: Path, public_keys):
+    """Return the verified signed chain for *state_root*, or ``None``."""
+
+    keys = public_keys
+    if keys is None:
+        try:
+            from . import update
+
+            keys = update.UPDATE_PUBLIC_KEYS
+        except Exception:
+            keys = ()
+    try:
+        from . import update_recovery
+
+        return update_recovery.select_signed_authority(state_root, keys)
+    except Exception:
+        return None
+
+
+def _tree_matches_manifest(root: Path, manifest: dict) -> bool:
+    try:
+        _verify_tree(Path(root), manifest)
+    except (ActivationError, ManifestError, OSError):
+        return False
+    return True
+
+
+def _empty_dir(path: Path) -> bool:
+    try:
+        return Path(path).is_dir() and not any(Path(path).iterdir())
+    except OSError:
+        return False
+
+
+def _commit_recovered(
+    journal: ActivationJournal,
+    install_dir: Path,
+    backup_dir: Path,
+    authority,
+) -> str:
+    """Finish a verified swap: carry user files, drop the backup, clear journal."""
+
+    if backup_dir.is_dir():
+        try:
+            _carry_forward(
+                backup_dir,
+                install_dir,
+                authority.target_manifest,
+                authority.base_manifest,
+            )
+            shutil.rmtree(backup_dir)
+        except (OSError, ManifestError):
+            return "unresolved"
+    try:
+        _advance(journal, STATE_COMMITTED, "recovered: verified target is live")
+    except OSError:
+        return "unresolved"
+    clear_journal(journal.root)
+    return "committed"
+
+
+def _restore_verified_backup(
+    journal: ActivationJournal,
+    install_dir: Path,
+    backup_dir: Path,
+) -> str:
+    """Restore a signed-verified backup, moving any partial live tree aside."""
+
+    if install_dir.is_dir():
+        if _empty_dir(install_dir):
+            try:
+                install_dir.rmdir()
+            except OSError:
+                return "unresolved"
+        else:
+            failed_dir = _unique_failed_dir(journal.root, journal.version)
+            try:
+                _replace(install_dir, failed_dir)
+            except OSError:
+                return "unresolved"
+    try:
+        _replace(backup_dir, install_dir)
+    except OSError:
+        return "unresolved"
+    try:
+        _advance(journal, STATE_ROLLED_BACK, "recovered: restored signed base")
+    except OSError:
+        return "unresolved"
+    clear_journal(journal.root)
+    return "rolled_back"
+
+
+def recover_interrupted_activation(
+    state_root: Path,
+    *,
+    install_dir: Path | None = None,
+    public_keys=None,
+) -> str:
     """Resolve an interrupted activation. Safe to call at every launch.
+
+    The journal is only a routing hint: the fate of the transaction is decided
+    by the signed envelope (target) and the signed base manifest it records.
+    Nothing is renamed until the appropriate tree verifies, and an unverifiable
+    or ambiguous transaction is left untouched.
 
     Returns one of ``"none"``, ``"rolled_back"``, ``"committed"`` or
     ``"unresolved"``.
@@ -523,73 +758,73 @@ def recover_interrupted_activation(state_root: Path) -> str:
         clear_journal(state_root)
         return "none"
 
-    install_dir = journal.install_dir
-    backup_dir = journal.backup_dir
-    staging_dir = journal.staging_dir
+    install = Path(journal.install_dir)
+    backup_dir = Path(journal.backup_dir)
+    staging_dir = Path(journal.staging_dir)
 
-    # The journal state is the authority on how far the transaction got.
-    #
-    # prepared: the old install either moved to backup or is still live.
-    #           Nothing was swapped in, so restoring is always correct.
-    # swapped/verified: the new tree may be live. Commit only when the live tree
-    #           is structurally complete *and* the backup is still available to
-    #           finish carrying files forward.
-    if journal.state == STATE_PREPARED:
-        if backup_dir.is_dir() and not install_dir.is_dir():
+    # Exact-root discipline: the journal may only name this transaction's own
+    # directories. A mismatch is refused without moving anything.
+    try:
+        if install_dir is not None and install.resolve() != Path(install_dir).resolve():
+            return "unresolved"
+        if _is_reparse(install) or _is_reparse(backup_dir) or _is_reparse(staging_dir):
+            return "unresolved"
+        if _is_reparse(state_root):
+            return "unresolved"
+        if backup_dir.parent.resolve() != state_root.resolve():
+            return "unresolved"
+        if _nested(install, state_root):
+            return "unresolved"
+    except OSError:
+        return "unresolved"
+
+    authority = _authority_for(state_root, public_keys)
+    if authority is None:
+        # No signed chain means no authority to decide either way.
+        return "unresolved"
+
+    target_ok = install.is_dir() and _tree_matches_manifest(
+        install, authority.target_manifest
+    )
+    base_ok = backup_dir.is_dir()
+    if base_ok:
+        try:
+            from . import update_recovery
+
+            update_recovery.verify_backup_matches_manifest(
+                backup_dir, authority.base_manifest
+            )
+        except Exception:
+            base_ok = False
+
+    if target_ok:
+        return _commit_recovered(journal, install, backup_dir, authority)
+
+    if journal.state == STATE_PREPARED and install.is_dir():
+        # Nothing was swapped in: if the live tree is still the signed base,
+        # only the journal is stale. Clearing it mutates nothing else.
+        live_is_base = _tree_matches_manifest(install, authority.base_manifest)
+        if live_is_base and not backup_dir.is_dir():
             try:
-                _replace(backup_dir, install_dir)
+                _advance(journal, STATE_ROLLED_BACK, "recovered: live base untouched")
             except OSError:
                 return "unresolved"
-        _advance(journal, STATE_ROLLED_BACK, "recovered: nothing was activated")
-        clear_journal(state_root)
-        return "rolled_back"
-
-    # swapped / verified: prefer committing a genuinely complete live tree.
-    if install_dir.is_dir() and _install_looks_complete(install_dir):
-        try:
-            if backup_dir.is_dir():
-                _carry_forward(backup_dir, install_dir, {"files": []})
-                shutil.rmtree(backup_dir, ignore_errors=True)
-            clear_journal(state_root)
-            return "committed"
-        except (OSError, ActivationError):
-            return "unresolved"
-
-    # Otherwise restore the previous install.
-    if backup_dir.is_dir():
-        try:
-            if install_dir.is_dir():
-                failed = journal.root / f"failed-{journal.version}"
-                shutil.rmtree(failed, ignore_errors=True)
-                _replace(install_dir, failed)
-            _replace(backup_dir, install_dir)
-            _advance(journal, STATE_ROLLED_BACK, "recovered: restored previous install")
             clear_journal(state_root)
             return "rolled_back"
-        except OSError:
+        # Both an old live tree and a backup present is ambiguous.
+        if live_is_base and backup_dir.is_dir():
             return "unresolved"
+        return "unresolved"
 
-    # Nothing live and no backup: the staged tree is all that remains.
-    if staging_dir.is_dir() and not install_dir.is_dir():
-        _advance(journal, STATE_ROLLED_BACK, "recovered: nothing was activated")
-        clear_journal(state_root)
-        return "rolled_back"
+    if base_ok and (not install.exists() or _empty_dir(install)):
+        return _restore_verified_backup(journal, install, backup_dir)
+
+    if base_ok and install.is_dir():
+        # A partial live tree is moved aside, never deleted, and only after the
+        # backup proved to be the signed base.
+        return _restore_verified_backup(journal, install, backup_dir)
 
     return "unresolved"
-
-
-def _install_looks_complete(install_dir: Path) -> bool:
-    """Cheap completeness probe used only during recovery.
-
-    Recovery cannot re-download the target manifest, so it checks the structural
-    markers a complete install always has rather than claiming a full hash
-    verification it cannot perform offline. Full verification happens in
-    :func:`activate`, before the journal is written.
-    """
-
-    exe = install_dir / "Clipper.exe"
-    marker = install_dir / "_internal" / "clipper" / "__init__.py"
-    return exe.is_file() and marker.is_file()
 
 
 # --------------------------------------------------------------------------- #

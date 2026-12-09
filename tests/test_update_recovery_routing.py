@@ -7,13 +7,14 @@ directory, and that nothing in the shipped launchers pretends otherwise.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 from pathlib import Path
 
 import pytest
 
-from clipper import update, update_activate, update_manifest
+from clipper import signing, update, update_activate, update_manifest
 
 ROOT = Path(__file__).resolve().parents[1]
 requires_windows = pytest.mark.skipif(
@@ -35,7 +36,7 @@ def _install(root: Path, tag: str) -> Path:
     return root
 
 
-def _enter_window(tmp_path: Path) -> dict:
+def _enter_window(tmp_path: Path, secret: bytes) -> dict:
     """Reproduce the exact state after the install->backup rename, before swap."""
 
     install = _install(tmp_path / "install", "old")
@@ -43,6 +44,26 @@ def _enter_window(tmp_path: Path) -> dict:
     state = tmp_path / "state"
     state.mkdir()
     manifest = update_manifest.build_manifest(staged, "9.9.9")
+    base_manifest = update_manifest.build_manifest(install, "9.9.8")
+    base_bytes = update_manifest.canonical_manifest_bytes(base_manifest)
+    (state / "ClipperManifest-9.9.8.json").write_bytes(base_bytes)
+    envelope = {
+        "schema": 1,
+        "kind": "clipper-update-payload",
+        "base_version": "9.9.8",
+        "target_version": "9.9.9",
+        "base_manifest_sha256": update_manifest.manifest_digest(base_manifest),
+        "target_manifest_sha256": update_manifest.manifest_digest(manifest),
+        "target_manifest": manifest,
+    }
+    envelope_bytes = update_manifest.canonical_manifest_bytes(envelope)
+    (state / "ClipperPayload-9.9.9.json").write_bytes(envelope_bytes)
+    sums = (
+        f"{hashlib.sha256(envelope_bytes).hexdigest()}  ClipperPayload-9.9.9.json\n"
+        f"{hashlib.sha256(base_bytes).hexdigest()}  ClipperManifest-9.9.8.json\n"
+    ).encode()
+    (state / "SHA256SUMS-9.9.9.txt").write_bytes(sums)
+    (state / "SHA256SUMS-9.9.9.txt.sig").write_bytes(signing.sign(secret, sums))
     backup = state / "backup-9.9.9"
     os.replace(install, backup)
     update_activate._write_journal(
@@ -60,11 +81,19 @@ def _enter_window(tmp_path: Path) -> dict:
     return {"install": install, "staged": staged, "state": state, "backup": backup}
 
 
+@pytest.fixture()
+def recovery_key(monkeypatch):
+    secret = os.urandom(32)
+    public = signing.public_key(secret).hex()
+    monkeypatch.setattr(update, "UPDATE_PUBLIC_KEYS", (public,))
+    return secret
+
+
 @requires_windows
-def test_no_executable_is_reachable_during_the_swap_window(tmp_path: Path) -> None:
+def test_no_executable_is_reachable_during_the_swap_window(tmp_path: Path, recovery_key) -> None:
     """This is the concrete reason recovery cannot depend on Clipper.exe."""
 
-    state = _enter_window(tmp_path)
+    state = _enter_window(tmp_path, recovery_key)
     assert not state["install"].is_dir()
     assert not (state["install"] / "Clipper.exe").is_file()
     # The executable exists, but only inside the backup directory.
@@ -72,8 +101,8 @@ def test_no_executable_is_reachable_during_the_swap_window(tmp_path: Path) -> No
 
 
 @requires_windows
-def test_recovery_is_possible_from_the_state_root(tmp_path: Path) -> None:
-    state = _enter_window(tmp_path)
+def test_recovery_is_possible_from_the_state_root(tmp_path: Path, recovery_key) -> None:
+    state = _enter_window(tmp_path, recovery_key)
     assert update_activate.recovery_needed(state["state"]) is True
     assert update_activate.recover_interrupted_activation(state["state"]) == "rolled_back"
     assert (state["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 40

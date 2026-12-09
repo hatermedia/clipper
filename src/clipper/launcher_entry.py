@@ -38,12 +38,19 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import stat
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 CONFIG_NAME = "launcher.json"
+OUTCOME_SCHEMA = 1
+OUTCOME_KIND = "compact-apply-outcome"
+OUTCOME_DIR = "outcomes"
+_SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 
 # Trusted release keys are pinned at build time into a generated module that ships
 # inside the launcher. The provisioned config may NOT supply or extend them: a
@@ -80,6 +87,34 @@ def default_config_path() -> Path:
     return Path(sys.executable).resolve().parent / CONFIG_NAME
 
 
+def _is_reparse(path: Path) -> bool:
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _nested(a: Path, b: Path) -> bool:
+    try:
+        left = Path(a).resolve()
+        right = Path(b).resolve()
+        try:
+            left.relative_to(right)
+            return True
+        except ValueError:
+            pass
+        try:
+            right.relative_to(left)
+            return True
+        except ValueError:
+            return False
+    except OSError:
+        return True
+
+
 def load_config(path: Path | None = None) -> ProvisionedConfig:
     """Read the provisioned config. Refuses anything incomplete or unsafe."""
 
@@ -98,6 +133,22 @@ def load_config(path: Path | None = None) -> ProvisionedConfig:
     transaction_root = str(raw.get("transaction_root") or "").strip()
     if not install_dir or not transaction_root:
         raise EntryError("launcher config is missing required paths")
+    install_path = Path(install_dir)
+    transaction_path = Path(transaction_root)
+    if not install_path.is_absolute() or not transaction_path.is_absolute():
+        raise EntryError("launcher config paths must be absolute")
+    if _is_reparse(install_path) or _is_reparse(transaction_path):
+        raise EntryError("launcher config points at a reparse point")
+    if _nested(install_path, transaction_path):
+        raise EntryError("launcher config paths must be separate")
+    exe_name = str(raw.get("exe_name") or "Clipper.exe")
+    if (
+        not exe_name
+        or Path(exe_name).name != exe_name
+        or any(char in exe_name for char in ("/", "\\", ":"))
+        or exe_name in {".", ".."}
+    ):
+        raise EntryError("launcher config exe_name is unsafe")
 
     keys = raw.get("public_keys") or []
     if not isinstance(keys, list):
@@ -134,11 +185,11 @@ def load_config(path: Path | None = None) -> ProvisionedConfig:
         enabled = False
 
     return ProvisionedConfig(
-        install_dir=Path(install_dir),
-        transaction_root=Path(transaction_root),
+        install_dir=install_path,
+        transaction_root=transaction_path,
         public_keys=keys,
         recovery_enabled=enabled,
-        exe_name=str(raw.get("exe_name") or "Clipper.exe"),
+        exe_name=exe_name,
     )
 
 
@@ -164,32 +215,75 @@ def launch(config: ProvisionedConfig, *, argv: list[str] | None = None) -> int:
     return int(completed.returncode)
 
 
+def _legacy_signed_inputs(config: ProvisionedConfig):
+    """Signed manifest-only transaction inputs (no compact envelope).
+
+    This is the pre-compact recovery chain: one manifest on disk, listed in a
+    signature-verified checksums file. It is still signed; an unsigned manifest is
+    never accepted.
+    """
+
+    from clipper.update_recovery import (
+        RecoveryTrustError,
+        default_inputs,
+        verify_signed_manifest,
+    )
+
+    candidates = []
+    for manifest in sorted(Path(config.transaction_root).glob("ClipperManifest-*.json")):
+        name = manifest.name
+        if not (name.startswith("ClipperManifest-") and name.endswith(".json")):
+            continue
+        version = name[len("ClipperManifest-") : -len(".json")]
+        if not _SAFE_VERSION.fullmatch(version):
+            continue
+        inputs = default_inputs(config.transaction_root, version)
+        if not inputs.checksums_path.is_file():
+            continue
+        try:
+            verify_signed_manifest(inputs, config.public_keys)
+        except (RecoveryTrustError, OSError):
+            continue
+        candidates.append(inputs)
+    if not candidates:
+        raise RecoveryTrustError("no signed manifest in the transaction root verifies")
+    if len(candidates) > 1:
+        raise RecoveryTrustError("multiple signed manifests are present")
+    return candidates[0]
+
+
 def recover(config: ProvisionedConfig, *, apply: bool) -> dict:
-    """Run authenticated recovery. Delegates all trust checks to the package."""
+    """Run authenticated recovery. Delegates all trust checks to the package.
 
-    from clipper.update_recovery import default_inputs, recover as _recover
+    A compact transaction is recovered through the signed envelope, with the
+    backup manifest selected by the base digest the envelope records. A
+    manifest-only (pre-compact) transaction falls back to its one signed manifest;
+    an unsigned or ambiguous transaction is refused.
+    """
 
-    # The signed manifest filename carries the version; prefer it over the journal
-    # so a cleared or edited journal cannot point at the wrong trust anchor.
-    version = None
-    for candidate in config.transaction_root.glob("ClipperManifest-*.json"):
-        version = candidate.stem.split("-", 1)[1]
-        break
-    if version is None:
-        journal_path = config.transaction_root / "activation.json"
-        if journal_path.is_file():
-            try:
-                journal = json.loads(journal_path.read_text(encoding="utf-8-sig"))
-                version = str(journal.get("version") or "") or None
-            except (OSError, ValueError):
-                version = None
-    if version is None:
-        raise EntryError("no signed manifest is present in the transaction root")
+    from clipper.update_recovery import (
+        RecoveryTrustError,
+        TrustedInputs,
+        recover as _recover,
+        select_signed_authority,
+    )
 
+    try:
+        authority = select_signed_authority(
+            config.transaction_root, config.public_keys
+        )
+    except RecoveryTrustError:
+        inputs = _legacy_signed_inputs(config)
+    else:
+        inputs = TrustedInputs(
+            authority.base_manifest_path,
+            authority.checksums_path,
+            authority.signature_path,
+        )
     return _recover(
         install_dir=config.install_dir,
         transaction_root=config.transaction_root,
-        inputs=default_inputs(config.transaction_root, version),
+        inputs=inputs,
         public_keys=config.public_keys,
         apply=apply,
     )
@@ -203,12 +297,99 @@ def _install_has_provenance(install_dir: Path) -> bool:
     old version and then backed up.
     """
 
+    return _installed_version(install_dir) is not None
+
+
+def _installed_version(install_dir: Path) -> str | None:
     info = Path(install_dir) / "BUILD_INFO.txt"
     try:
         first = info.read_text(encoding="utf-8", errors="replace").splitlines()[0]
     except (OSError, IndexError):
+        return None
+    value = first.strip()
+    if not value.lower().startswith("clipper "):
+        return None
+    version = value.split(None, 1)[1].strip() if len(value.split(None, 1)) > 1 else ""
+    if not version or not _SAFE_VERSION.fullmatch(version):
+        return None
+    return version
+
+
+def _version_tuple(value: str) -> tuple[int, ...] | None:
+    try:
+        from clipper.update import parse_version
+
+        return parse_version(value)
+    except Exception:
+        return None
+
+
+def _version_is_newer(candidate: str, current: str) -> bool:
+    left = _version_tuple(candidate)
+    right = _version_tuple(current)
+    if left is None or right is None:
         return False
-    return first.strip().lower().startswith("clipper ") and len(first.strip()) > len("Clipper ")
+    return left > right
+
+
+def _signed_authority(config: ProvisionedConfig):
+    """Return the verified signed chain for this transaction, or raise."""
+
+    from clipper.update_recovery import RecoveryTrustError, select_signed_authority
+
+    try:
+        return select_signed_authority(config.transaction_root, config.public_keys)
+    except RecoveryTrustError as exc:
+        raise EntryError(f"staged update failed verification: {exc}") from exc
+
+
+def _outcome_path(config: ProvisionedConfig, version: str) -> Path:
+    safe = version if _SAFE_VERSION.fullmatch(version or "") else "unknown"
+    return Path(config.transaction_root) / OUTCOME_DIR / f"apply-{safe}.json"
+
+
+def _write_apply_outcome(config: ProvisionedConfig, result: dict) -> Path:
+    """Write a plain-data, durable apply outcome keyed by release version."""
+
+    version = str(result.get("version") or "")
+    target = _outcome_path(config, version)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": OUTCOME_SCHEMA,
+        "kind": OUTCOME_KIND,
+        "version": version,
+        "base_version": str(result.get("base_version") or ""),
+        "status": str(result.get("status") or ("applied" if result.get("applied") else "failed")),
+        "applied": bool(result.get("applied")),
+        "relaunched": bool(result.get("relaunched")),
+        "verified_files": int(result.get("verified_files") or 0),
+        "base_verified_files": int(result.get("base_verified_files") or 0),
+        "detail": str(result.get("detail") or "")[:500],
+        "install_dir": str(config.install_dir),
+        "transaction_root": str(config.transaction_root),
+        "recorded_at": time.time(),
+    }
+    partial = target.with_suffix(".json.part")
+    partial.write_text(
+        json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+    )
+    os.replace(partial, target)
+    return target
+
+
+def _rescue_version(config: ProvisionedConfig) -> str:
+    """Best-effort version label for an outcome written after a refusal."""
+
+    try:
+        for candidate in sorted(Path(config.transaction_root).glob("ClipperPayload-*.json")):
+            name = candidate.name
+            if name.startswith("ClipperPayload-") and name.endswith(".json"):
+                value = name[len("ClipperPayload-") : -len(".json")]
+                if _SAFE_VERSION.fullmatch(value):
+                    return value
+    except OSError:
+        pass
+    return ""
 
 
 def _pid_alive(pid: int) -> bool:
@@ -275,42 +456,6 @@ def _spawn_app(config: ProvisionedConfig) -> bool:
     return True
 
 
-def _authenticated_base_manifest(config: ProvisionedConfig, envelope: dict) -> dict:
-    """Return the signed manifest that describes the tree being replaced.
-
-    The compact scheme authenticates the *target* payload through the signed
-    envelope. The old tree needs the same treatment before it becomes the
-    rollback backup, so this binds it to the base digest and version the signed
-    envelope records. A tree that does not match is never adopted as the
-    known-good old version.
-    """
-
-    from clipper.update_manifest import (
-        ManifestError,
-        load_manifest_bytes,
-        manifest_digest,
-    )
-
-    expected_digest = str(envelope.get("base_manifest_sha256") or "")
-    base_version = str(envelope.get("base_version") or "")
-    if not expected_digest or not base_version:
-        raise EntryError("the signed update does not name the old version it replaces")
-
-    for candidate in sorted(config.transaction_root.glob("ClipperManifest-*.json")):
-        try:
-            manifest = load_manifest_bytes(candidate.read_bytes())
-        except (OSError, ManifestError):
-            continue
-        if str(manifest.get("version")) != base_version:
-            continue
-        if manifest_digest(manifest) != expected_digest:
-            continue
-        return manifest
-    raise EntryError(
-        "the signed manifest for the old version is missing or does not match"
-    )
-
-
 def apply_staged_update(
     config: ProvisionedConfig,
     *,
@@ -325,16 +470,18 @@ def apply_staged_update(
     deliberately separate from recovery and never trusts the mutable journal for
     planning:
 
-    * it reads the signed manifest, checksums, and signature from the transaction
-      root and verifies them against the pinned keys, before and after the wait;
+    * it selects the signed envelope from the transaction root and verifies it
+      against the pinned keys, then selects the base manifest by the digest the
+      envelope records, before and after the wait;
     * it never calls the journal-driven repair path during planning;
     * it waits for the running app to exit, so the install directory is not
       replaced while Clipper is using it;
     * after the wait it re-verifies the stage again and re-binds the exact
       intended version, so files changed during the wait cannot slip through;
     * it requires the current install to carry real provenance (a BUILD_INFO
-      naming a version) and to match the signed manifest for the old version
-      before treating it as the known-good old tree;
+      naming a version) and to match the signed base manifest before treating it
+      as the known-good old tree, and refuses a replayed (not strictly newer)
+      version;
     * it never deletes: the previous tree becomes the journaled backup, and an
       interrupted swap is recovered by the independent `recover` path.
 
@@ -345,83 +492,131 @@ def apply_staged_update(
     the caller can tell the user to open Clipper themselves.
 
     With ``apply=False`` it performs all validation and returns the plan, which is
-    what the desktop uses to decide whether to show the button.
+    what the desktop uses to decide whether to show the button. Only a real apply
+    writes a durable ``outcomes/apply-<version>.json`` record.
     """
 
+    if not apply:
+        return _apply_staged_update(
+            config,
+            wait_pid=wait_pid,
+            wait_timeout=wait_timeout,
+            apply=False,
+            relaunch=relaunch,
+        )
+    try:
+        result = _apply_staged_update(
+            config,
+            wait_pid=wait_pid,
+            wait_timeout=wait_timeout,
+            apply=True,
+            relaunch=relaunch,
+        )
+    except BaseException as exc:
+        # Record the refusal/failure as plain data, then preserve the exception.
+        try:
+            _write_apply_outcome(
+                config,
+                {
+                    "version": _rescue_version(config),
+                    "status": "refused" if isinstance(exc, EntryError) else "failed",
+                    "applied": False,
+                    "detail": f"{type(exc).__name__}: {exc}",
+                },
+            )
+        except OSError:
+            pass
+        raise
+    try:
+        result["outcome_path"] = str(_write_apply_outcome(config, result))
+    except OSError as exc:
+        result["outcome_error"] = str(exc)
+    return result
+
+
+def _apply_staged_update(
+    config: ProvisionedConfig,
+    *,
+    wait_pid: int,
+    wait_timeout: float,
+    apply: bool,
+    relaunch: bool,
+) -> dict:
     from clipper.update_activate import (
         STATE_COMMITTED,
         ActivationBlocked,
         ActivationError,
         activate,
     )
-    from clipper.update_recovery import (
-        default_inputs,
-        verify_backup_matches_manifest,
-        verify_signed_envelope,
-    )
+    from clipper.update_manifest import manifest_digest
+    from clipper.update_recovery import verify_backup_matches_manifest
 
-    staging_root = config.transaction_root / "staged"
+    staging_root = Path(config.transaction_root) / "staged"
     if not staging_root.is_dir():
         raise EntryError("no staged update is available to apply")
+    if _is_reparse(config.install_dir) or _is_reparse(staging_root):
+        raise EntryError("the install or stage is a reparse point; refusing")
+    if _is_reparse(config.transaction_root):
+        raise EntryError("the transaction root is a reparse point; refusing")
+    if _nested(config.install_dir, config.transaction_root):
+        raise EntryError("the install and transaction roots must be separate")
 
-    # Trust chain for a compact update:
-    #   1. the signed checksums list the envelope (and the base manifest);
-    #   2. the envelope carries the target manifest and its digest;
-    #   3. the staged tree must match that target manifest.
-    # The runner therefore verifies the envelope, not a "target manifest file",
-    # because the compact scheme never signs a standalone target manifest.
-    envelope_path = None
-    for candidate in config.transaction_root.glob("ClipperPayload-*.json"):
-        envelope_path = candidate
-        break
-    if envelope_path is None:
-        raise EntryError("no signed envelope is present in the transaction root")
-    version = envelope_path.stem.split("-", 1)[1]
-
-    inputs = default_inputs(config.transaction_root, version)
-    try:
-        target_manifest = verify_signed_envelope(inputs, envelope_path, config.public_keys)
-    except Exception as exc:  # noqa: BLE001 - surface trust failures as EntryError
-        raise EntryError(f"staged update failed verification: {exc}") from exc
+    authority = _signed_authority(config)
+    version = authority.version
+    target_manifest = authority.target_manifest
+    base_manifest = authority.base_manifest
     if str(target_manifest.get("version")) != version:
-        raise EntryError("envelope target manifest version does not match its filename")
+        raise EntryError("signed envelope target manifest version does not match")
+    if not _version_is_newer(version, authority.base_version):
+        raise EntryError("the update target is not newer than its base version")
+    installed = _installed_version(config.install_dir)
+    if installed is None:
+        raise EntryError("the current install has no version provenance; refusing")
+    if not _version_is_newer(version, installed):
+        raise EntryError(
+            f"Clipper {version} is not newer than the installed {installed}; refusing"
+        )
 
     try:
         verified = verify_backup_matches_manifest(
             staging_root, target_manifest, allow_extra=True
         )
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001 - every mismatch is a refusal
         raise EntryError(f"staged tree does not match the signed manifest: {exc}") from exc
 
     plan = {
         "action": "activate",
         "version": version,
+        "base_version": authority.base_version,
         "verified_files": verified,
         "staging_root": str(staging_root),
         "install_dir": str(config.install_dir),
         "applied": False,
         "relaunched": False,
+        "status": "validated",
     }
     if not apply:
         return plan
 
-    # Wait for the app to exit, then re-verify: the stage or the envelope could
-    # have changed in the window between planning and the swap.
+    # Wait for the app to exit, then re-verify: the stage or the signed chain
+    # could have changed in the window between planning and the swap.
     if not _wait_for_exit(wait_pid, wait_timeout):
         raise EntryError("Clipper did not exit; refusing to replace the install")
 
     try:
-        envelope_bytes = envelope_path.read_bytes()
-        target_manifest = verify_signed_envelope(inputs, envelope_path, config.public_keys)
-        if str(target_manifest.get("version")) != version:
-            raise EntryError("signed envelope changed while waiting; refusing to install")
-        verify_backup_matches_manifest(staging_root, target_manifest, allow_extra=False)
-        # Parse the exact bytes that were just verified, and refuse if the file
-        # changed underneath the check, so the base it names cannot be swapped in
-        # the gap between verification and planning.
-        if envelope_path.read_bytes() != envelope_bytes:
-            raise EntryError("signed envelope changed while waiting; refusing to install")
-        envelope = json.loads(envelope_bytes.decode("utf-8"))
+        after = _signed_authority(config)
+        if (
+            after.envelope_path.resolve() != authority.envelope_path.resolve()
+            or after.base_manifest_path.resolve()
+            != authority.base_manifest_path.resolve()
+            or manifest_digest(after.target_manifest)
+            != manifest_digest(target_manifest)
+            or manifest_digest(after.base_manifest) != manifest_digest(base_manifest)
+        ):
+            raise EntryError("the signed update changed while waiting; refusing to install")
+        verify_backup_matches_manifest(
+            staging_root, target_manifest, allow_extra=False
+        )
     except EntryError:
         raise
     except Exception as exc:  # noqa: BLE001
@@ -432,7 +627,9 @@ def apply_staged_update(
     # old-version manifest the envelope authenticated.
     if not _install_has_provenance(config.install_dir):
         raise EntryError("the current install has no version provenance; refusing")
-    base_manifest = _authenticated_base_manifest(config, envelope)
+    installed = _installed_version(config.install_dir)
+    if installed is None or not _version_is_newer(version, installed):
+        raise EntryError("the current install is not older than the signed target")
     try:
         base_verified = verify_backup_matches_manifest(
             config.install_dir, base_manifest, allow_extra=True
@@ -450,6 +647,7 @@ def apply_staged_update(
             version=version,
             base_version=str(base_manifest.get("version") or ""),
             state_root=config.transaction_root,
+            base_manifest=base_manifest,
         )
     except (ActivationError, ActivationBlocked) as exc:
         # Activation restores the old tree before raising, so the previous app is
@@ -458,6 +656,7 @@ def apply_staged_update(
 
     plan["applied"] = result.state == STATE_COMMITTED
     plan["state"] = result.state
+    plan["status"] = "applied" if plan["applied"] else str(result.state)
     plan["base_verified_files"] = base_verified
     if not plan["applied"]:
         return plan
@@ -469,6 +668,7 @@ def apply_staged_update(
             config.install_dir, target_manifest, allow_extra=True
         )
     except Exception as exc:  # noqa: BLE001
+        plan["status"] = "applied"
         plan["relaunch_error"] = f"committed tree failed verification: {exc}"
         return plan
 
@@ -563,8 +763,12 @@ def main(argv: list[str] | None = None) -> int:
             # like a silent no-op.
             relaunch_error = result.get("relaunch_error")
             payload = {"applied": bool(result.get("applied")), **{
-                k: result.get(k) for k in ("version", "verified_files", "state", "relaunched")
+                k: result.get(k) for k in (
+                    "version", "verified_files", "state", "status", "relaunched",
+                    "outcome_path", "outcome_error",
+                )
             }}
+            payload = {k: v for k, v in payload.items() if v is not None}
             if relaunch_error:
                 payload["relaunch_error"] = relaunch_error
             return emit(payload, 3 if relaunch_error and result.get("applied") else 0)

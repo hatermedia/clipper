@@ -657,6 +657,7 @@ def test_stage_refuses_removal_outside_app_bundle(
         envelope=envelope,
         plan_summary={},
         payload_bytes=bundle["archive"].stat().st_size,
+        install_root=install,
     )
     with pytest.raises(update.CompactUpdateUnavailable):
         update.stage_compact_update(plan, bundle["archive"], tmp_path / "work")
@@ -672,7 +673,7 @@ def test_stage_refuses_installer_generated_overwrite(
     plan = update.CompactPlan(
         True, "eligible", release=_release(bundle),
         base_manifest=bundle["base_manifest"], envelope=envelope,
-        plan_summary={}, payload_bytes=1,
+        plan_summary={}, payload_bytes=1, install_root=install,
     )
     with pytest.raises(update.CompactUpdateUnavailable):
         update.stage_compact_update(plan, bundle["archive"], tmp_path / "work")
