@@ -1,5 +1,5 @@
-﻿# start-preflight.ps1 - disposable CA + leaf, runner hosts mapping, same-version
-# loopback probe on 127.0.0.1:443. Reverted by stop-preflight.ps1.
+﻿# start-preflight.ps1 - disposable self-signed leaf, runner hosts mapping,
+# same-version loopback probe on 127.0.0.1:443. Reverted by stop-preflight.ps1.
 
 param(
     [string]$StateDir = (Join-Path $env:RUNNER_TEMP 'clipper-preflight\loopback'),
@@ -16,9 +16,16 @@ $errPath = Join-Path $StateDir 'loopback.err.txt'
 $certPem = Join-Path $StateDir 'loopback-cert.pem'
 $keyPem = Join-Path $StateDir 'loopback-key.pem'
 $caPem = Join-Path $StateDir 'loopback-ca.pem'
+$cerPath = Join-Path $StateDir 'loopback-cert.cer'
+$stepLog = Join-Path $StateDir 'start-steps.log'
 $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $hostsBackup = Join-Path $StateDir 'hosts.backup'
 
+function Step { param([string]$M)
+    $line = "$([DateTime]::UtcNow.ToString('o')) $M"
+    Add-Content -LiteralPath $stepLog -Value $line -Encoding utf8
+    Write-Host $line
+}
 function Find-Python {
     foreach ($name in @('python', 'python3', 'py')) {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -26,11 +33,12 @@ function Find-Python {
     }
     return $null
 }
+
 $python = Find-Python
 if (-not $python) { throw 'python not found' }
 if (-not (Test-Path -LiteralPath $hosts)) { throw ('hosts file missing: ' + $hosts) }
 
-Write-Host 'start: create cert'
+Step 'cert-create'
 $rsa = [System.Security.Cryptography.RSA]::Create(2048)
 $san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
 [void]$san.AddDnsName('api.github.com')
@@ -46,45 +54,45 @@ $req.CertificateExtensions.Add($san.Build())
 $cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
 $pfx = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, '')
 $cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, '', [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
-Write-Host 'start: trust cert'
-$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
-$rootStore.Open('ReadWrite')
-try { $rootStore.Add($cert) } finally { $rootStore.Close() }
 
+Step 'cert-export'
 $pkcs8 = $rsa.ExportPkcs8PrivateKey()
 $keyText = "-----BEGIN PRIVATE KEY-----`n" + [Convert]::ToBase64String($pkcs8, [Base64FormattingOptions]::InsertLineBreaks) + "`n-----END PRIVATE KEY-----`n"
 $certText = $cert.ExportCertificatePem() + "`n"
-$caText = $certText
 [IO.File]::WriteAllText($keyPem, $keyText, (New-Object System.Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText($certPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host 'start: write ca pem'
-[IO.File]::WriteAllText($caPem, $caText, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($caPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+
+Step 'cert-trust'
+$add = & certutil.exe -addstore -user Root $cerPath 2>&1
+if ($LASTEXITCODE -ne 0) { throw ('certutil addstore failed: ' + (($add | Out-String).Trim())) }
 
 $initial = [ordered]@{
     pid = 0; port = $Port; ca_thumbprint = $cert.Thumbprint; leaf_thumbprint = $cert.Thumbprint
-    hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem
+    hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem; cer_path = $cerPath
     access_log = $accessPath; ready_file = $readyPath; out_log = $outPath; err_log = $errPath
 }
-Write-Host 'start: write initial state'
+Step 'state-initial'
 $initial | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
 
-Write-Host 'start: map hosts'
+Step 'hosts-copy'
 Copy-Item -LiteralPath $hosts -Destination $hostsBackup -Force
+Step 'hosts-append'
 $hostsText = [IO.File]::ReadAllText($hosts)
 $append = ''
 foreach ($name in @('api.github.com', 'github.com')) {
     if ($hostsText -notmatch ('(?m)^\s*127\.0\.0\.1\s+' + [regex]::Escape($name) + '\s*$')) {
-        $append += ("
-127.0.0.1 " + $name)
+        $append += ("`r`n127.0.0.1 " + $name)
     }
 }
-if ($append) { [IO.File]::AppendAllText($hosts, $append + "
-") }
+if ($append) { [IO.File]::AppendAllText($hosts, $append + "`r`n") }
+Step 'dns-flush'
 & ipconfig /flushdns | Out-Null
 
 $serverScript = Join-Path $PSScriptRoot 'loopback_probe.py'
 $arg = '"{0}" --cert "{1}" --key "{2}" --access-log "{3}" --ready-file "{4}" --port {5}' -f $serverScript, $certPem, $keyPem, $accessPath, $readyPath, $Port
-Write-Host 'start: launch probe'
+Step 'server-start'
 $proc = Start-Process -FilePath $python -ArgumentList $arg -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
 
 $deadline = (Get-Date).AddSeconds(40)
@@ -100,23 +108,20 @@ if (-not $ready) {
     if (Test-Path -LiteralPath $errPath) { $err = Get-Content -LiteralPath $errPath -Raw }
     throw ('loopback probe did not start: ' + $err)
 }
-Write-Host 'start: resolve check'
-$resolved = @()
-try {
-    $resolved = @(Resolve-DnsName 'api.github.com' -Type A -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | ForEach-Object { [string]$_.IPAddress })
-} catch { }
-if ($resolved -notcontains '127.0.0.1') {
+
+Step 'loopback-check'
+$curl = & curl.exe --noproxy "*" --silent --show-error --max-time 10 'https://api.github.com/repos/hatermedia/clipper/releases/tags/v0.9.10' 2>&1
+if ($LASTEXITCODE -ne 0) {
     try { Stop-Process -Id $proc.Id -Force } catch { }
-    throw ('api.github.com did not resolve to 127.0.0.1 (got: ' + ($resolved -join ',') + ')')
+    throw ('loopback HTTPS check failed: ' + (($curl | Out-String).Trim()))
 }
 
+Step 'state-final'
 $state = [ordered]@{
     pid = $proc.Id; port = $Port; ca_thumbprint = $cert.Thumbprint; leaf_thumbprint = $cert.Thumbprint
-    hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem
+    hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem; cer_path = $cerPath
     access_log = $accessPath; ready_file = $readyPath; out_log = $outPath; err_log = $errPath
 }
 $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
+Step 'done'
 return
-
-
-

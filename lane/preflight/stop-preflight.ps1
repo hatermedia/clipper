@@ -1,5 +1,5 @@
 ﻿# stop-preflight.ps1 - stop the probe and prove runner-local cleanup.
-# Writes cleanup.json with booleans; the caller fails closed if any is false.
+# Writes cleanup.json; returns $true only when every check passed.
 
 param(
     [string]$StateDir = (Join-Path $env:RUNNER_TEMP 'clipper-preflight\loopback')
@@ -29,21 +29,10 @@ $caRemoved = $true
 $leafRemoved = $true
 foreach ($thumb in @([string]$state.ca_thumbprint, [string]$state.leaf_thumbprint)) {
     if (-not $thumb) { continue }
-    $still = $false
-    foreach ($storeName in @('Root', 'My')) {
-        try {
-            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'CurrentUser')
-            $store.Open('ReadWrite')
-            try {
-                $found = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumb })
-                foreach ($c in $found) { $store.Remove($c) }
-            } finally { $store.Close() }
-            $check = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'CurrentUser')
-            $check.Open('ReadOnly')
-            try { if (@($check.Certificates | Where-Object { $_.Thumbprint -eq $thumb }).Count -gt 0) { $still = $true } } finally { $check.Close() }
-        } catch { $still = $true }
-    }
-    if ($thumb -eq [string]$state.ca_thumbprint) { $caRemoved = -not $still } else { $leafRemoved = -not $still }
+    foreach ($storeName in @('Root', 'My')) { & certutil.exe -delstore -user $storeName $thumb | Out-Null }
+    $still = @(Get-ChildItem -Path 'Cert:\CurrentUser\Root', 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+        Where-Object { $_.Thumbprint -eq $thumb })
+    if ($thumb -eq [string]$state.ca_thumbprint) { $caRemoved = ($still.Count -eq 0) } else { $leafRemoved = ($still.Count -eq 0) }
 }
 
 $hostsRestored = $true
@@ -57,7 +46,7 @@ if ($state.hosts -and $state.hosts_backup -and (Test-Path -LiteralPath $state.ho
 }
 & ipconfig /flushdns | Out-Null
 
-foreach ($p in @([string]$state.key_pem, [string]$state.cert_pem, [string]$state.ca_pem)) {
+foreach ($p in @([string]$state.key_pem, [string]$state.cert_pem, [string]$state.ca_pem, [string]$state.cer_path)) {
     if ($p) { Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue }
 }
 
@@ -72,5 +61,3 @@ $cleanup = [ordered]@{
 $cleanup | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cleanupPath -Encoding utf8
 $cleanup | ConvertTo-Json -Depth 4
 return $cleanup.ok
-
-
