@@ -1,7 +1,7 @@
-# common.ps1 - shared helpers for the Clipper 0.9.11 production compact lane.
+﻿# common.ps1 - shared helpers for the Clipper 0.9.11 production compact lane.
 # ASCII only. PowerShell 5.1 compatible. No product code is imported here.
 
-$script:DetailDir = 'C:\e2e-local'
+$script:DetailDir = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'clipper-common' } else { [IO.Path]::GetTempPath() }
 $script:OutDir    = $script:DetailDir
 $script:LogDir    = Join-Path $script:DetailDir 'logs'
 $script:WorkDir   = $null
@@ -249,3 +249,4 @@ function Stop-ClipperProcesses {
     $procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'Clipper' })
     foreach ($proc in $procs) { try { Stop-Process -Id $proc.Id -Force } catch { } }
 }
+
