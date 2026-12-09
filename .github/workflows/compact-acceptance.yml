@@ -18,7 +18,6 @@ env:
   EXPECTED_REF: refs/heads/qa/compact-309de5d-20261209
   BASE_COMMIT: 309de5d655b2f286d57aca9c5f71a85a5069f78b
   ASSET_TAG: qa-compact-309de5d-20261209
-  LANE_ROOT: ${{ runner.temp }}/clipper-compact-309de5d
 
 jobs:
   fetch-assets:
@@ -72,7 +71,7 @@ jobs:
           ASSETS.sha256"
           actual="$(jq -r '.assets[].name' <<<"$release" | sort)"
           test "$actual" = "$(printf '%s\n' "$expected" | sort)"
-          mkdir -p "$LANE_ROOT/assets"
+          mkdir -p "$RUNNER_TEMP/clipper-compact-309de5d/assets"
           while IFS= read -r asset; do
             name="$(jq -r .name <<<"$asset")"
             id="$(jq -r .id <<<"$asset")"
@@ -82,7 +81,7 @@ jobs:
             esac
             curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/assets/$id" \
-              -o "$LANE_ROOT/assets/$name"
+              -o "$RUNNER_TEMP/clipper-compact-309de5d/assets/$name"
           done < <(jq -c '.assets[]' <<<"$release")
 
           declare -A pins=(
@@ -94,9 +93,9 @@ jobs:
             ["ASSETS.sha256"]="936c01d0a0693b9d33adc949924eb7ab355115688bb6000bc625d662b43d5175"
           )
           for name in "${!pins[@]}"; do
-            printf '%s  %s\n' "${pins[$name]}" "$LANE_ROOT/assets/$name" | sha256sum -c -
+            printf '%s  %s\n' "${pins[$name]}" "$RUNNER_TEMP/clipper-compact-309de5d/assets/$name" | sha256sum -c -
           done
-          (cd "$LANE_ROOT/assets" && sha256sum -c ASSETS.sha256)
+          (cd "$RUNNER_TEMP/clipper-compact-309de5d/assets" && sha256sum -c ASSETS.sha256)
 
       - name: Stage lane identity
         shell: bash
@@ -110,7 +109,7 @@ jobs:
             --arg tag "$ASSET_TAG" \
             '{repository:$repository,ref:$ref,sha:$sha,base_commit:$base,asset_tag:$tag}' \
             > lane/identity.json
-          tar -czf "$LANE_ROOT/lane.tgz" lane
+          tar -czf "$RUNNER_TEMP/clipper-compact-309de5d/lane.tgz" lane
 
       - name: Upload lane bundle
         uses: actions/upload-artifact@v4
