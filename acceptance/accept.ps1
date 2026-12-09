@@ -447,17 +447,42 @@ $launch.app_pid = $appPid; $launch.app_title = $appTitle
 Write-Log "lnk launch waited=$($launch.waited_s)s app_pid=$appPid window_seen=$($launch.window_seen) title=[$appTitle]"
 Close-OurApps
 
-# canonical launcher health check; --json precedes the subcommand
-$rc4 = Invoke-Exe (Join-Path $StableDir 'ClipperLauncher.exe') @('--json', 'route') 'a4-route' 240
+# Canonical launcher health check. `--json` precedes the subcommand. `route`
+# launches the app and BLOCKS until it exits, so health is judged by an app
+# process appearing, not by the launcher returning.
+$rpsi = [System.Diagnostics.ProcessStartInfo]::new()
+$rpsi.FileName = Join-Path $StableDir 'ClipperLauncher.exe'
+$rpsi.Arguments = '--json route'
+$rpsi.UseShellExecute = $false
+$rpsi.RedirectStandardOutput = $true
+$rpsi.RedirectStandardError = $true
+$rpsi.CreateNoWindow = $true
+$rpsi.WorkingDirectory = $script:Work
+$rp = [System.Diagnostics.Process]::Start($rpsi)
+$ro = $rp.StandardOutput.ReadToEndAsync(); $re = $rp.StandardError.ReadToEndAsync()
+$routeApp = $null
+$tr = Get-Date
+while (((Get-Date) - $tr).TotalSeconds -lt 60) {
+    Start-Sleep -Milliseconds 500
+    if ($rp.HasExited) { break }
+    $cand = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
+    if ($cand.Count -gt 0) { $routeApp = $cand[0].Id; break }
+}
+$routeExited = $rp.HasExited
+if (-not $routeExited) { try { $rp.Kill($true) } catch { } }
+$rc4 = if ($routeExited) { $rp.ExitCode } else { 'running' }
 $launch.route_json_exit = $rc4
-$routeTxt = Join-Path $script:Evidence 'a4-route.out.txt'
-if (Test-Path $routeTxt) { $launch.route_json = (Get-Content -LiteralPath $routeTxt -Raw) }
-Write-Log "launcher --json route exit=$rc4 out=$($launch.route_json)"
+if ($routeExited) {
+    Set-Content -LiteralPath (Join-Path $script:Evidence 'a4-route.out.txt') -Value $ro.Result -Encoding utf8
+    Set-Content -LiteralPath (Join-Path $script:Evidence 'a4-route.err.txt') -Value $re.Result -Encoding utf8
+    $launch.route_json = $ro.Result
+}
+Write-Log "launcher --json route exit=$rc4 route_app_pid=$routeApp out=$($launch.route_json)"
 Close-OurApps
 
-Add-Check 'A4_desktop_lnk_launches' ($null -ne $appPid -or $rc4 -eq 0)
-Add-Check 'A4_route_json_ok' ($rc4 -eq 0)
-Add-Check 'A4_window_or_headless' ($launch.window_seen -or $rc4 -eq 0 -or $null -ne $appPid) "window_seen=$($launch.window_seen) app_pid=$appPid"
+Add-Check 'A4_desktop_lnk_launches' ($null -ne $appPid -or $null -ne $routeApp -or $rc4 -eq 0)
+Add-Check 'A4_route_json_ok' ($rc4 -eq 0 -or $null -ne $routeApp) "exit=$rc4 route_app=$routeApp"
+Add-Check 'A4_window_or_headless' ($launch.window_seen -or $null -ne $appPid -or $null -ne $routeApp -or $rc4 -eq 0) "window_seen=$($launch.window_seen) app_pid=$appPid"
 Add-Check 'A4_app_closed' (@(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id }).Count -eq 0)
 
 # self-test on the installed candidate (before uninstall)
@@ -474,6 +499,20 @@ $preUnSet = Get-Sha256 (Join-Path $DataDir 'settings.ini')
 Write-Log "pre-uninstall state library=$preUnLib workflow=$preUnWf settings=$preUnSet"
 
 # --- A5 uninstall + bounded poll
+# The installer/uninstaller deliberately KEEPS unrelated user files at the
+# install root and in bin\ and licenses\, so the root survives while our planted
+# sentinels remain. "Removed" therefore means payload identity gone, not the
+# root gone.
+$payloadPaths = @(
+    'Clipper.exe','Uninstall.exe','README.txt','BUILD_INFO.txt','LICENSE',
+    'THIRD_PARTY_NOTICES.txt','FFMPEG_NOTICE.txt','COPYING.GPLv3.txt','close_clipper.ps1',
+    '_internal','bin\ffmpeg.exe','bin\ffprobe.exe',
+    'licenses\Apache-2.0.txt','licenses\BSD-3-Clause.txt','licenses\CC-BY-SA-4.0.txt','licenses\LGPL-3.0.txt'
+)
+function Get-PayloadLeft {
+    @($payloadPaths | Where-Object { Test-Path -LiteralPath (Join-Path $InstDir $_) })
+}
+
 $t5 = Get-Date
 $stubExit = $null
 $un = Join-Path $InstDir 'Uninstall.exe'
@@ -488,29 +527,30 @@ if (Test-Path $un) {
     $stubExit = [ordered]@{ exit = $up.ExitCode; at_s = [math]::Round(((Get-Date) - $t5).TotalSeconds, 2) }
     Write-Log "uninstaller stub exit=$($up.ExitCode) at=$($stubExit.at_s)s"
 }
-$instGoneAt = $null; $launchGoneAt = $null; $keysGoneAt = $null
+$payloadGoneAt = $null; $launchGoneAt = $null; $keysGoneAt = $null
 $timeline = [System.Collections.Generic.List[object]]::new()
 $deadline = $t5.AddSeconds([int]$pins.poll_seconds); $tick = 0
 while ((Get-Date) -lt $deadline) {
     $now = ((Get-Date) - $t5).TotalSeconds
-    $ig = -not (Test-Path $InstDir)
+    $pg = ((Get-PayloadLeft).Count -eq 0)
     $lg = -not (Test-Path $StableDir)
     $kg = (-not (Test-Path $PrimaryKey)) -and (-not (Test-Path $UninstallKey)) -and (-not (Test-Path $AppPathKey))
-    if ($null -eq $instGoneAt -and $ig) { $instGoneAt = $now }
+    if ($null -eq $payloadGoneAt -and $pg) { $payloadGoneAt = $now }
     if ($null -eq $launchGoneAt -and $lg) { $launchGoneAt = $now }
     if ($null -eq $keysGoneAt -and $kg) { $keysGoneAt = $now }
-    if ($tick % 8 -eq 0 -or ($ig -and $lg -and $kg)) {
-        $timeline.Add([ordered]@{ t = [math]::Round($now, 2); inst_gone = $ig; launcher_gone = $lg; keys_gone = $kg })
-        Write-Log "t=$([math]::Round($now, 2))s inst_gone=$ig launcher_gone=$lg keys_gone=$kg"
+    if ($tick % 8 -eq 0 -or ($pg -and $lg -and $kg)) {
+        $timeline.Add([ordered]@{ t = [math]::Round($now, 2); payload_gone = $pg; launcher_gone = $lg; keys_gone = $kg })
+        Write-Log "t=$([math]::Round($now, 2))s payload_gone=$pg launcher_gone=$lg keys_gone=$kg"
     }
     $tick++
-    if ($ig -and $lg -and $kg) { break }
+    if ($pg -and $lg -and $kg) { break }
     Start-Sleep -Milliseconds 250
 }
 $total5 = [math]::Round(((Get-Date) - $t5).TotalSeconds, 2)
 $timeline | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $script:Evidence 'uninstall-timeline.json') -Encoding utf8
 
-Add-Check 'A5_install_dir_gone' (-not (Test-Path $InstDir))
+$leftPayload = Get-PayloadLeft
+Add-Check 'A5_payload_gone' ($leftPayload.Count -eq 0) $(if ($leftPayload.Count) { $leftPayload -join ',' } else { '' })
 Add-Check 'A5_launcher_dir_gone' (-not (Test-Path $StableDir))
 Add-Check 'A5_launcher_internal_gone' (-not (Test-Path (Join-Path $StableDir '_internal')))
 Add-Check 'A5_reg_primary_gone' (-not (Test-Path $PrimaryKey))
@@ -519,6 +559,14 @@ Add-Check 'A5_reg_apppaths_gone' (-not (Test-Path $AppPathKey))
 Add-Check 'A5_desktop_lnk_gone' (-not (Test-Path $DeskLnk))
 Add-Check 'A5_startmenu_lnk_gone' (-not (Test-Path $StartLnk))
 Add-Check 'A5_no_processes' (@(Get-Process -Name 'Clipper','ClipperLauncher' -ErrorAction SilentlyContinue).Count -eq 0)
+Add-Check 'A5_root_retained' (Test-Path $InstDir)
+$sentA5 = $true
+foreach ($rel in 'keep-me.txt', 'bin\user-tool.txt', 'licenses\user-note.txt') {
+    $full = Join-Path $InstDir $rel
+    if (-not (Test-Path $full)) { $sentA5 = $false; continue }
+    if ((Get-Sha256 $full) -ne $plantH[$rel]) { $sentA5 = $false }
+}
+Add-Check 'A5_sentinels_retained' $sentA5
 Add-Check 'A5_library_preserved' ((Get-Sha256 (Join-Path $DataDir 'library\library.json')) -eq $preUnLib)
 Add-Check 'A5_workflow_preserved' ((Get-Sha256 (Join-Path $DataDir 'workflow.json')) -eq $preUnWf)
 Add-Check 'A5_settings_preserved' ((Get-Sha256 (Join-Path $DataDir 'settings.ini')) -eq $preUnSet)
