@@ -5,6 +5,7 @@ using System.Drawing;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace ClipperQa
 {
@@ -97,6 +98,9 @@ namespace ClipperQa
 
         [DllImport("user32.dll")]
         public static extern bool IsWindowVisible(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindow(IntPtr hWnd);
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
@@ -270,6 +274,17 @@ namespace ClipperQa
             }
         }
 
+        private static bool IsGone(IntPtr hWnd, int milliseconds)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(milliseconds);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (!IsWindow(hWnd)) { return true; }
+                Thread.Sleep(25);
+            }
+            return !IsWindow(hWnd);
+        }
+
         public static string Dismiss(long hwnd)
         {
             IntPtr dialog = new IntPtr(hwnd);
@@ -292,14 +307,15 @@ namespace ClipperQa
             if (button != IntPtr.Zero)
             {
                 PostMessageW(button, 0x00F5 /* BM_CLICK */, IntPtr.Zero, IntPtr.Zero);
-                return "BM_CLICK";
+                if (IsGone(dialog, 300)) { return "BM_CLICK"; }
             }
-            if (PostMessageW(dialog, 0x0111 /* WM_COMMAND */, new IntPtr(1), IntPtr.Zero))
-            {
-                return "WM_COMMAND_IDOK";
-            }
+            PostMessageW(dialog, 0x0111 /* WM_COMMAND */, new IntPtr(1), IntPtr.Zero);
+            if (IsGone(dialog, 300)) { return "WM_COMMAND_IDOK"; }
+            PostMessageW(dialog, 0x0111 /* WM_COMMAND */, new IntPtr(2), IntPtr.Zero);
+            if (IsGone(dialog, 300)) { return "WM_COMMAND_IDCANCEL"; }
             PostMessageW(dialog, 0x0010 /* WM_CLOSE */, IntPtr.Zero, IntPtr.Zero);
-            return "WM_CLOSE";
+            if (IsGone(dialog, 600)) { return "WM_CLOSE"; }
+            return "unresolved";
         }
 
         public static bool Capture(long hwnd, string path, out bool nonBlank)

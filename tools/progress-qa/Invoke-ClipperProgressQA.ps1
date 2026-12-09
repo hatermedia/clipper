@@ -492,13 +492,15 @@ function Invoke-QaRun {
                     $already = $dismissed | Where-Object { $_.hwnd -eq $snap.Hwnd }
                     if (-not $already) {
                         $method = Close-QaDialog -Hwnd $snap.Hwnd
-                        $dismissed.Add([pscustomobject]@{
-                            hwnd = $snap.Hwnd
-                            method = $method
-                            kind = 'dialog'
-                            at_ms = $stopwatch.ElapsedMilliseconds
-                        })
-                        $markerDismissed = $true
+                        if ($method -ne 'unresolved') {
+                            $dismissed.Add([pscustomobject]@{
+                                hwnd = $snap.Hwnd
+                                method = $method
+                                kind = 'dialog'
+                                at_ms = $stopwatch.ElapsedMilliseconds
+                            })
+                            $markerDismissed = $true
+                        }
                     }
                 }
             }
@@ -508,12 +510,14 @@ function Invoke-QaRun {
                 $already = $dismissed | Where-Object { $_.hwnd -eq $snap.Hwnd }
                 if (-not $already) {
                     $method = Close-QaDialog -Hwnd $snap.Hwnd
-                    $dismissed.Add([pscustomobject]@{
-                        hwnd = $snap.Hwnd
-                        method = $method
-                        kind = 'completion'
-                        at_ms = $stopwatch.ElapsedMilliseconds
-                    })
+                    if ($method -ne 'unresolved') {
+                        $dismissed.Add([pscustomobject]@{
+                            hwnd = $snap.Hwnd
+                            method = $method
+                            kind = 'completion'
+                            at_ms = $stopwatch.ElapsedMilliseconds
+                        })
+                    }
                 }
             }
         }
@@ -582,6 +586,7 @@ function Wait-QaHelperRun {
     $windows = New-Object System.Collections.Generic.List[object]
     $seen = @{}
     $dismissed = New-Object System.Collections.Generic.List[object]
+    $markerDismissed = $false
     $deadline = (Get-Date).AddSeconds($Timeout)
     while ((Get-Date) -lt $deadline) {
         if ($null -eq (Get-Process -Id $runPid -ErrorAction SilentlyContinue)) { break }
@@ -613,7 +618,19 @@ function Wait-QaHelperRun {
                     $already = $dismissed | Where-Object { $_.hwnd -eq $snap.Hwnd }
                     if (-not $already) {
                         $method = Close-QaDialog -Hwnd $snap.Hwnd
-                        $dismissed.Add([pscustomobject]@{ hwnd = $snap.Hwnd; method = $method; at_ms = $stopwatch.ElapsedMilliseconds })
+                        if ($method -ne 'unresolved') {
+                            $dismissed.Add([pscustomobject]@{ hwnd = $snap.Hwnd; method = $method; kind = 'dialog'; at_ms = $stopwatch.ElapsedMilliseconds })
+                            $markerDismissed = $true
+                        }
+                    }
+                }
+                if ($markerDismissed -and $snap.ClassName -eq '#32770' -and $joined -notlike "*$DismissMarker*") {
+                    $already = $dismissed | Where-Object { $_.hwnd -eq $snap.Hwnd }
+                    if (-not $already) {
+                        $method = Close-QaDialog -Hwnd $snap.Hwnd
+                        if ($method -ne 'unresolved') {
+                            $dismissed.Add([pscustomobject]@{ hwnd = $snap.Hwnd; method = $method; kind = 'completion'; at_ms = $stopwatch.ElapsedMilliseconds })
+                        }
                     }
                 }
             }
@@ -645,6 +662,15 @@ function Get-QaScenarioWindows {
 function Get-QaVisibleWindows {
     param($Run)
     return @($Run.windows | Where-Object { $_.visible })
+}
+
+function Get-QaSetupUiWindows {
+    param($Run)
+    # NSIS shows its own "verifying installer: N%" splash even for /S. That is
+    # the integrity check, not Setup's progress page or a refusal dialog.
+    return @($Run.windows | Where-Object {
+        $_.visible -and $_.class -eq '#32770' -and $_.title -notlike 'verifying installer:*'
+    })
 }
 
 function Write-QaWindowDump {
@@ -785,9 +811,10 @@ $behaviorRuns += $runS2
 Write-QaWindowDump -Run $runS2
 $silenceIsAuthoritative = ($mode -eq 'private') -or ($probe.window_seen -and $probe.non_blank)
 Add-Assertion -Name 'S2_exit_code_4' -Ok ($runS2.exit_code -eq 4) -Detail "exit=$($runS2.exit_code)"
-$s2Visible = @($runS2.windows | Where-Object { $_.visible }).Count
-Add-Assertion -Name 'S2_no_setup_window' -Ok ($s2Visible -eq 0) -Required $silenceIsAuthoritative `
-    -Detail "visible_windows=$s2Visible; all_windows=$($runS2.windows.Count); authoritative=$silenceIsAuthoritative"
+$s2Ui = @(Get-QaSetupUiWindows -Run $runS2).Count
+$s2Verify = @($runS2.windows | Where-Object { $_.visible -and $_.title -like 'verifying installer:*' }).Count
+Add-Assertion -Name 'S2_no_setup_window' -Ok ($s2Ui -eq 0) -Required $silenceIsAuthoritative `
+    -Detail "setup_ui_windows=$s2Ui; verification_splash=$s2Verify; all_windows=$($runS2.windows.Count); authoritative=$silenceIsAuthoritative"
 Add-Assertion -Name 'S2_state_unchanged' -Ok (Test-QaStateEqual -Before $beforeS2 -After $afterS2) `
     -Detail (Format-QaStateDiff -Before $beforeS2 -After $afterS2)
 
@@ -832,9 +859,10 @@ $behaviorRuns += $runS4
 Write-QaWindowDump -Run $runS4
 $afterS4 = Get-QaInstallState
 Add-Assertion -Name 'S4_exit_code_0' -Ok ($runS4.exit_code -eq 0) -Detail "exit=$($runS4.exit_code)"
-$s4Visible = @($runS4.windows | Where-Object { $_.visible }).Count
-Add-Assertion -Name 'S4_no_setup_window' -Ok ($s4Visible -eq 0) -Required $silenceIsAuthoritative `
-    -Detail "visible_windows=$s4Visible; all_windows=$($runS4.windows.Count); authoritative=$silenceIsAuthoritative"
+$s4Ui = @(Get-QaSetupUiWindows -Run $runS4).Count
+$s4Verify = @($runS4.windows | Where-Object { $_.visible -and $_.title -like 'verifying installer:*' }).Count
+Add-Assertion -Name 'S4_no_setup_window' -Ok ($s4Ui -eq 0) -Required $silenceIsAuthoritative `
+    -Detail "setup_ui_windows=$s4Ui; verification_splash=$s4Verify; all_windows=$($runS4.windows.Count); authoritative=$silenceIsAuthoritative"
 Add-Assertion -Name 'S4_install_intact' -Ok ($afterS4.app_exe_exists -and ($null -ne $afterS4.registry)) `
     -Detail "exe=$($afterS4.app_exe_exists)"
 
