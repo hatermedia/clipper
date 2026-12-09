@@ -59,14 +59,13 @@ jobs:
       - name: Stage lane identity
         shell: pwsh
         run: |
-          $root = "$env:RUNNER_TEMP/clipper-preflight"
           $identity = [ordered]@{
             repository  = $env:GITHUB_REPOSITORY
             ref         = $env:GITHUB_REF
             sha         = $env:GITHUB_SHA
             base_commit = $env:BASE_COMMIT
           }
-          $identity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $root 'lane/identity.json') -Encoding utf8
+          $identity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ./lane/identity.json -Encoding utf8
 
       - name: Bundle lane
         shell: bash
