@@ -350,9 +350,40 @@ class ExportWorker(QThread):
             self.failed.emit(str(exc))
 
 
+def _record_update_outcome(action: str, **fields: object) -> None:
+    """Single seam for the core-owned durable update outcome contract.
+
+    The update core owns schema, persistence, and migration; the desktop only
+    names what the user saw. The contract is not merged yet, so this is a
+    deliberate no-op: the GUI never writes update state itself.
+
+    Expected interface, once the core worker reports it: one GUI-thread-safe
+    callable (:func:`clipper.update.record_update_outcome` or a
+    ``compact_offer`` equivalent) accepting ``action`` plus scalar ``fields``.
+    It must never raise and must not touch the install tree. Actions used here
+    are ``offered``, ``staged``, ``handoff`` and ``fallback``; fields are
+    ``version`` plus ``download_bytes``, ``verified_files``, or ``reason``.
+    The core's runner-written ``read_apply_outcomes`` contract can replace this
+    seam later without changing any call site.
+    """
+
+    return
+
+
 class UpdateCheckWorker(QThread):
-    found = Signal(object)
+    """Find a newer release and decide the compact offer in the background.
+
+    ``check_with_cache`` performs bounded network I/O, and
+    ``compact_offer.build_offer`` may fetch signed metadata and hash the local
+    install tree. Neither belongs on the GUI thread, so both run here and the
+    result is delivered as one ``(release, offer)`` pair. The offer is ``None``
+    for every ordinary "not available" case; the GUI then keeps the normal
+    full-installer prompt.
+    """
+
+    found = Signal(object, object)
     failed = Signal(str)
+    status = Signal(str)
 
     def __init__(self, force: bool = False) -> None:
         super().__init__()
@@ -361,7 +392,18 @@ class UpdateCheckWorker(QThread):
     def run(self) -> None:
         try:
             release, _cached = check_with_cache(force=self.force)
-            self.found.emit(release)
+            if self.isInterruptionRequested():
+                return
+            offer = None
+            if release is not None:
+                self.status.emit("Checking update options\u2026")
+                try:
+                    offer = compact_offer.build_offer(release)
+                except Exception:  # noqa: BLE001 - ineligible means full installer
+                    offer = None
+                if self.isInterruptionRequested():
+                    return
+            self.found.emit(release, offer)
         except UpdateError as exc:
             self.failed.emit(str(exc))
         except Exception as exc:
@@ -402,15 +444,18 @@ class UpdateDownloadWorker(QThread):
 
 
 class CompactDownloadWorker(QThread):
-    """Download the compact payload archive and report its verified size.
+    """Download, verify, and stage the compact payload off the GUI thread.
 
     Trust comes from the signed checksums inside
-    :func:`clipper.update.download_compact_payload`; this worker only moves bytes
-    on a background thread and never touches the install directory.
+    :func:`clipper.update.download_compact_payload`; staging writes only under
+    the transaction root via :func:`compact_offer.stage_for_runner`. This worker
+    never touches the install directory, and it reports ``ready`` only after the
+    staged tree is complete and verified.
     """
 
     progress = Signal(int, int)
-    ready = Signal(str, object)
+    status = Signal(str)
+    ready = Signal(str, object, object)
     failed = Signal(str)
 
     def __init__(self, release: ReleaseInfo) -> None:
@@ -422,7 +467,25 @@ class CompactDownloadWorker(QThread):
             archive, summary = compact_offer.download_offer(
                 self.release, progress=self._progress
             )
-            self.ready.emit(str(archive), summary)
+            if self.isInterruptionRequested():
+                return
+            self.status.emit("Preparing the smaller update\u2026")
+            staged = compact_offer.stage_for_runner(
+                self.release,
+                archive,
+                compact_offer.update._default_state_root(),
+            )
+            if self.isInterruptionRequested():
+                return
+            if not isinstance(staged, dict) or not staged.get("complete"):
+                raise compact_offer.CompactOfferError(
+                    "The smaller update could not be staged completely."
+                )
+            if int(staged.get("verified_files") or 0) <= 0:
+                raise compact_offer.CompactOfferError(
+                    "The smaller update staged no verified files."
+                )
+            self.ready.emit(str(archive), summary, staged)
         except Exception as exc:  # noqa: BLE001 - any failure falls back
             self.failed.emit(str(exc))
 
@@ -4992,8 +5055,13 @@ class MainWindow(QMainWindow):
             self.update_bar.show()
         generation = self._update_generation
         worker = UpdateCheckWorker(force=manual)
+        worker.status.connect(
+            lambda text, gen=generation: self._update_check_status(text, gen)
+        )
         worker.found.connect(
-            lambda release, gen=generation: self._update_found(release, gen)
+            lambda release, offer, gen=generation: self._update_found(
+                release, offer, gen
+            )
         )
         worker.failed.connect(
             lambda message, gen=generation: self._update_check_failed(message, gen)
@@ -5001,6 +5069,15 @@ class MainWindow(QMainWindow):
         worker.finished.connect(worker.deleteLater)
         self.update_check_worker = worker
         worker.start()
+
+    def _update_check_status(self, text: str, generation: int | None = None) -> None:
+        """Paint progress from the check worker without stealing a visible bar."""
+
+        if self._update_generation_guard(generation):
+            return
+        if not self._manual_update_check:
+            return
+        self.update_label.setText(text)
 
     def _update_generation_guard(self, generation: int | None) -> bool:
         """True when a queued update signal belongs to a superseded action."""
@@ -5026,7 +5103,9 @@ class MainWindow(QMainWindow):
         except Exception:
             return release.version == current.version
 
-    def _update_found(self, release: object, generation: int | None = None) -> None:
+    def _update_found(
+        self, release: object, offer: object = None, generation: int | None = None
+    ) -> None:
         if self._update_generation_guard(generation):
             # A newer selection, download, or shutdown superseded this result.
             self.update_check_worker = None
@@ -5048,22 +5127,40 @@ class MainWindow(QMainWindow):
         assert isinstance(release, ReleaseInfo)
         if self._update_is_stale(release):
             return
+        # Selecting a newer release replaces every field the previous release
+        # owned. In-flight workers are rejected by their captured release
+        # version, so a late download or stage can never bind itself here.
         self.update_release = release
         self.update_installer = None
         self.update_digest = ""
         self._view_release_only = False
+        self._compact_archive = None
+        self._compact_summary = {}
+        self._compact_staged = {}
         self._update_intent = "download" if release.has_installer else "view"
 
-        # Compact offer. Dark by default: build_offer returns None unless the
-        # feature is enabled with a trusted key AND the stable runner is
-        # provisioned, so the normal full-installer prompt is the default path.
-        self.compact_offer = compact_offer.build_offer(release)
-        if self.compact_offer is not None and self.compact_offer.eligible:
+        # The check worker built the compact offer off the GUI thread. Only an
+        # eligible signed offer may claim a smaller download; every other case
+        # keeps the ordinary full-installer prompt.
+        if not isinstance(offer, compact_offer.CompactOffer):
+            offer = None
+        elif offer.version != release.version:
+            offer = None
+        self.compact_offer = offer
+        eligible = bool(
+            offer is not None and offer.eligible and int(offer.download_bytes or 0) > 0
+        )
+        if eligible:
             self._update_intent = "compact_download"
             self.update_label.setText(
                 f"{self.compact_offer.label()} \u00b7 you have {__version__}"
             )
             self.update_action.setText("Download update")
+            _record_update_outcome(
+                "offered",
+                version=release.version,
+                download_bytes=int(self.compact_offer.download_bytes),
+            )
         elif release.has_installer:
             self.update_label.setText(
                 f"Clipper {release.version} is available · you have {__version__}"
@@ -5140,104 +5237,199 @@ class MainWindow(QMainWindow):
         self.update_action.setText("Downloading…")
         self.update_action.setEnabled(False)
         worker = UpdateDownloadWorker(release)
-        worker.progress.connect(self._download_progress)
+        worker.progress.connect(
+            lambda done, total, ver=release.version: self._download_progress(
+                done, total, ver
+            )
+        )
         worker.ready.connect(
-            lambda path, digest, gen=generation: self._download_ready(
-                path, digest, gen
+            lambda path, digest, gen=generation, ver=release.version: (
+                self._download_ready(path, digest, gen, ver)
             )
         )
         worker.failed.connect(
-            lambda message, gen=generation: self._download_failed(message, gen)
+            lambda message, gen=generation, ver=release.version: self._download_failed(
+                message, gen, ver
+            )
         )
         worker.finished.connect(worker.deleteLater)
         self.update_download_worker = worker
         worker.start()
 
     def _download_compact(self, release: ReleaseInfo) -> None:
-        """Download the small compact payload, then offer Restart and install.
+        """Download, verify, and stage the compact payload in one worker.
 
         Only reached when the offer was eligible, which already requires the
-        feature switch, a trusted key, and a provisioned runner. Any failure falls
-        back to the full installer prompt.
+        feature switch, a trusted key, a provisioned runner, and signed
+        checksums. Any failure falls back to the full-installer prompt without
+        touching the install directory.
         """
 
         if self._update_shutdown:
             return
         if self.update_download_worker is not None and self.update_download_worker.isRunning():
             return
+        offer = self.compact_offer
+        if (
+            not isinstance(offer, compact_offer.CompactOffer)
+            or not offer.eligible
+            or offer.version != release.version
+        ):
+            self._compact_failed(
+                "the smaller update is no longer eligible", self._update_generation
+            )
+            return
         self._update_generation += 1
         generation = self._update_generation
         self.update_label.setText(f"Downloading Clipper {release.version}…")
         self.update_action.setText("Downloading…")
         self.update_action.setEnabled(False)
+        self.update_action.setToolTip("")
 
         worker = CompactDownloadWorker(release)
-        worker.progress.connect(self._download_progress)
+        worker.progress.connect(
+            lambda done, total, ver=release.version: self._download_progress(
+                done, total, ver
+            )
+        )
+        worker.status.connect(
+            lambda text, gen=generation, ver=release.version: self._compact_status(
+                text, gen, ver
+            )
+        )
         worker.ready.connect(
-            lambda archive, summary, gen=generation: self._compact_ready(archive, summary, gen)
+            lambda archive, summary, staged, gen=generation, ver=release.version: (
+                self._compact_ready(archive, summary, staged, gen, ver)
+            )
         )
         worker.failed.connect(
-            lambda message, gen=generation: self._compact_failed(message, gen)
+            lambda message, gen=generation, ver=release.version: self._compact_failed(
+                message, gen, ver
+            )
         )
         worker.finished.connect(worker.deleteLater)
         self.update_download_worker = worker
         worker.start()
 
-    def _compact_ready(self, archive: str, summary: dict, generation: int) -> None:
+    def _compact_status(
+        self, text: str, generation: int | None = None, version: str | None = None
+    ) -> None:
         if self._update_generation_guard(generation):
-            self.update_download_worker = None
+            return
+        if (
+            version is not None
+            and self.update_release is not None
+            and version != self.update_release.version
+        ):
+            return
+        self.update_label.setText(text)
+        self.update_action.setText("Preparing…")
+
+    def _compact_ready(
+        self,
+        archive: str,
+        summary: dict,
+        staged: object,
+        generation: int,
+        version: str | None = None,
+    ) -> None:
+        if self._update_generation_guard(generation):
+            return
+        release = self.update_release
+        if release is None or (version is not None and version != release.version):
+            # A newer release replaced this one; drop the late result without
+            # touching the offer the user is now looking at.
             return
         self.update_download_worker = None
-        release = self.update_release
-        if release is None:
+        if not isinstance(staged, dict):
+            self._compact_failed(
+                "the smaller update could not be staged", generation
+            )
+            return
+        staged_version = str(staged.get("version") or release.version)
+        if staged_version != release.version:
+            self._compact_failed(
+                "the staged update does not match the offered release", generation
+            )
+            return
+        if not staged.get("complete") or int(staged.get("verified_files") or 0) <= 0:
+            self._compact_failed(
+                "the smaller update staged no verified files", generation
+            )
             return
         self._compact_archive = Path(archive)
-        self._compact_summary = summary
-        # Staging writes only under the transaction root; the install directory is
-        # untouched until the runner applies after this process exits.
-        try:
-            staged = compact_offer.stage_for_runner(
-                release, self._compact_archive, compact_offer.update._default_state_root()
-            )
-        except Exception as exc:  # noqa: BLE001 - any failure means full fallback
-            self._compact_failed(str(exc), generation)
-            return
+        self._compact_summary = summary if isinstance(summary, dict) else {}
         self._compact_staged = staged
         self.update_label.setText(
             f"Clipper {release.version} is ready to install · "
-            f"{staged['verified_files']} files verified"
+            f"{int(staged.get('verified_files') or 0)} files verified"
         )
         self.update_action.setText("Restart and install")
         self.update_action.setToolTip("")
         self.update_action.setEnabled(True)
         self.update_bar.show()
         self._update_intent = "compact_install"
+        _record_update_outcome(
+            "staged",
+            version=release.version,
+            verified_files=int(staged.get("verified_files") or 0),
+        )
 
-    def _compact_failed(self, message: str, generation: int) -> None:
+    def _compact_failed(
+        self, message: str, generation: int, version: str | None = None
+    ) -> None:
         if self._update_generation_guard(generation):
-            self.update_download_worker = None
+            return
+        release = self.update_release
+        if (
+            version is not None
+            and release is not None
+            and version != release.version
+        ):
+            # The failure belongs to a release the user already moved past.
             return
         self.update_download_worker = None
-        release = self.update_release
-        # Fall back to the normal full-installer path rather than a dead end.
+        # A compact attempt must never leave a stale stage or a dead end: clear
+        # everything the install action could use, then restore the ordinary
+        # full-installer prompt.
+        self._compact_archive = None
+        self._compact_summary = {}
+        self._compact_staged = {}
+        self.compact_offer = None
+        reason = str(message or "").strip() or "the smaller update is unavailable"
+        if release is not None:
+            _record_update_outcome(
+                "fallback", version=release.version, reason=reason
+            )
         if release is None or not release.has_installer:
+            self._view_release_only = True
+            self._update_intent = "view"
             self.update_label.setText("Update download failed")
             self.update_action.setText("View release")
             self.update_action.setEnabled(True)
-            self.update_action.setToolTip(message)
+            self.update_action.setToolTip(reason)
             self.update_bar.show()
             return
+        self._view_release_only = False
         self._update_intent = "download"
         self.update_label.setText(
             f"Clipper {release.version} is available · smaller update unavailable"
         )
         self.update_action.setText("Download update")
-        self.update_action.setToolTip(message)
+        self.update_action.setToolTip(reason)
         self.update_action.setEnabled(True)
         self.update_bar.show()
 
-    def _download_progress(self, done: int, total: int) -> None:
+    def _download_progress(
+        self, done: int, total: int, version: str | None = None
+    ) -> None:
         release = self.update_release
+        if (
+            version is not None
+            and release is not None
+            and version != release.version
+        ):
+            return
         label = f"Clipper {release.version}" if release else "update"
         if total > 0:
             percent = min(100, int(done * 100 / total))
@@ -5249,17 +5441,28 @@ class MainWindow(QMainWindow):
             self.update_label.setText(f"Downloading {label}… {done / (1024 * 1024):.0f} MB")
 
     def _download_ready(
-        self, path: str, digest: str = "", generation: int | None = None
+        self,
+        path: str,
+        digest: str = "",
+        generation: int | None = None,
+        version: str | None = None,
     ) -> None:
-        self.update_download_worker = None
         if self._update_generation_guard(generation):
             return
         release = self.update_release
+        if (
+            version is not None
+            and release is not None
+            and version != release.version
+        ):
+            # A newer release replaced this download before it finished.
+            return
+        self.update_download_worker = None
         self.update_installer = Path(path)
         self.update_digest = str(digest or "")
         self._view_release_only = False
         self._update_intent = "install"
-        version = release.version if release else ""
+        version_label = release.version if release else ""
         if release is not None and not self._diagnostic:
             try:
                 # download_installer already recorded this file as a fresh,
@@ -5270,7 +5473,7 @@ class MainWindow(QMainWindow):
             except (UpdateError, OSError):
                 pass
         self.update_label.setText(
-            f"Update ready · Clipper {version} downloaded, "
+            f"Update ready · Clipper {version_label} downloaded, "
             + ("signature and SHA-256 verified" if signature_enforced() else "SHA-256 verified")
         )
         self.update_action.setText("Restart and install")
@@ -5278,10 +5481,23 @@ class MainWindow(QMainWindow):
         self.update_action.setEnabled(True)
         self.update_bar.show()
 
-    def _download_failed(self, message: str, generation: int | None = None) -> None:
-        self.update_download_worker = None
+    def _download_failed(
+        self,
+        message: str,
+        generation: int | None = None,
+        version: str | None = None,
+    ) -> None:
         if self._update_generation_guard(generation):
             return
+        release = self.update_release
+        if (
+            version is not None
+            and release is not None
+            and version != release.version
+        ):
+            # A failure from a release the user already moved past is not news.
+            return
+        self.update_download_worker = None
         self._update_intent = "download"
         self.update_label.setText("Update download failed")
         self.update_action.setText("Retry")
@@ -5601,8 +5817,15 @@ class MainWindow(QMainWindow):
 
         if self._update_shutdown:
             return
-        if not getattr(self, "_compact_staged", None):
-            self._compact_failed("no staged compact update is ready", self._update_generation)
+        staged = getattr(self, "_compact_staged", None)
+        if (
+            not isinstance(staged, dict)
+            or not staged.get("complete")
+            or int(staged.get("verified_files") or 0) <= 0
+        ):
+            self._compact_failed(
+                "no verified staged compact update is ready", self._update_generation
+            )
             return
         if self._busy():
             if not ask_confirm(
@@ -5614,12 +5837,11 @@ class MainWindow(QMainWindow):
                 kind="warning",
             ):
                 return
-        transaction_root = compact_offer.update._default_state_root()
         try:
             handoff = compact_offer.hand_off_to_runner(
                 compact_offer.update._local_install_root(), wait_pid=os.getpid()
             )
-        except compact_offer.CompactOfferError as exc:
+        except Exception as exc:  # noqa: BLE001 - any failure means full fallback
             reason = str(exc).strip() or "The update runner is unavailable."
             self._compact_failed(reason, self._update_generation)
             self.status.setText(f"Update: {reason}")
@@ -5641,10 +5863,13 @@ class MainWindow(QMainWindow):
                 ],
                 close_fds=True,
             )
-        except OSError as exc:
-            self._compact_failed(str(exc), self._update_generation)
+        except Exception as exc:  # noqa: BLE001 - never strand the app mid-restart
+            reason = str(exc).strip() or "The update runner could not be started."
+            self._compact_failed(reason, self._update_generation)
+            self.status.setText(f"Update: {reason}")
             return
 
+        _record_update_outcome("handoff", version=release.version)
         self.update_label.setText(f"Installing Clipper {release.version}…")
         self.update_action.setEnabled(False)
         self._update_shutdown = True

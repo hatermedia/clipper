@@ -1558,7 +1558,11 @@ def _compact_fake(monkeypatch, *, staged: bool = True):
         ),
     )
     monkeypatch.setattr(desktop, "os", SimpleNamespace(getpid=lambda: 4242))
-    fake._compact_staged = {"version": "9.9.9"} if staged else {}
+    fake._compact_staged = (
+        {"version": "9.9.9", "complete": True, "verified_files": 3}
+        if staged
+        else {}
+    )
     fake._compact_failed = lambda message, generation: calls.append(
         ("compact_failed", message)
     )
