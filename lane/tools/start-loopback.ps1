@@ -1,9 +1,7 @@
 # start-loopback.ps1 - runner-only HTTPS fixture for prepublish discovery.
-#
-# Creates a disposable self-signed certificate, trusts it only in the current
-# user's Root store, maps api.github.com and github.com to 127.0.0.1 in this
-# runner's hosts file, and starts the strict fixture server on 127.0.0.1:443.
-# Everything is reverted by stop-loopback.ps1. No host, no public routing.
+# Creates a disposable cert, trusts it only in the current user's Root store,
+# maps api.github.com/github.com to 127.0.0.1, and starts the strict fixture
+# server on 127.0.0.1:443. Reverted by stop-loopback.ps1.
 #
 # This is a transport fixture only. It does not touch the product's Ed25519
 # signature verification or the pinned production key.
@@ -25,9 +23,16 @@ $errPath = Join-Path $StateDir 'loopback.err.txt'
 $certPem = Join-Path $StateDir 'loopback-cert.pem'
 $keyPem = Join-Path $StateDir 'loopback-key.pem'
 $caPem = Join-Path $StateDir 'loopback-ca.pem'
+$cerPath = Join-Path $StateDir 'loopback-cert.cer'
+$stepLog = Join-Path $StateDir 'start-steps.log'
 $hosts = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
 $hostsBackup = Join-Path $StateDir 'hosts.backup'
 
+function Step { param([string]$M)
+    $line = "$([DateTime]::UtcNow.ToString('o')) $M"
+    Add-Content -LiteralPath $stepLog -Value $line -Encoding utf8
+    Write-Host $line
+}
 function Find-Python {
     foreach ($name in @('python', 'python3', 'py')) {
         $cmd = Get-Command $name -ErrorAction SilentlyContinue
@@ -40,76 +45,59 @@ $python = Find-Python
 if (-not $python) { throw 'python not found for the loopback fixture' }
 if (-not (Test-Path -LiteralPath $hosts)) { throw ('hosts file not found: ' + $hosts) }
 
-# ---------------------------------------------------------------- certificate
-# A disposable CA signs a leaf for the two expected names. Only the CA is added
-# to the current-user Root store; the server serves the leaf. The runner is
-# destroyed after the job, and stop-loopback.ps1 removes both certificates.
-$ca = New-SelfSignedCertificate `
-    -DnsName 'Clipper QA Loopback CA' `
-    -CertStoreLocation 'Cert:\CurrentUser\My' `
-    -KeyExportPolicy Exportable `
-    -KeyAlgorithm RSA `
-    -KeyLength 2048 `
-    -NotAfter (Get-Date).AddDays(2) `
-    -Subject 'CN=Clipper QA Loopback CA' `
-    -KeyUsage CertSign, CRLSign `
-    -TextExtension @('2.5.29.19={text}CA=true')
-if (-not $ca) { throw 'CA certificate creation failed' }
+Step 'cert-create'
+$rsa = [System.Security.Cryptography.RSA]::Create(2048)
+$san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+[void]$san.AddDnsName('api.github.com')
+[void]$san.AddDnsName('github.com')
+$req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+    'CN=github.com', $rsa,
+    [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+$req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature -bor [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment, $false))
+$req.CertificateExtensions.Add($san.Build())
+$cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+$pfx = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, '')
+$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, '', [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
 
-$cert = New-SelfSignedCertificate `
-    -DnsName @('api.github.com', 'github.com') `
-    -Signer $ca `
-    -CertStoreLocation 'Cert:\CurrentUser\My' `
-    -KeyExportPolicy Exportable `
-    -KeyAlgorithm RSA `
-    -KeyLength 2048 `
-    -NotAfter (Get-Date).AddDays(2) `
-    -Subject 'CN=github.com' `
-    -KeyUsage DigitalSignature, KeyEncipherment
-if (-not $cert) { throw 'leaf certificate creation failed' }
-
-$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
-$rootStore.Open('ReadWrite')
-try { $rootStore.Add($ca) } finally { $rootStore.Close() }
-
-$rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-if (-not $rsa) { throw 'certificate has no RSA private key' }
+Step 'cert-export'
 $pkcs8 = $rsa.ExportPkcs8PrivateKey()
-$keyText = "-----BEGIN PRIVATE KEY-----`n" +
-    [Convert]::ToBase64String($pkcs8, [Base64FormattingOptions]::InsertLineBreaks) +
-    "`n-----END PRIVATE KEY-----`n"
-$certText = "-----BEGIN CERTIFICATE-----`n" +
-    [Convert]::ToBase64String($cert.RawData, [Base64FormattingOptions]::InsertLineBreaks) +
-    "`n-----END CERTIFICATE-----`n"
+$keyText = "-----BEGIN PRIVATE KEY-----`n" + [Convert]::ToBase64String($pkcs8, [Base64FormattingOptions]::InsertLineBreaks) + "`n-----END PRIVATE KEY-----`n"
+$certText = $cert.ExportCertificatePem() + "`n"
 [IO.File]::WriteAllText($keyPem, $keyText, (New-Object System.Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText($certPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
-$caText = "-----BEGIN CERTIFICATE-----`n" +
-    [Convert]::ToBase64String($ca.RawData, [Base64FormattingOptions]::InsertLineBreaks) +
-    "`n-----END CERTIFICATE-----`n"
-[IO.File]::WriteAllText($caPem, $caText, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllText($caPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
+[IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 
-# Write cleanup state before touching the hosts file so a later failure can
-# always be reverted by stop-loopback.ps1.
+Step 'cert-trust'
+$add = & certutil.exe -addstore -user Root $cerPath 2>&1
+if ($LASTEXITCODE -ne 0) { throw ('certutil addstore failed: ' + (($add | Out-String).Trim())) }
+
 $initial = [ordered]@{
     pid = 0
     port = $Port
-    ca_thumbprint = $ca.Thumbprint
+    ca_thumbprint = $cert.Thumbprint
     leaf_thumbprint = $cert.Thumbprint
     hosts = $hosts
     hosts_backup = $hostsBackup
     cert_pem = $certPem
     ca_pem = $caPem
     key_pem = $keyPem
+    cer_path = $cerPath
     access_log = $accessPath
     ready_file = $readyPath
     out_log = $outPath
     err_log = $errPath
     started = ([DateTime]::UtcNow.ToString('o'))
 }
+Step 'state-initial'
 $initial | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
 
-# ---------------------------------------------------------------- hosts
+Step 'hosts-copy'
 Copy-Item -LiteralPath $hosts -Destination $hostsBackup -Force
+Step 'hosts-append'
 $hostsText = [IO.File]::ReadAllText($hosts)
 $append = ''
 foreach ($name in @('api.github.com', 'github.com')) {
@@ -118,10 +106,12 @@ foreach ($name in @('api.github.com', 'github.com')) {
     }
 }
 if ($append) { [IO.File]::AppendAllText($hosts, $append + "`r`n") }
+Step 'dns-flush'
 & ipconfig /flushdns | Out-Null
 
 $serverScript = Join-Path $PSScriptRoot 'loopback_fixture.py'
 $arg = '"{0}" --pins "{1}" --assets-dir "{2}" --cert "{3}" --key "{4}" --access-log "{5}" --ready-file "{6}" --port {7}' -f $serverScript, $PinsPath, $AssetsDir, $certPem, $keyPem, $accessPath, $readyPath, $Port
+Step 'server-start'
 $proc = Start-Process -FilePath $python -ArgumentList $arg -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
 
 $deadline = (Get-Date).AddSeconds(40)
@@ -138,26 +128,25 @@ if (-not $ready) {
     throw ('loopback fixture did not become ready: ' + $err)
 }
 
-$resolved = @()
-try {
-    $resolved = @(Resolve-DnsName 'api.github.com' -Type A -ErrorAction SilentlyContinue |
-        Where-Object { $_.IPAddress } | ForEach-Object { [string]$_.IPAddress })
-} catch { }
-if ($resolved -notcontains '127.0.0.1') {
+Step 'loopback-check'
+$curl = & curl.exe --noproxy "*" --silent --show-error --max-time 10 'https://api.github.com/repos/hatermedia/clipper/releases/tags/v0.9.11' 2>&1
+if ($LASTEXITCODE -ne 0) {
     try { Stop-Process -Id $proc.Id -Force } catch { }
-    throw ('api.github.com did not resolve to 127.0.0.1 (got: ' + ($resolved -join ',') + ')')
+    throw ('loopback HTTPS check failed: ' + (($curl | Out-String).Trim()))
 }
 
+Step 'state-final'
 $state = [ordered]@{
     pid = $proc.Id
     port = $Port
-    ca_thumbprint = $ca.Thumbprint
+    ca_thumbprint = $cert.Thumbprint
     leaf_thumbprint = $cert.Thumbprint
     hosts = $hosts
     hosts_backup = $hostsBackup
     cert_pem = $certPem
     ca_pem = $caPem
     key_pem = $keyPem
+    cer_path = $cerPath
     access_log = $accessPath
     ready_file = $readyPath
     out_log = $outPath
@@ -165,5 +154,5 @@ $state = [ordered]@{
     started = ([DateTime]::UtcNow.ToString('o'))
 }
 $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
-$state | ConvertTo-Json -Depth 5
-exit 0
+Step 'done'
+return

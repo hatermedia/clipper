@@ -267,18 +267,12 @@ function Start-LoopbackFixture {
         Remove-Item ('Env:' + $name) -ErrorAction SilentlyContinue
     }
     $start = Join-Path $PSScriptRoot '..\tools\start-loopback.ps1'
-    $shell = $null
-    foreach ($name in @('pwsh', 'powershell')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd) { $shell = $cmd.Source; break }
-    }
-    if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
-    $arg = '-NoLogo -NoProfile -NonInteractive -File "{0}" -PinsPath "{1}" -AssetsDir "{2}" -StateDir "{3}"' -f $start, $script:PinsPath, $script:AssetDir, $stateDir
-    $r = Invoke-Bounded -File $shell -ArgStr $arg -TimeoutSec 120
+    $startError = ''
+    try { & $start -PinsPath $script:PinsPath -AssetsDir $script:AssetDir -StateDir $stateDir } catch { $startError = $_.Exception.Message }
     $statePath = Join-Path $stateDir 'loopback-state.json'
     $state = Read-Json $statePath
     if (-not $state -or [int]$state.pid -le 0 -or -not (Test-Path -LiteralPath ([string]$state.ready_file))) {
-        Add-Result 'P4a-loopback' 'start' 'FAIL' ('loopback did not start: ' + $r.stdout + ' ' + $r.stderr)
+        Add-Result 'P4a-loopback' 'start' 'FAIL' ('loopback did not start: ' + $startError)
         try { Stop-LoopbackFixture } catch { }
         return $false
     }
@@ -295,14 +289,7 @@ function Stop-LoopbackFixture {
     $stateDir = $script:LoopbackStateDir
     if (-not (Test-Path -LiteralPath (Join-Path $stateDir 'loopback-state.json'))) { return }
     $stop = Join-Path $PSScriptRoot '..\tools\stop-loopback.ps1'
-    $shell = $null
-    foreach ($name in @('pwsh', 'powershell')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd) { $shell = $cmd.Source; break }
-    }
-    if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
-    $arg = '-NoLogo -NoProfile -NonInteractive -File "{0}" -StateDir "{1}"' -f $stop, $stateDir
-    $null = Invoke-Bounded -File $shell -ArgStr $arg -TimeoutSec 120
+    try { $null = & $stop -StateDir $stateDir } catch { }
     if ($script:ProxyEnv) {
         foreach ($entry in @($script:ProxyEnv)) {
             $name = [string]$entry.name
