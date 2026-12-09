@@ -2206,4 +2206,3 @@ def test_pending_status_explains_a_blocked_launcher_folder(
     assert "installer failed" not in status.reason
     assert update.load_state()["retry"]["detail"] == "installer failed: 4"
     assert not status_file.exists()
-
