@@ -1,4 +1,4 @@
-name: clipper-0.9.11-production-compact
+﻿name: clipper-0.9.11-production-compact
 
 # Narrow prepublication QA lane:
 #   - only a push to the temporary QA branch;
@@ -84,7 +84,7 @@ jobs:
             draft_tag       = [string]$pins.draft.tag
             pins_sha256     = (Get-FileHash -LiteralPath ./pins.json -Algorithm SHA256).Hash.ToLowerInvariant()
           }
-          $identity | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $root 'lane/identity.json') -Encoding utf8
+          $identity | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath ./lane/identity.json -Encoding utf8
 
       - name: Bundle lane + pins
         shell: bash
@@ -212,3 +212,4 @@ jobs:
           } else {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
           }
+
