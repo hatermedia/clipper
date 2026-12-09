@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "repo": "hatermedia/clipper",
+  "ref": "refs/heads/qa/0.9.11-progress-acceptance",
+  "qa_head": "REPLACE_QA_HEAD_COMMIT",
+  "run_id": "REPLACE_RUN_ID",
+  "run_attempt": "1",
+  "workflow": "progress-acceptance-0.9.11",
+  "fetched_at": "2026-12-10T00:00:00+00:00",
+  "fetch_job": "fetch-release-assets",
+  "fetch_permissions": "contents:write (GET endpoints only; no publish/upload/edit/delete)",
+  "candidate_commit": "562ec69b71faf1b2470004a7b611169d122cef71",
+  "candidate_is_ancestor": true,
+  "draft": {
+    "release_id": 100000001,
+    "tag": "v0.9.11",
+    "draft": true,
+    "published_at": null,
+    "assets": {
+      "candidate": {
+        "id": "REPLACE_CANDIDATE_ASSET_ID",
+        "name": "ClipperSetup-0.9.11.exe",
+        "sha256": "REPLACE_CANDIDATE_SHA256",
+        "size": 0
+      },
+      "sums": {
+        "id": "REPLACE_SUMS_ASSET_ID",
+        "name": "SHA256SUMS-0.9.11.txt",
+        "sha256": "REPLACE_SUMS_SHA256",
+        "size": 0
+      },
+      "signature": {
+        "id": "REPLACE_SUMS_SIG_ASSET_ID",
+        "name": "SHA256SUMS-0.9.11.txt.sig",
+        "sha256": "REPLACE_SUMS_SIG_SHA256",
+        "size": 0
+      }
+    }
+  },
+  "old_release": {
+    "tag": "v0.9.10",
+    "assets": {
+      "installer": {
+        "name": "ClipperSetup-0.9.10.exe",
+        "sha256": "REPLACE_OLD_SHA256",
+        "size": 0
+      },
+      "sums": {
+        "name": "SHA256SUMS-0.9.10.txt",
+        "sha256": "REPLACE_OLD_SUMS_SHA256",
+        "size": 0
+      },
+      "signature": {
+        "name": "SHA256SUMS-0.9.10.txt.sig",
+        "sha256": "REPLACE_OLD_SUMS_SIG_SHA256",
+        "size": 0
+      }
+    }
+  }
+}

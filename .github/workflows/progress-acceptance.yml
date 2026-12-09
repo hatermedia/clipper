@@ -1,0 +1,303 @@
+name: progress-acceptance-0.9.11
+
+# Isolated visual/behavior acceptance for the 0.9.11 attended Setup progress
+# handshake and blocked-launcher feedback.
+#
+# Trigger is the exact scoped QA branch only. No repository variables are used:
+# every pin is an inline constant below and must be filled in before the QA push.
+#
+# Job split:
+#   * fetch-release-assets (Ubuntu): the only job with a credential. It performs
+#     GET-only downloads of the exact assets from the same private production
+#     draft the compact worker uses, plus the published 0.9.10 comparison files.
+#     It never publishes, uploads, edits, deletes, or tags anything.
+#   * accept-windows: no checkout, no token env, no persisted credentials. It
+#     receives only the fetched data, the QA scripts bundle, and the provenance
+#     JSON, then runs the runtime gate before any local write or install.
+#
+# If an existing QA build wrapper already stages this candidate, replace only the
+# fetch job's download step with that wrapper's outputs, keeping provenance.json
+# shape equal to the one written below. The accept job contract does not change.
+
+on:
+  push:
+    branches:
+      - qa/0.9.11-progress-acceptance
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-release-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # GET-only use: private draft asset downloads. No publish/upload/edit/delete.
+    permissions:
+      contents: write
+    env:
+      REPO: hatermedia/clipper
+      QA_REF: refs/heads/qa/0.9.11-progress-acceptance
+      CANDIDATE_COMMIT: 562ec69b71faf1b2470004a7b611169d122cef71
+      DRAFT_RELEASE_ID: REPLACE_DRAFT_RELEASE_ID
+      DRAFT_TAG: REPLACE_DRAFT_TAG
+      CANDIDATE_ASSET_ID: REPLACE_CANDIDATE_ASSET_ID
+      CANDIDATE_ASSET_NAME: ClipperSetup-0.9.11.exe
+      CANDIDATE_SHA256: REPLACE_CANDIDATE_SHA256
+      SUMS_ASSET_ID: REPLACE_SUMS_ASSET_ID
+      SUMS_ASSET_NAME: SHA256SUMS-0.9.11.txt
+      SUMS_SHA256: REPLACE_SUMS_SHA256
+      SUMS_SIG_ASSET_ID: REPLACE_SUMS_SIG_ASSET_ID
+      SUMS_SIG_ASSET_NAME: SHA256SUMS-0.9.11.txt.sig
+      SUMS_SIG_SHA256: REPLACE_SUMS_SIG_SHA256
+      OLD_RELEASE_TAG: v0.9.10
+      OLD_ASSET_NAME: ClipperSetup-0.9.10.exe
+      OLD_SHA256: REPLACE_OLD_SHA256
+      OLD_SUMS_NAME: SHA256SUMS-0.9.10.txt
+      OLD_SUMS_SHA256: REPLACE_OLD_SUMS_SHA256
+      OLD_SUMS_SIG_NAME: SHA256SUMS-0.9.10.txt.sig
+      OLD_SUMS_SIG_SHA256: REPLACE_OLD_SUMS_SIG_SHA256
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Refuse unpinned placeholders
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in \
+            DRAFT_RELEASE_ID DRAFT_TAG \
+            CANDIDATE_ASSET_ID CANDIDATE_SHA256 \
+            SUMS_ASSET_ID SUMS_SHA256 \
+            SUMS_SIG_ASSET_ID SUMS_SIG_SHA256 \
+            OLD_SHA256 OLD_SUMS_SHA256 OLD_SUMS_SIG_SHA256; do
+            value="${!name}"
+            if [[ "$value" == REPLACE_* ]]; then
+              echo "::error::$name is still a placeholder in .github/workflows/progress-acceptance.yml"
+              exit 1
+            fi
+          done
+
+      - name: Verify repository and QA ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == "$REPO" ]] || { echo "::error::unexpected repository $GITHUB_REPOSITORY"; exit 1; }
+          [[ "$GITHUB_REF" == "$QA_REF" ]] || { echo "::error::unexpected ref $GITHUB_REF"; exit 1; }
+          echo "repo=$GITHUB_REPOSITORY ref=$GITHUB_REF head=$GITHUB_SHA"
+
+      - name: Checkout the exact QA branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Prove the frozen candidate commit is an ancestor of this QA head
+        shell: bash
+        run: |
+          set -euo pipefail
+          git merge-base --is-ancestor "$CANDIDATE_COMMIT" "$GITHUB_SHA" || {
+            echo "::error::candidate $CANDIDATE_COMMIT is not an ancestor of QA head $GITHUB_SHA"
+            exit 1
+          }
+          echo "ancestry ok: $CANDIDATE_COMMIT -> $GITHUB_SHA"
+
+      - name: Snapshot the production draft (never published or modified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          draft_json="$(gh api "/repos/$REPO/releases/$DRAFT_RELEASE_ID")"
+          echo "$draft_json" | jq -e \
+            --arg tag "$DRAFT_TAG" \
+            --argjson id "$DRAFT_RELEASE_ID" \
+            '.draft == true and .id == $id and .tag_name == $tag' >/dev/null
+          # A draft release can never be the published release for this tag.
+          echo "$draft_json" | jq -e '.published_at == null' >/dev/null
+          echo "draft tag=$DRAFT_TAG id=$DRAFT_RELEASE_ID unmodified by this job (GET only)"
+
+      - name: Download the exact pinned draft assets (GET only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          data="$RUNNER_TEMP/qa-data"
+          mkdir -p "$data"
+
+          gh_asset() {  # id name sha256 out
+            local id="$1" name="$2" sha="$3" out="$4"
+            local meta actual
+            meta="$(gh api "/repos/$REPO/releases/assets/$id")"
+            actual="$(echo "$meta" | jq -r .name)"
+            [[ "$actual" == "$name" ]] || { echo "::error::asset $id is '$actual', expected '$name'"; exit 1; }
+            gh api -H "Accept: application/octet-stream" \
+              "/repos/$REPO/releases/assets/$id" > "$out"
+            echo "$sha  $out" | sha256sum -c -
+          }
+
+          gh_asset "$CANDIDATE_ASSET_ID" "$CANDIDATE_ASSET_NAME" "$CANDIDATE_SHA256" "$data/$CANDIDATE_ASSET_NAME"
+          gh_asset "$SUMS_ASSET_ID" "$SUMS_ASSET_NAME" "$SUMS_SHA256" "$data/$SUMS_ASSET_NAME"
+          gh_asset "$SUMS_SIG_ASSET_ID" "$SUMS_SIG_ASSET_NAME" "$SUMS_SIG_SHA256" "$data/$SUMS_SIG_ASSET_NAME"
+
+      - name: Download the published 0.9.10 comparison assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          data="$RUNNER_TEMP/qa-data"
+          mkdir -p "$data"
+          gh release download "$OLD_RELEASE_TAG" --repo "$REPO" \
+            --pattern "$OLD_ASSET_NAME" \
+            --pattern "$OLD_SUMS_NAME" \
+            --pattern "$OLD_SUMS_SIG_NAME" \
+            --dir "$data" --clobber
+          echo "$OLD_SHA256  $data/$OLD_ASSET_NAME" | sha256sum -c -
+          echo "$OLD_SUMS_SHA256  $data/$OLD_SUMS_NAME" | sha256sum -c -
+          echo "$OLD_SUMS_SIG_SHA256  $data/$OLD_SUMS_SIG_NAME" | sha256sum -c -
+
+      - name: Confirm the draft is still an unmodified draft
+        shell: bash
+        run: |
+          set -euo pipefail
+          after="$(gh api "/repos/$REPO/releases/$DRAFT_RELEASE_ID")"
+          echo "$after" | jq -e '.draft == true and .published_at == null' >/dev/null
+          echo "draft $DRAFT_RELEASE_ID still draft and unpublished after GET-only fetch"
+
+      - name: Write fetch provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          data = Path(os.environ["RUNNER_TEMP"]) / "qa-data"
+
+          def digest(name: str) -> str:
+              h = hashlib.sha256()
+              with (data / name).open("rb") as handle:
+                  for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return h.hexdigest()
+
+          def asset(name: str, asset_id: str | None = None) -> dict:
+              payload = {
+                  "name": name,
+                  "sha256": digest(name),
+                  "size": (data / name).stat().st_size,
+              }
+              if asset_id:
+                  payload["id"] = asset_id
+              return payload
+
+          provenance = {
+              "schema": 1,
+              "repo": os.environ["REPO"],
+              "ref": os.environ["QA_REF"],
+              "qa_head": os.environ["GITHUB_SHA"],
+              "run_id": os.environ["GITHUB_RUN_ID"],
+              "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "workflow": os.environ["GITHUB_WORKFLOW"],
+              "fetched_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+              "fetch_job": "fetch-release-assets",
+              "fetch_permissions": "contents:write (GET endpoints only; no publish/upload/edit/delete)",
+              "candidate_commit": os.environ["CANDIDATE_COMMIT"],
+              "candidate_is_ancestor": True,
+              "draft": {
+                  "release_id": int(os.environ["DRAFT_RELEASE_ID"]),
+                  "tag": os.environ["DRAFT_TAG"],
+                  "draft": True,
+                  "published_at": None,
+                  "assets": {
+                      "candidate": asset(os.environ["CANDIDATE_ASSET_NAME"], os.environ["CANDIDATE_ASSET_ID"]),
+                      "sums": asset(os.environ["SUMS_ASSET_NAME"], os.environ["SUMS_ASSET_ID"]),
+                      "signature": asset(os.environ["SUMS_SIG_ASSET_NAME"], os.environ["SUMS_SIG_ASSET_ID"]),
+                  },
+              },
+              "old_release": {
+                  "tag": os.environ["OLD_RELEASE_TAG"],
+                  "assets": {
+                      "installer": asset(os.environ["OLD_ASSET_NAME"]),
+                      "sums": asset(os.environ["OLD_SUMS_NAME"]),
+                      "signature": asset(os.environ["OLD_SUMS_SIG_NAME"]),
+                  },
+              },
+          }
+          (data / "provenance.json").write_text(json.dumps(provenance, indent=2), encoding="utf-8")
+          print(json.dumps(provenance, indent=2))
+          PY
+
+      - name: Upload fetched data + provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: progress-qa-data
+          path: ${{ runner.temp }}/qa-data
+          if-no-files-found: error
+
+      - name: Upload harness + source scripts
+        uses: actions/upload-artifact@v4
+        with:
+          name: progress-qa-scripts
+          path: |
+            tools/progress-qa
+            src/clipper
+            packaging/sign_release.py
+          if-no-files-found: error
+
+  accept-windows:
+    needs: fetch-release-assets
+    runs-on: windows-latest
+    timeout-minutes: 45
+    # No repository credentials at all in the acceptance stage.
+    permissions: {}
+    env:
+      EXPECTED_REPOSITORY: hatermedia/clipper
+      EXPECTED_REF: refs/heads/qa/0.9.11-progress-acceptance
+      EXPECTED_CANDIDATE_COMMIT: 562ec69b71faf1b2470004a7b611169d122cef71
+      EXPECTED_DRAFT_RELEASE_ID: REPLACE_DRAFT_RELEASE_ID
+      EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+      EXPECTED_CANDIDATE_SHA256: REPLACE_CANDIDATE_SHA256
+      EXPECTED_OLD_SHA256: REPLACE_OLD_SHA256
+    steps:
+      - name: Download fetched data
+        uses: actions/download-artifact@v4
+        with:
+          name: progress-qa-data
+          path: ${{ runner.temp }}/qa-data
+
+      - name: Download engagement scripts (no repository checkout)
+        uses: actions/download-artifact@v4
+        with:
+          name: progress-qa-scripts
+          path: ${{ runner.temp }}/qa-scripts
+
+      - name: Run runtime gate and visual/behavior acceptance
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $data = Join-Path $env:RUNNER_TEMP 'qa-data'
+          $scripts = Join-Path $env:RUNNER_TEMP 'qa-scripts'
+          $harness = Join-Path $scripts 'tools\progress-qa\Invoke-ClipperProgressQA.ps1'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File $harness `
+            -Setup (Join-Path $data 'ClipperSetup-0.9.11.exe') `
+            -ExpectedSha256 $env:EXPECTED_CANDIDATE_SHA256 `
+            -OldSetup (Join-Path $data 'ClipperSetup-0.9.10.exe') `
+            -OldExpectedSha256 $env:EXPECTED_OLD_SHA256 `
+            -ProvenancePath (Join-Path $data 'provenance.json') `
+            -ChecksumsPath (Join-Path $data 'SHA256SUMS-0.9.11.txt') `
+            -ChecksumsSignaturePath (Join-Path $data 'SHA256SUMS-0.9.11.txt.sig') `
+            -OldChecksumsPath (Join-Path $data 'SHA256SUMS-0.9.10.txt') `
+            -OldChecksumsSignaturePath (Join-Path $data 'SHA256SUMS-0.9.10.txt.sig') `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -ExpectedRef $env:EXPECTED_REF `
+            -ExpectedCandidateCommit $env:EXPECTED_CANDIDATE_COMMIT `
+            -ExpectedDraftReleaseId $env:EXPECTED_DRAFT_RELEASE_ID `
+            -ExpectedRepository $env:EXPECTED_REPOSITORY `
+            -SourceRoot $scripts `
+            -OutRoot (Join-Path $env:RUNNER_TEMP 'clipper-progress-qa')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload after-capture evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-progress-acceptance
+          path: ${{ runner.temp }}/clipper-progress-qa
+          if-no-files-found: warn
