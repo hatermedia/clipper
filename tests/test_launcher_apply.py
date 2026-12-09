@@ -154,11 +154,13 @@ def test_plan_only_refuses_a_wrong_key(tmp_path, pinned) -> None:
 # --------------------------------------------------------------------------- #
 # Apply
 # --------------------------------------------------------------------------- #
-def test_apply_swaps_the_staged_tree(tmp_path, pinned) -> None:
+def test_apply_swaps_the_staged_tree(tmp_path, pinned, registry_writes) -> None:
     at = _layout(tmp_path, pinned)
     result = launcher_entry.apply_staged_update(at["cfg"], wait_pid=0, apply=True)
     assert result["applied"] is True
     assert (at["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+    # Registry metadata went to the fail-closed test adapter, never HKCU.
+    assert registry_writes == [(str(at["install"]), "9.9.9")]
 
 
 def test_apply_waits_for_a_running_pid(tmp_path, pinned) -> None:

@@ -259,7 +259,7 @@ def test_stage_writes_bytes_that_verify_under_pinned_key(signed_release) -> None
 # --------------------------------------------------------------------------- #
 # Apply semantics
 # --------------------------------------------------------------------------- #
-def test_apply_swaps_and_binds_version(signed_release) -> None:
+def test_apply_swaps_and_binds_version(signed_release, registry_writes) -> None:
     release = signed_release["release"]
     txn = signed_release["txn"]
     archive, _ = compact_offer.download_offer(release)
@@ -272,6 +272,7 @@ def test_apply_swaps_and_binds_version(signed_release) -> None:
     assert result["applied"] is True
     assert result["version"] == "9.9.9"
     assert (signed_release["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
+    assert registry_writes == [(str(signed_release["install"]), "9.9.9")]
 
 
 def test_apply_refuses_envelope_version_mismatch(signed_release) -> None:

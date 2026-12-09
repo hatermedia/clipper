@@ -275,6 +275,7 @@ def test_apply_records_truthful_durable_outcome(signed, monkeypatch) -> None:
     assert result["applied"] is True
     assert result["relaunched"] is True
     assert state["launches"] == [signed["install"] / "Clipper.exe"]
+    assert state["registry"] == [(str(signed["install"]), "9.9.9")]
     assert (signed["install"] / "Clipper.exe").read_bytes() == b"new-EXE" * 20
     # Removed payload asset does not come back; user files survive.
     assert not (signed["install"] / "_internal/removed.pyd").exists()
