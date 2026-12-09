@@ -1,0 +1,43 @@
+name: progress-window-preflight
+
+# Narrow, disposable preflight for the native window enumeration/capture route.
+# The fixture is a synthetic WinForms progress page + modal dialog, NOT Clipper
+# Setup: this run proves the evidence route only and makes no product claim.
+#
+# Unprivileged: read-only checkout, no secrets, no write scopes, no persistent
+# credentials, no settings, no network calls from the fixture.
+
+on:
+  push:
+    branches:
+      - qa/0.9.11-progress-preflight
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic-window-capture:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout the preflight branch (read-only, no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Run synthetic window capture preflight
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $harness = Join-Path $env:GITHUB_WORKSPACE 'tools\progress-qa\preflight\Invoke-WindowCapturePreflight.ps1'
+          & powershell -NoProfile -ExecutionPolicy Bypass -File $harness `
+            -OutRoot (Join-Path $env:RUNNER_TEMP 'clipper-preflight')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload preflight capture artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-window-preflight
+          path: ${{ runner.temp }}/clipper-preflight
+          if-no-files-found: warn
