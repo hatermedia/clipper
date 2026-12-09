@@ -21,10 +21,12 @@ unchanged.
 
 ### Installer and updater
 
-- **Restart and install** now hands off to Setup's own progress window
-  (`/CLIPPERPROGRESS`) instead of a silent install. Setup closes that window when
-  it finishes and reopens Clipper; `/S` stays silent for scripted callers, and
-  older installers ignore the unknown switch.
+- **Restart and install** can hand off to Setup's own progress window
+  (`/CLIPPERPROGRESS`) instead of a silent install. It needs a 0.9.11 or later
+  running client and a 0.9.11 or later Setup, so upgrading from 0.9.10 still
+  installs silently. Setup closes that window when it finishes and the helper
+  relaunches Clipper; `/S` stays silent for scripted callers, and older
+  installers ignore the unknown switch.
 - A launcher folder Setup did not create (it holds other files, or it is a link)
   is still left untouched, and the refusal now names that folder and asks for it
   to be renamed as a backup before retrying.
