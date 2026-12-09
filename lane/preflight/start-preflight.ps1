@@ -1,4 +1,4 @@
-# start-preflight.ps1 - disposable CA + leaf, runner hosts mapping, same-version
+﻿# start-preflight.ps1 - disposable CA + leaf, runner hosts mapping, same-version
 # loopback probe on 127.0.0.1:443. Reverted by stop-preflight.ps1.
 
 param(
@@ -30,46 +30,61 @@ $python = Find-Python
 if (-not $python) { throw 'python not found' }
 if (-not (Test-Path -LiteralPath $hosts)) { throw ('hosts file missing: ' + $hosts) }
 
-$ca = New-SelfSignedCertificate -DnsName 'Clipper Preflight CA' -CertStoreLocation 'Cert:\CurrentUser\My' `
-    -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 -NotAfter (Get-Date).AddDays(1) `
-    -Subject 'CN=Clipper Preflight CA' -KeyUsage CertSign, CRLSign -TextExtension @('2.5.29.19={text}CA=true')
-$cert = New-SelfSignedCertificate -DnsName @('api.github.com', 'github.com') -Signer $ca `
-    -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -KeyAlgorithm RSA -KeyLength 2048 `
-    -NotAfter (Get-Date).AddDays(1) -Subject 'CN=github.com' -KeyUsage DigitalSignature, KeyEncipherment
+Write-Host 'start: create cert'
+$rsa = [System.Security.Cryptography.RSA]::Create(2048)
+$san = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
+[void]$san.AddDnsName('api.github.com')
+[void]$san.AddDnsName('github.com')
+$req = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new(
+    'CN=github.com', $rsa,
+    [System.Security.Cryptography.HashAlgorithmName]::SHA256,
+    [System.Security.Cryptography.RSASignaturePadding]::Pkcs1)
+$req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension]::new($true, $false, 0, $true))
+$req.CertificateExtensions.Add([System.Security.Cryptography.X509Certificates.X509KeyUsageExtension]::new(
+    [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::DigitalSignature -bor [System.Security.Cryptography.X509Certificates.X509KeyUsageFlags]::KeyEncipherment, $false))
+$req.CertificateExtensions.Add($san.Build())
+$cert = $req.CreateSelfSigned([DateTimeOffset]::UtcNow.AddDays(-1), [DateTimeOffset]::UtcNow.AddDays(1))
+$pfx = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, '')
+$cert = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($pfx, '', [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+Write-Host 'start: trust cert'
 $rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
 $rootStore.Open('ReadWrite')
-try { $rootStore.Add($ca) } finally { $rootStore.Close() }
+try { $rootStore.Add($cert) } finally { $rootStore.Close() }
 
-$rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-if (-not $rsa) { throw 'leaf has no private key' }
 $pkcs8 = $rsa.ExportPkcs8PrivateKey()
 $keyText = "-----BEGIN PRIVATE KEY-----`n" + [Convert]::ToBase64String($pkcs8, [Base64FormattingOptions]::InsertLineBreaks) + "`n-----END PRIVATE KEY-----`n"
-$certText = "-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($cert.RawData, [Base64FormattingOptions]::InsertLineBreaks) + "`n-----END CERTIFICATE-----`n"
-$caText = "-----BEGIN CERTIFICATE-----`n" + [Convert]::ToBase64String($ca.RawData, [Base64FormattingOptions]::InsertLineBreaks) + "`n-----END CERTIFICATE-----`n"
+$certText = $cert.ExportCertificatePem() + "`n"
+$caText = $certText
 [IO.File]::WriteAllText($keyPem, $keyText, (New-Object System.Text.UTF8Encoding($false)))
 [IO.File]::WriteAllText($certPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
+Write-Host 'start: write ca pem'
 [IO.File]::WriteAllText($caPem, $caText, (New-Object System.Text.UTF8Encoding($false)))
 
 $initial = [ordered]@{
-    pid = 0; port = $Port; ca_thumbprint = $ca.Thumbprint; leaf_thumbprint = $cert.Thumbprint
+    pid = 0; port = $Port; ca_thumbprint = $cert.Thumbprint; leaf_thumbprint = $cert.Thumbprint
     hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem
     access_log = $accessPath; ready_file = $readyPath; out_log = $outPath; err_log = $errPath
 }
+Write-Host 'start: write initial state'
 $initial | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
 
+Write-Host 'start: map hosts'
 Copy-Item -LiteralPath $hosts -Destination $hostsBackup -Force
 $hostsText = [IO.File]::ReadAllText($hosts)
 $append = ''
 foreach ($name in @('api.github.com', 'github.com')) {
     if ($hostsText -notmatch ('(?m)^\s*127\.0\.0\.1\s+' + [regex]::Escape($name) + '\s*$')) {
-        $append += ("`r`n127.0.0.1 " + $name)
+        $append += ("
+127.0.0.1 " + $name)
     }
 }
-if ($append) { [IO.File]::AppendAllText($hosts, $append + "`r`n") }
+if ($append) { [IO.File]::AppendAllText($hosts, $append + "
+") }
 & ipconfig /flushdns | Out-Null
 
 $serverScript = Join-Path $PSScriptRoot 'loopback_probe.py'
 $arg = '"{0}" --cert "{1}" --key "{2}" --access-log "{3}" --ready-file "{4}" --port {5}' -f $serverScript, $certPem, $keyPem, $accessPath, $readyPath, $Port
+Write-Host 'start: launch probe'
 $proc = Start-Process -FilePath $python -ArgumentList $arg -PassThru -NoNewWindow -RedirectStandardOutput $outPath -RedirectStandardError $errPath
 
 $deadline = (Get-Date).AddSeconds(40)
@@ -85,6 +100,7 @@ if (-not $ready) {
     if (Test-Path -LiteralPath $errPath) { $err = Get-Content -LiteralPath $errPath -Raw }
     throw ('loopback probe did not start: ' + $err)
 }
+Write-Host 'start: resolve check'
 $resolved = @()
 try {
     $resolved = @(Resolve-DnsName 'api.github.com' -Type A -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress } | ForEach-Object { [string]$_.IPAddress })
@@ -95,10 +111,12 @@ if ($resolved -notcontains '127.0.0.1') {
 }
 
 $state = [ordered]@{
-    pid = $proc.Id; port = $Port; ca_thumbprint = $ca.Thumbprint; leaf_thumbprint = $cert.Thumbprint
+    pid = $proc.Id; port = $Port; ca_thumbprint = $cert.Thumbprint; leaf_thumbprint = $cert.Thumbprint
     hosts = $hosts; hosts_backup = $hostsBackup; cert_pem = $certPem; key_pem = $keyPem; ca_pem = $caPem
     access_log = $accessPath; ready_file = $readyPath; out_log = $outPath; err_log = $errPath
 }
 $state | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $statePath -Encoding utf8
-$state | ConvertTo-Json -Depth 5
-exit 0
+return
+
+
+

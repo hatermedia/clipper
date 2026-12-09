@@ -119,10 +119,11 @@ try {
 
     # ------------------------------------------------------------ probe
     $startScript = Join-Path $PSScriptRoot 'start-preflight.ps1'
-    $start = Invoke-Child -Script $startScript -ArgStr ('-StateDir "{0}"' -f $loopbackState) -TimeoutSec 120
+    $startError = ''
+    try { & $startScript -StateDir $loopbackState } catch { $startError = $_.Exception.Message }
     $state = Read-Json (Join-Path $loopbackState 'loopback-state.json')
     $loopbackStarted = ($state -and [int]$state.pid -gt 0 -and (Test-Path ([string]$state.ready_file)))
-    Add-Check 'loopback_start' $loopbackStarted ("exit=$($start.exit) " + $start.stderr)
+    Add-Check 'loopback_start' $loopbackStarted ("error=" + $startError)
     if ($loopbackStarted) {
         $env:NO_PROXY = 'api.github.com,github.com'
         foreach ($name in @('HTTPS_PROXY', 'HTTP_PROXY', 'ALL_PROXY')) { Remove-Item ('Env:' + $name) -ErrorAction SilentlyContinue }
@@ -158,7 +159,7 @@ try {
     Stop-Clipper
     $stopScript = Join-Path $PSScriptRoot 'stop-preflight.ps1'
     if (Test-Path -LiteralPath (Join-Path $loopbackState 'loopback-state.json')) {
-        $stop = Invoke-Child -Script $stopScript -ArgStr ('-StateDir "{0}"' -f $loopbackState) -TimeoutSec 120
+        try { $null = & $stopScript -StateDir $loopbackState } catch { }
         $cleanup = Read-Json (Join-Path $loopbackState 'cleanup.json')
         Add-Check 'cleanup' ($cleanup -and [bool]$cleanup.ok) ("stopped={0} hosts={1} ca={2} leaf={3}" -f $(if ($cleanup) { $cleanup.stopped } else { 'n/a' }), $(if ($cleanup) { $cleanup.hosts_restored } else { 'n/a' }), $(if ($cleanup) { $cleanup.ca_removed } else { 'n/a' }), $(if ($cleanup) { $cleanup.leaf_removed } else { 'n/a' }))
     } else {

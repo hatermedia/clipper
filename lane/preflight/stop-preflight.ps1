@@ -1,4 +1,4 @@
-# stop-preflight.ps1 - stop the probe and prove runner-local cleanup.
+﻿# stop-preflight.ps1 - stop the probe and prove runner-local cleanup.
 # Writes cleanup.json with booleans; the caller fails closed if any is false.
 
 param(
@@ -12,7 +12,7 @@ if (-not (Test-Path -LiteralPath $statePath)) {
     [ordered]@{ ok = $true; reason = 'no state'; stopped = $true; hosts_restored = $true; ca_removed = $true; leaf_removed = $true } |
         ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cleanupPath -Encoding utf8
     Write-Host 'no loopback state; cleanup no-op'
-    exit 0
+    return $true
 }
 $state = Get-Content -LiteralPath $statePath -Raw | ConvertFrom-Json
 
@@ -71,4 +71,6 @@ $cleanup = [ordered]@{
 }
 $cleanup | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $cleanupPath -Encoding utf8
 $cleanup | ConvertTo-Json -Depth 4
-if ($cleanup.ok) { exit 0 } else { exit 1 }
+return $cleanup.ok
+
+
