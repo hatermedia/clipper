@@ -11,7 +11,7 @@ param(
     [Parameter(Mandatory = $true)][string]$AssetsDir,
     [Parameter(Mandatory = $true)][string]$ExpectedSha,
     [Parameter(Mandatory = $true)][string]$ExpectedBase,
-    [string]$RunId = 'clipper-hosted-compact-309de5d'
+    [string]$LaneId = 'clipper-hosted-compact-309de5d'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,7 +23,7 @@ $enc = New-Object System.Text.UTF8Encoding($false)
 function Write-MinimalRefused {
     param([string]$Reason)
     try { New-Item -ItemType Directory -Force -Path $detail | Out-Null } catch { }
-    $obj = [ordered]@{ run_id = $RunId; refused = $true; reason = $Reason; time = ([DateTime]::UtcNow.ToString('o')) }
+    $obj = [ordered]@{ run_id = $LaneId; refused = $true; reason = $Reason; time = ([DateTime]::UtcNow.ToString('o')) }
     try { [IO.File]::WriteAllText((Join-Path $detail 'REFUSED.json'), ($obj | ConvertTo-Json -Depth 5), $enc) } catch { }
 }
 
@@ -43,11 +43,11 @@ $script:DetailDir = $detail
 $script:OutDir = $detail
 $script:ShareDir = $detail
 $script:LogDir = Join-Path $detail 'logs'
-$script:RunId = $RunId
+$script:RunId = $LaneId
 
-Initialize-Output -RunId $RunId
+Initialize-Output -RunId $LaneId
 try { Start-Transcript -Path (Join-Path $detail 'transcript.txt') -Force | Out-Null } catch { }
-Write-Log ('=== hosted compact acceptance ' + $RunId + ' ===')
+Write-Log ('=== hosted compact acceptance ' + $LaneId + ' ===')
 Write-Log ('repo=' + $env:GITHUB_REPOSITORY + ' ref=' + $env:GITHUB_REF + ' sha=' + $env:GITHUB_SHA)
 
 function Invoke-HostedGate {
@@ -108,7 +108,7 @@ $gate = Invoke-HostedGate -Lane $lane -Expected $ExpectedSha -Base $ExpectedBase
 if (-not $gate.ok) {
     Write-Log ('HOSTED GATE REFUSED: ' + ($gate.failures -join ' | '))
     $summary = [ordered]@{
-        run_id   = $RunId
+        run_id   = $LaneId
         hosted   = $true
         refused  = $true
         outcome  = 'refused'
@@ -122,7 +122,7 @@ if (-not $gate.ok) {
 
 $script:Expected = Read-Json (Join-Path $PSScriptRoot 'expectations.json')
 if (-not $script:Expected) {
-    $summary = [ordered]@{ run_id = $RunId; hosted = $true; outcome = 'blocked_config'; finished = (Now-Utc) }
+    $summary = [ordered]@{ run_id = $LaneId; hosted = $true; outcome = 'blocked_config'; finished = (Now-Utc) }
     try { Write-Json (Join-Path $detail 'summary.json') $summary } catch { }
     try { Stop-Transcript | Out-Null } catch { }
     exit 3
@@ -207,7 +207,7 @@ try {
 }
 
 if (-not $assetsOk) {
-    $summary = [ordered]@{ run_id = $RunId; hosted = $true; outcome = 'blocked_on_assets'; finished = (Now-Utc); failures = @($script:Failures) }
+    $summary = [ordered]@{ run_id = $LaneId; hosted = $true; outcome = 'blocked_on_assets'; finished = (Now-Utc); failures = @($script:Failures) }
     try { Write-Json (Join-Path $detail 'summary.json') $summary } catch { }
     try { Stop-Transcript | Out-Null } catch { }
     exit 3
@@ -246,7 +246,7 @@ if (-not $ok) {
 }
 
 $summary = [ordered]@{
-    run_id          = $RunId
+    run_id          = $LaneId
     hosted          = $true
     repository      = $env:GITHUB_REPOSITORY
     ref             = $env:GITHUB_REF
@@ -285,7 +285,7 @@ if ($env:GITHUB_STEP_SUMMARY) {
         $lines = @(
             '### Clipper hosted compact acceptance',
             '',
-            ('- run: `' + $RunId + '`'),
+            ('- run: `' + $LaneId + '`'),
             ('- outcome: **' + $outcome + '** (ok=' + $ok + ')'),
             ('- commit: `' + $env:GITHUB_SHA + '`'),
             ('- failures: ' + $script:Failures.Count + ', blocked: ' + $script:Blocked.Count),
