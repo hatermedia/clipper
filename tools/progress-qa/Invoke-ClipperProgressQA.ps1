@@ -681,7 +681,7 @@ while ((Get-Date) -lt $deadline) {
 Add-Assertion -Name 'runner_window_probe' -Ok $probe.window_seen -Required $false `
     -Detail ("window_seen={0}; screenshot_non_blank={1}" -f $probe.window_seen, $probe.non_blank)
 
-$desktopMode = 'interactive'
+$mode = 'interactive'
 $desktopHandle = [IntPtr]::Zero
 $desktopName = ''
 if ($DesktopMode -eq 'PrivateDesktop' -or (
@@ -690,20 +690,20 @@ if ($DesktopMode -eq 'PrivateDesktop' -or (
         Initialize-QaNative
         $desktopName = 'ClipperQA-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
         $desktopHandle = [ClipperQa.Native]::CreatePrivateDesktop($desktopName)
-        $desktopMode = 'private'
+        $mode = 'private'
         Add-Assertion -Name 'isolated_private_desktop' -Ok $true -Detail $desktopName
     } catch {
         if ($DesktopMode -eq 'PrivateDesktop') {
             throw "Private desktop creation was requested but failed: $($_.Exception.Message)"
         }
-        $desktopMode = 'interactive'
+        $mode = 'interactive'
         Add-Assertion -Name 'isolated_private_desktop' -Ok $false -Required $false `
             -Detail "private desktop unavailable, using interactive enumeration: $($_.Exception.Message)"
     }
 }
-Write-Host "desktop mode: $desktopMode ($desktopName)"
+Write-Host "desktop mode: $mode ($desktopName)"
 $desktopEvidence = [pscustomobject]@{
-    mode = $desktopMode
+    mode = $mode
     private_desktop_name = $desktopName
     interactive_probe = $probe
     session_id = (Get-Process -Id $PID).SessionId
@@ -752,7 +752,7 @@ $runS2 = Invoke-QaRun -Scenario 'silent-blocked' -FilePath $workSetup -Arguments
     -Desktop $desktopHandle -DesktopName $desktopName -Timeout 180
 $afterS2 = Get-QaInstallState
 $behaviorRuns += $runS2
-$silenceIsAuthoritative = ($desktopMode -eq 'private') -or ($probe.window_seen -and $probe.non_blank)
+$silenceIsAuthoritative = ($mode -eq 'private') -or ($probe.window_seen -and $probe.non_blank)
 Add-Assertion -Name 'S2_exit_code_4' -Ok ($runS2.exit_code -eq 4) -Detail "exit=$($runS2.exit_code)"
 $s2Visible = @($runS2.windows | Where-Object { $_.visible }).Count
 Add-Assertion -Name 'S2_no_setup_window' -Ok ($s2Visible -eq 0) -Required $silenceIsAuthoritative `
@@ -846,7 +846,7 @@ if ($helperSemantics) {
 }
 
 Write-Step 'S6 helper end-to-end on the trusted candidate (interactive desktop only)'
-if ($desktopMode -ne 'interactive') {
+if ($mode -ne 'interactive') {
     Add-Assertion -Name 'S6_helper_end_to_end' -Ok $false -Required $false `
         -Detail 'skipped: the detached helper uses ShellExecute and is only observable on an interactive desktop'
 } else {
@@ -972,7 +972,7 @@ $summary.Add("generated: $($evidence.generated)")
 $summary.Add("runner: $($env:RUNNER_NAME) env=$($env:RUNNER_ENVIRONMENT) user=$($env:USERNAME) session=$($evidence.runner.session_id) image=$($env:ImageOS)")
 $summary.Add("candidate: $setupName sha256=$sha version=$versionText authenticode=$($authenticode.Status) (informational)")
 $summary.Add("signed sums: candidate=$($sumsReport.ok) old=$(if ($oldSumsReport) { $oldSumsReport.ok } else { 'n/a' })")
-$summary.Add("desktop: $desktopMode $desktopName (probe window_seen=$($probe.window_seen) non_blank=$($probe.non_blank))")
+$summary.Add("desktop: $mode $desktopName (probe window_seen=$($probe.window_seen) non_blank=$($probe.non_blank))")
 $summary.Add("behavior: $behaviorStatus")
 $summary.Add("visual: $visualStatus (progress_visible_capture=$progressRequired dialog_visible_capture=$dialogRequired)")
 foreach ($result in $script:Results) {
