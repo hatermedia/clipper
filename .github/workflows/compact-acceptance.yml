@@ -54,9 +54,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$ASSET_TAG"
+          api="https://api.github.com/repos/$GITHUB_REPOSITORY/releases?per_page=100"
           auth=(-H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json")
-          release="$(curl -fsS "${auth[@]}" "$api")"
+          releases="$(curl -fsS "${auth[@]}" "$api")"
+          release="$(jq -c --arg tag "$ASSET_TAG" '.[] | select(.tag_name == $tag)' <<<"$releases")"
+          test -n "$release"
           test "$(jq -r .draft <<<"$release")" = "true"
           test "$(jq -r .tag_name <<<"$release")" = "$ASSET_TAG"
           case "$(jq -r .target_commitish <<<"$release")" in
