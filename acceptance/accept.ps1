@@ -405,10 +405,27 @@ Add-Check 'A3_settings_preserved' ((Get-Sha256 (Join-Path $DataDir 'settings.ini
 
 # --- A4 healthy launch through the installed desktop shortcut
 # GitHub-hosted Windows runners are not interactive (session 0), so a GUI window
-# may never appear. Health is judged by a spawned app process or by the
-# launcher's own `route --json` result. Window presence is recorded, never faked.
+# may never appear. Health = a spawned app process OR the launcher's own
+# `--json route` result (note: --json is a top-level flag, before the command).
 $before = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | ForEach-Object { $_.Id })
 $launch = [ordered]@{ launched = $false; app_pid = $null; app_title = ''; window_seen = $false; waited_s = $null; route_json_exit = $null; route_json = '' }
+function Close-OurApps {
+    foreach ($p in @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue)) {
+        if ($before -notcontains $p.Id) { try { $null = $p.CloseMainWindow() } catch { } }
+    }
+    for ($i = 0; $i -lt 20; $i++) {
+        $left = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
+        if ($left.Count -eq 0) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    # graceful close did not take (no interactive window on the runner): stop the
+    # exact processes THIS phase started, never anything else
+    foreach ($p in @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })) {
+        try { Stop-Process -Id $p.Id -Force -ErrorAction Stop; Write-Log "stopped leftover test app pid=$($p.Id)" } catch { }
+    }
+    Start-Sleep -Seconds 1
+}
+
 $t4 = Get-Date
 try { if (Test-Path $DeskLnk) { Start-Process -FilePath $DeskLnk | Out-Null; $launch.launched = $true } } catch { Write-Log "lnk launch error: $($_.Exception.Message)" }
 
@@ -428,32 +445,33 @@ while ((Get-Date) -lt $deadline) {
 $launch.waited_s = [math]::Round(((Get-Date) - $t4).TotalSeconds, 1)
 $launch.app_pid = $appPid; $launch.app_title = $appTitle
 Write-Log "lnk launch waited=$($launch.waited_s)s app_pid=$appPid window_seen=$($launch.window_seen) title=[$appTitle]"
+Close-OurApps
 
-# canonical headless health signal from the launcher itself
-$rc4 = Invoke-Exe (Join-Path $StableDir 'ClipperLauncher.exe') @('route', '--json') 'a4-route' 240
+# canonical launcher health check; --json precedes the subcommand
+$rc4 = Invoke-Exe (Join-Path $StableDir 'ClipperLauncher.exe') @('--json', 'route') 'a4-route' 240
 $launch.route_json_exit = $rc4
 $routeTxt = Join-Path $script:Evidence 'a4-route.out.txt'
 if (Test-Path $routeTxt) { $launch.route_json = (Get-Content -LiteralPath $routeTxt -Raw) }
-Write-Log "route --json exit=$rc4 out=$($launch.route_json)"
+Write-Log "launcher --json route exit=$rc4 out=$($launch.route_json)"
+Close-OurApps
 
 Add-Check 'A4_desktop_lnk_launches' ($null -ne $appPid -or $rc4 -eq 0)
 Add-Check 'A4_route_json_ok' ($rc4 -eq 0)
-Add-Check 'A4_window_or_headless' ($launch.window_seen -or $rc4 -eq 0) "window_seen=$($launch.window_seen)"
-
-# close whatever this phase started
-foreach ($p in @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue)) { if ($before -notcontains $p.Id) { try { $null = $p.CloseMainWindow() } catch { } } }
-for ($i = 0; $i -lt 40; $i++) {
-    $left = @(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id })
-    if ($left.Count -eq 0) { break }
-    Start-Sleep -Milliseconds 500
-}
+Add-Check 'A4_window_or_headless' ($launch.window_seen -or $rc4 -eq 0 -or $null -ne $appPid) "window_seen=$($launch.window_seen) app_pid=$appPid"
 Add-Check 'A4_app_closed' (@(Get-Process -Name 'Clipper' -ErrorAction SilentlyContinue | Where-Object { $before -notcontains $_.Id }).Count -eq 0)
 
-# self-test on the installed candidate
+# self-test on the installed candidate (before uninstall)
 $st = Join-Path $script:Evidence 'a4-self-test.json'
 $stc = Invoke-Exe (Join-Path $InstDir 'Clipper.exe') @('--self-test', $st) 'a4-self-test' 420
 Add-Check 'A4_self_test' ($stc -eq 0)
 if (Test-Path $st) { Write-Log "self_test=$(Get-Content -LiteralPath $st -Raw)" }
+
+# Snapshot user state AFTER the app ran and BEFORE uninstall. A launch may
+# legitimately rewrite workflow/settings; uninstall must not change them further.
+$preUnLib = Get-Sha256 (Join-Path $DataDir 'library\library.json')
+$preUnWf  = Get-Sha256 (Join-Path $DataDir 'workflow.json')
+$preUnSet = Get-Sha256 (Join-Path $DataDir 'settings.ini')
+Write-Log "pre-uninstall state library=$preUnLib workflow=$preUnWf settings=$preUnSet"
 
 # --- A5 uninstall + bounded poll
 $t5 = Get-Date
@@ -501,9 +519,9 @@ Add-Check 'A5_reg_apppaths_gone' (-not (Test-Path $AppPathKey))
 Add-Check 'A5_desktop_lnk_gone' (-not (Test-Path $DeskLnk))
 Add-Check 'A5_startmenu_lnk_gone' (-not (Test-Path $StartLnk))
 Add-Check 'A5_no_processes' (@(Get-Process -Name 'Clipper','ClipperLauncher' -ErrorAction SilentlyContinue).Count -eq 0)
-Add-Check 'A5_library_preserved' ((Get-Sha256 (Join-Path $DataDir 'library\library.json')) -eq $libH)
-Add-Check 'A5_workflow_preserved' ((Get-Sha256 (Join-Path $DataDir 'workflow.json')) -eq $wfH)
-Add-Check 'A5_settings_preserved' ((Get-Sha256 (Join-Path $DataDir 'settings.ini')) -eq $setH)
+Add-Check 'A5_library_preserved' ((Get-Sha256 (Join-Path $DataDir 'library\library.json')) -eq $preUnLib)
+Add-Check 'A5_workflow_preserved' ((Get-Sha256 (Join-Path $DataDir 'workflow.json')) -eq $preUnWf)
+Add-Check 'A5_settings_preserved' ((Get-Sha256 (Join-Path $DataDir 'settings.ini')) -eq $preUnSet)
 Add-Check 'A5_preview_preserved' (Test-Path (Join-Path $DataDir 'library\previews\sentinel.jpg'))
 
 # =====================================================================
@@ -528,3 +546,4 @@ $summary = [ordered]@{
 $summary | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:SummaryPath -Encoding utf8
 Write-Log "SUMMARY ok=$($summary.ok) failures=$($script:Fail)"
 if ($script:Fail -eq 0) { exit 0 } else { exit 1 }
+
