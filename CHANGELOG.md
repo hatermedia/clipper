@@ -4,6 +4,46 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.10] - 2026-12-09
+
+The compact-capable base release. 0.9.10 is still a **full** installer built from
+this source and signed with the pinned 0.9.9 key; it adds the opt-in stable
+launcher and enables compact updates only when every trust condition holds.
+0.9.9 installs receive it as a normal full-installer update.
+
+### Compact updates
+
+- Enable the compact client (`COMPACT_UPDATES = True`). It cannot be exercised
+  without a pinned release key, a provisioned stable launcher, an exact base
+  version, and a complete signed payload set; every other case falls back to the
+  full installer.
+- Add the desktop offer, explicit **Restart and install** consent, staged-tree
+  verification, and handoff to the separately provisioned runner. The app never
+  replaces its own directory while running.
+- Add prepared, opt-in release staging (`packaging/prepare_compact_release.py`)
+  and a read-only asset gate workflow. Nothing auto-publishes compact assets.
+
+### Packaging and installer
+
+- Add opt-in stable-launcher provisioning beside the install root. The launcher
+  is a separate onedir bundle; the installer copies it recursively (including its
+  `_internal` runtime), writes runtime paths plus the recovery switch, and
+  uninstalls only its known files and its own bundle folder.
+- `packaging/launcher/build_launcher.ps1` pins `UPDATE_PUBLIC_KEYS` into the
+  launcher binary by default, so the runner and the app trust the same key.
+- `-EnableRecovery` is refused unless the source pins a release key; the
+  provisioned config never carries keys and cannot authorize recovery on its own.
+- The tag release workflow refuses to auto-publish a compact-capable checkout,
+  because it does not build or provision the launcher. 0.9.10 is built, signed,
+  and published from validated artifacts.
+
+### Upgrade notes
+
+- 0.9.9 → 0.9.10 is a full-installer update and is supported by the 0.9.9
+  updater's pinned trust chain.
+- 0.9.10 → 0.9.11 is the first compact-eligible hop. It requires the exact 0.9.10
+  payload tree and the provisioned launcher; otherwise 0.9.11 installs normally.
+
 ## [0.9.9] - 2026-12-09
 
 A signed-trust bootstrap release. The Windows build pins the offline Ed25519

@@ -18,6 +18,9 @@ packaging/desktop-build/
 packaging/desktop-dist/
 packaging/release/
 packaging/models/
+
+# Launcher build output (the source is versioned, the binary is not)
+packaging/launcher/bin/
 packaging/clipper.spec
 packaging/build.log
 packaging/*.log
@@ -57,3 +60,6 @@ Thumbs.db
 .idea/
 .vscode/
 *.swp
+
+# Generated at launcher build time from pinned release keys
+src/clipper/_launcher_keys.py

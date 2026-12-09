@@ -1,6 +1,10 @@
-; Clipper native Windows installer (per-user, no admin)
+﻿; Clipper native Windows installer (per-user, no admin)
 Unicode true
 !include "MUI2.nsh"
+!include "StrFunc.nsh"
+!include "FileFunc.nsh"
+${StrRep}
+!insertmacro GetParent
 
 !define APPNAME "Clipper"
 !define PUBLISHER "hatermedia"
@@ -64,6 +68,7 @@ Var OldInstallExe
 Var OwnedInstallDir
 Var CloseResult
 Var InstallTargetState
+Var StableDir
 
 ; A directory counts as Clipper's only when its ownership is proven. Nothing
 ; here treats a bare "Clipper.exe" file name as proof: a user may have chosen
@@ -476,11 +481,61 @@ cleanup_done:
 
   WriteUninstaller "$INSTDIR\Uninstall.exe"
 
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  ; Experimental stable entry. It lives in its own folder BESIDE the install root
+  ; (a sibling of $INSTDIR, not inside it), so an interrupted swap of $INSTDIR
+  ; cannot remove the recoverer. Every path here is computed at install time from
+  ; $INSTDIR; nothing is baked from the build machine.
+  !ifndef STABLE_LAUNCHER_SUBDIR
+    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
+  !endif
+  ; A sibling of $INSTDIR: GetParent returns the containing folder, then the
+  ; launcher subfolder is joined under it. Not inside $INSTDIR, so an interrupted
+  ; swap cannot remove the recoverer.
+  ${GetParent} "$INSTDIR" $R2
+  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  ${StrRep} $R3 "$StableDir" "\" "\\"
+
+  ; Install the launcher bundle directly into its runtime folder. File /r
+  ; recurses, so the bundle's own _internal Python runtime is included; a flat
+  ; CopyFiles "*.*" would drop it and leave a launcher that cannot start.
+  CreateDirectory "$StableDir"
+  SetOutPath "$StableDir"
+  File /r "${STABLE_LAUNCHER_DIR_SRC}\*.*"
+  SetOutPath "$INSTDIR"
+
+  ; Config carries runtime paths plus the opt-in recovery switch. Trusted keys
+  ; are pinned inside the launcher binary at build time, so a config edit can
+  ; neither introduce a key nor authorize recovery without one; the launcher
+  ; forces recovery off when its binary has no pinned key.
+  FileOpen $0 "$StableDir\launcher.json" w
+  ${StrRep} $R1 "$INSTDIR" "\" "\\"
+  ${StrRep} $R4 "${TRANSACTION_ROOT}" "\" "\\"
+  FileWrite $0 '{$\r$\n'
+  FileWrite $0 '  "schema": 1,$\r$\n'
+  FileWrite $0 '  "install_dir": "$R1",$\r$\n'
+  FileWrite $0 '  "transaction_root": "$R4",$\r$\n'
+!ifdef RECOVERY_ENABLED
+  !if "${RECOVERY_ENABLED}" == "true"
+  FileWrite $0 '  "recovery_enabled": true,$\r$\n'
+  !endif
+!endif
+  FileWrite $0 '  "exe_name": "Clipper.exe"$\r$\n'
+  FileWrite $0 '}$\r$\n'
+  FileClose $0
+
+  CreateShortCut "$SMPROGRAMS\Clipper.lnk" "$StableDir\ClipperLauncher.exe" "route"
+  CreateShortCut "$DESKTOP\Clipper.lnk" "$StableDir\ClipperLauncher.exe" "route"
+!else
   CreateShortCut "$SMPROGRAMS\Clipper.lnk" "$INSTDIR\${APPEXE}"
   CreateShortCut "$DESKTOP\Clipper.lnk" "$INSTDIR\${APPEXE}"
+!endif
 
   WriteRegStr HKCU "Software\Clipper" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "Software\Clipper" "Version" "${VERSION}"
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  WriteRegStr HKCU "Software\Clipper" "StableLauncherDir" "$StableDir"
+!endif
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe" "" "$INSTDIR\${APPEXE}"
 
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper" "DisplayName" "Clipper"
@@ -585,6 +640,21 @@ un_close_ok:
   Sleep 1000
   Delete "$DESKTOP\Clipper.lnk"
   Delete "$SMPROGRAMS\Clipper.lnk"
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  ; Recompute the same sibling folder from $INSTDIR, then remove only known
+  ; launcher files and the launcher's own _internal tree. Non-recursive except
+  ; for that bundle folder, so a stray user file survives and the folder goes
+  ; only when empty.
+  !ifndef STABLE_LAUNCHER_SUBDIR
+    !define STABLE_LAUNCHER_SUBDIR "ClipperLauncher"
+  !endif
+  ${un.GetParent} "$INSTDIR" $R2
+  StrCpy $StableDir "$R2\${STABLE_LAUNCHER_SUBDIR}"
+  Delete "$StableDir\launcher.json"
+  Delete "$StableDir\ClipperLauncher.exe"
+  RMDir /r "$StableDir\_internal"
+  RMDir "$StableDir"
+!endif
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\App Paths\Clipper.exe"
   DeleteRegKey HKCU "Software\Clipper"
@@ -605,3 +675,5 @@ un_close_ok:
   !insertmacro CleanManagedSubdirs uninstall "Call un.DeleteTreeSafe"
   RMDir "$INSTDIR"
 SectionEnd
+
+

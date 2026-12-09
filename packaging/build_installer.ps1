@@ -6,7 +6,14 @@ param(
     [string]$SigningKey = "",
     # Emit the compact-update base manifest from the exact tree NSIS packages.
     # Off by default: enabling it adds an asset, it does not change the installer.
-    [switch]$EmitCompactManifest
+    [switch]$EmitCompactManifest,
+    # Experimental: install the frozen stable launcher and point shortcuts at it.
+    # Off by default, so a normal release build is byte-identical to today's.
+    [string]$StableLauncherSource = "",
+    # Runtime install location for the launcher, relative to the install root.
+    [string]$LauncherSubdir = "",
+    [string]$TransactionRoot = "",
+    [switch]$EnableRecovery
 )
 
 $ErrorActionPreference = "Stop"
@@ -102,9 +109,34 @@ if ($EmitCompactManifest) {
 
 Set-Location $PSScriptRoot
 Write-Host "Building ClipperSetup-$Version.exe ..." -ForegroundColor Cyan
-& $Makensis /V2 "/DVERSION=$Version" "/DVI_VERSION=$ViVersion" "clipper.nsi"
+$MsiArgs = @("/V2", "/DVERSION=$Version", "/DVI_VERSION=$ViVersion")
+if ($StableLauncherSource) {
+    if (-not (Test-Path (Join-Path $StableLauncherSource "ClipperLauncher.exe"))) {
+        throw "Stable launcher source does not contain ClipperLauncher.exe: $StableLauncherSource"
+    }
+    # The transaction root and the launcher folder are RUNTIME locations supplied
+    # as NSIS defines that expand inside the installer. Never compute them from a
+    # build-machine path here, or the installer would bake this machine's layout.
+    $TxRoot = if ($TransactionRoot) { $TransactionRoot } else { '$LOCALAPPDATA\Clipper' }
+    if ($EnableRecovery) {
+        # Recovery is only meaningful with a pinned release key. Refuse to write
+        # an opt-in recovery switch that could never authenticate a backup.
+        $PinExpr = "import sys; sys.path.insert(0, r'$Root\src'); import clipper.update as u; print(len(u.UPDATE_PUBLIC_KEYS))"
+        $PinnedCount = (& $Python -c $PinExpr | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0) { throw "Could not read UPDATE_PUBLIC_KEYS ($LASTEXITCODE)" }
+        if ($PinnedCount -eq '0') {
+            throw "-EnableRecovery requires pinned release keys in UPDATE_PUBLIC_KEYS. Provisioning recovery without a trust anchor is refused."
+        }
+    }
+    $RecoveryEnabled = if ($EnableRecovery) { 'true' } else { 'false' }
+    $MsiArgs += "/DSTABLE_LAUNCHER_DIR_SRC=$StableLauncherSource"
+    $MsiArgs += "/DTRANSACTION_ROOT=$TxRoot"
+    $MsiArgs += "/DRECOVERY_ENABLED=$RecoveryEnabled"
+    if ($LauncherSubdir) { $MsiArgs += "/DSTABLE_LAUNCHER_SUBDIR=$LauncherSubdir" }
+    Write-Host "Provisioning stable launcher from $StableLauncherSource" -ForegroundColor Cyan
+}
+& $Makensis @MsiArgs "clipper.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
-
 $Setup = Join-Path $Release "ClipperSetup-$Version.exe"
 if (-not (Test-Path $Setup)) { throw "Installer not found: $Setup" }
 

@@ -79,6 +79,162 @@ reports as `HashMismatch` or `NotTrusted` is always refused.
 Pending updates are never installed silently on launch; the user clicks
 **Restart and install**.
 
+## 0.9.10: the compact-capable base release
+
+0.9.9 was the signed-trust bootstrap: installer, manifest, and pinned key, but
+no launcher and no compact client. **0.9.10 is the first release that can be used
+as a compact base** (R1). It is still a **full** installer, but it carries three
+things a plain build does not:
+
+1. **The pinned release key.** `UPDATE_PUBLIC_KEYS` in `src/clipper/update.py`
+   must contain the public half of the offline release key. A build that ships
+   no key cannot verify the next release, so a signature published later is
+   unverifiable. This is the only source change in the bootstrap, and it must be
+   committed and tagged like any other.
+2. **The same-build manifest.** Build with `-EmitCompactManifest` so
+   `packaging\release\ClipperManifest-<version>.json` describes the exact tree
+   NSIS packs. That manifest is what R2 will diff against.
+3. **The stable launcher, opt-in.** Recovery must survive an interrupted swap,
+   so the launcher lives beside the install root. Build and provision it in the
+   same release:
+
+   ```powershell
+   # 1. build the launcher; it pins UPDATE_PUBLIC_KEYS by default, so the
+   #    launcher and the updater always trust the same release key
+   $launcher = .\packaging\launcher\build_launcher.ps1
+
+   # 2. build the installer, provisioning that launcher and the exact manifest
+   .\packaging\build_installer.ps1 `
+     -SigningKey <offline path>\clipper-release.key `
+     -EmitCompactManifest `
+     -StableLauncherSource $launcher.BundleDir `
+     -LauncherSubdir ClipperLauncher `
+     -TransactionRoot '$LOCALAPPDATA\Clipper' `
+     -EnableRecovery
+   ```
+
+   `-StableLauncherSource` is the only build-time input: the installer computes
+   the launcher folder from `$INSTDIR` at install time and writes
+   `launcher.json` with runtime paths only. Trusted keys live in the built
+   binary, so a writable config can never vouch for a backup. Every switch is
+   off by default, so `.\packaging\build_installer.ps1` alone is still the
+   ordinary build with no launcher.
+
+   Note: provisioning is source-tested and compiles, but a real install,
+   interruption, and uninstall of the provisioned launcher must be proven on a
+   disposable Windows fixture before 0.9.10 is published. The exact gate is
+   [`E2E_0.9.10.md`](E2E_0.9.10.md).
+
+4. **A signed, pinned release before publishing.** Run both gates:
+
+   ```powershell
+   python packaging\verify_release.py --release-dir packaging\release `
+     --version 0.9.10 --require-portable --require-manifest
+
+   python packaging\prepare_compact_release.py publish-check `
+     --release-dir packaging\release --version 0.9.10 `
+     --public-key 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+   ```
+
+   `verify_release.py` refuses a missing signature, a signature from an unpinned
+   key, mismatched checksum files, or a missing/tampered artifact or manifest.
+   `publish-check` refuses unless the supplied key is actually pinned and the
+   checksum signature verifies. The 0.9.10 base has no compact assets of its own;
+   the compact set is staged later, against the published 0.9.10 base.
+
+### Why this cannot simply ride the tag workflow
+
+`.github/workflows/release.yml` is triggered by a `v*` tag and publishes with
+`gh release create` at the end of the run. Its build step never passes
+`-StableLauncherSource`, and 0.9.10 ships the compact client. The workflow now
+**refuses to build a compact-capable checkout** rather than publish a client with
+no provisioned launcher: such a build could never apply a compact update. In
+practice the tag workflow cannot publish 0.9.10 or later; it stops before the
+build. **No secret, repository setting, or remote change is made by this
+document.**
+
+The supported route:
+
+- **Publish from validated artifacts, not from CI.** Build 0.9.10 on the trusted
+  machine with the command above, run `verify_release.py` and
+  `prepare_compact_release.py publish-check`, then create the release with
+  `gh release create` from those exact files and upload
+  `SHA256SUMS-<version>.txt.sig` next to them. The tag workflow is idempotent:
+  it sees the release already exists and stops.
+- **A CI build path** would need a reviewed launcher-build and provisioning step
+  before it may publish a compact-capable version. That is deliberately not part
+  of this change; the read-only asset gate is the only new workflow.
+
+## Compact update assets (0.9.10+)
+
+Compact updates ship a small payload instead of the full installer, and are only
+eligible against an **exact** previous install. 0.9.10 enables the client
+(`COMPACT_UPDATES = True`), but nothing is offered unless the build also pins a
+release key, the target release carries the complete signed trio, the install is
+the named base version, and the stable launcher is provisioned. Every other case
+falls back to the full installer.
+
+The asset preparation step is `packaging/prepare_compact_release.py`. It never
+publishes, never tags, and never downloads anything. It only works on a release
+directory you already built:
+
+1. Build with the same-build manifest:
+
+   ```
+   packaging\build_installer.ps1 -EmitCompactManifest
+   ```
+
+2. Obtain the exact previous release payload and its authenticated metadata
+   (installer tree, `ClipperManifest-<base>.json`, `SHA256SUMS-<base>.txt` and
+   `.sig`). Nothing is derived from a rebuild of that version.
+
+3. Stage the compact assets. Sign offline at this point, or omit `--signing-key`
+   and sign afterwards with `packaging\sign_release.py`:
+
+   ```
+   python packaging\prepare_compact_release.py stage `
+     --release-dir packaging\release --version 0.9.11 --base-version 0.9.10 `
+     --target-dist packaging\desktop-dist\Clipper `
+     --target-manifest packaging\release\ClipperManifest-0.9.11.json `
+     --base-payload <previous payload tree> `
+     --base-manifest <previous release>\ClipperManifest-0.9.10.json `
+     --base-checksums <previous release>\SHA256SUMS-0.9.10.txt `
+     --base-signature <previous release>\SHA256SUMS-0.9.10.txt.sig `
+     --base-public-key 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b `
+     --public-key 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b `
+     --signing-key <offline path>\clipper-release.key
+   ```
+
+   This writes `ClipperPayload-<version>.zip`, `ClipperPayload-<version>.json`
+   and `ClipperManifest-<base>.json`, lists all three in both checksum files,
+   and removes any stale `.sig`. It refuses unless the previous tree matches its
+   manifest exactly, that manifest digest is listed in the previous signed
+   checksums, the target manifest was generated from the exact NSIS payload tree,
+   the archive matches the plan, and the compact set is smaller than the
+   installer. `releasable` is `true` only when both the base and the target
+   checksums verified.
+
+4. Re-verify whenever you like, including in CI, without the payload tree:
+
+   ```
+   python packaging\prepare_compact_release.py verify-staged `
+     --release-dir packaging\release --version 0.9.11 --base-version 0.9.10 `
+     --public-key 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+   ```
+
+`.github/workflows/compact-assets-gate.yml` runs exactly that command on an
+uploaded artifact, with read-only permissions. It is dispatch-only, is not
+triggered by tags, and cannot publish. Enabling compact assets in `release.yml`
+itself is a separate, reviewed change and has not been made: the published
+unsigned installer path is unchanged.
+
+Do not publish an asset set whose `releasable` flag is `false`. This checkout
+pins the 0.9.9 release key, so `publish-check` refuses any artifact not signed by
+that key and refuses an unsigned or mismatched checksum pair; an empty
+`UPDATE_PUBLIC_KEYS` is no longer the failure mode to expect. The exact
+0.9.10 acceptance — including interruption, fallback, uninstall, and downloaded
+digests — is in [`E2E_0.9.10.md`](E2E_0.9.10.md).
+
 ## GitHub release
 
 ```powershell

@@ -21,9 +21,12 @@ def test_checked_out_package_enforces_signatures() -> None:
     assert clipper_update.signature_enforced() is True
 
 
-def test_bootstrap_does_not_ship_the_launcher_or_compact_client() -> None:
-    # 0.9.9 is a signed-trust bootstrap only. Adding either module here would be
-    # a new feature and needs its own real-package validation.
-    assert not (ROOT / "src" / "clipper" / "launcher_entry.py").exists()
-    assert not (ROOT / "src" / "clipper" / "compact_offer.py").exists()
-    assert not (ROOT / "src" / "clipper" / "update_activate.py").exists()
+def test_release_ships_the_launcher_and_compact_client() -> None:
+    # 0.9.9 deliberately shipped neither. 0.9.10 is the release that introduces
+    # both, so the modules that implement them must be present and the compact
+    # path must still be gated by the switch AND a pinned key.
+    assert (ROOT / "src" / "clipper" / "launcher_entry.py").exists()
+    assert (ROOT / "src" / "clipper" / "compact_offer.py").exists()
+    assert (ROOT / "src" / "clipper" / "update_activate.py").exists()
+    assert clipper_update.COMPACT_UPDATES is True
+    assert clipper_update.compact_updates_available() is clipper_update.signature_enforced()

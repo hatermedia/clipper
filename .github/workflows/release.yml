@@ -544,6 +544,19 @@ jobs:
             throw "This source pins $pinnedKeys release key(s), but CLIPPER_SIGNING_KEY is not set. Refusing to build an unsigned release. Build locally and publish through packaging/verify_release.py, or configure a CI signing key."
           }
 
+          # Compact capability is a runtime contract, not something this tag job
+          # can improvise. A compact-enabled build must also provision the stable
+          # launcher through -StableLauncherSource, and this workflow builds no
+          # launcher. Publishing such a build would advertise a compact client
+          # that can never apply a compact update, so refuse instead of
+          # auto-publishing incompatible bits. The supported route is a manual,
+          # validated build plus docs/E2E_0.9.10.md.
+          $compactClient = (& .\.venv\Scripts\python.exe -c "import clipper.update as u; print('1' if u.COMPACT_UPDATES else '0')" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "Could not read COMPACT_UPDATES ($LASTEXITCODE)." }
+          if ($compactClient -eq '1') {
+            throw "This source ships the compact update client, but the tag workflow does not build or provision the stable launcher. Build $version from validated artifacts (packaging\build_launcher.ps1, then packaging\build_installer.ps1 -EmitCompactManifest -StableLauncherSource ...) and publish manually; see docs/E2E_0.9.10.md."
+          }
+
           $params = @{}
           if ($env:CLIPPER_SIGNING_KEY) {
             # sign_release.py reads the key from a file path. The secret may be
