@@ -119,7 +119,7 @@ jobs:
           retention-days: 7
 
   accept:
-    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210'
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210' && !contains(github.event.head_commit.message, '[fallback-live]')
     needs: fetch-assets
     runs-on: windows-latest
     permissions: {}
@@ -226,6 +226,95 @@ jobs:
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
           }
 
+  fallback-live:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210' && contains(github.event.head_commit.message, '[fallback-live]')
+    needs: fetch-assets
+    runs-on: windows-latest
+    permissions: {}
+    timeout-minutes: 45
+    steps:
+      - name: Download lane (no checkout, no token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0911-lane
+          path: ${{ runner.temp }}\clipper-0911
 
+      - name: Extract lane
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          tar -xzf "$env:RUNNER_TEMP\clipper-0911\lane.tgz" -C "$env:RUNNER_TEMP\clipper-0911"
 
+      - name: Download verified assets (no token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0911-assets
+          path: ${{ runner.temp }}\clipper-0911\assets
+
+      - name: Verify identity without a token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          $root = "$env:RUNNER_TEMP\clipper-0911"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          if ($id.repository -ne $env:GITHUB_REPOSITORY) { throw 'repository mismatch' }
+          if ($id.ref -ne $env:GITHUB_REF) { throw 'ref mismatch' }
+          if ($id.sha -ne $env:GITHUB_SHA) { throw 'sha mismatch' }
+          if ($id.base_commit -ne '309de5d655b2f286d57aca9c5f71a85a5069f78b') { throw 'baseline mismatch' }
+          if ($id.branch_base_commit -ne '562ec69b71faf1b2470004a7b611169d122cef71') { throw 'branch base mismatch' }
+          if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
+
+      - name: Select Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Live damaged-base full-installer fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\clipper-0911"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          & "$root\lane\run-fallback-live.ps1" `
+            -Installer "$root\assets\ClipperSetup-0.9.10.exe" `
+            -LaneRoot $root `
+            -AssetsDir "$root\assets" `
+            -ExpectedSha $id.sha `
+            -ExpectedBase $id.base_commit `
+            -PinsPath "$root\pins.json"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-fallback-live-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\clipper-0911\detail-fallback\summary.json
+            ${{ runner.temp }}\clipper-0911\detail-fallback\fallback.log
+            ${{ runner.temp }}\clipper-0911\detail-fallback\loopback\loopback-access.jsonl
+            ${{ runner.temp }}\clipper-0911\detail-fallback\loopback\cleanup.json
+            ${{ runner.temp }}\clipper-0911\detail-fallback\loopback\start-steps.log
+            ${{ runner.temp }}\clipper-0911\detail-fallback\loopback\loopback.out.txt
+            ${{ runner.temp }}\clipper-0911\detail-fallback\loopback\loopback.err.txt
+            ${{ runner.temp }}\clipper-0911\detail-fallback\live-driver.out.txt
+            ${{ runner.temp }}\clipper-0911\detail-fallback\live-driver.err.txt
+            ${{ runner.temp }}\clipper-0911\detail-fallback\*.out.txt
+            ${{ runner.temp }}\clipper-0911\detail-fallback\*.err.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "$env:RUNNER_TEMP\clipper-0911\detail-fallback\summary.json"
+          if (Test-Path -LiteralPath $summary) {
+            $d = Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json
+            $lines = @('### Clipper 0.9.11 live damaged-base fallback', '', ('- ok: **' + $d.ok + '**'), ('- installer GET bytes: ' + $d.installer_get_bytes), ('- payload GETs: ' + $d.payload_get_count), ('- failures: ' + @($d.failures).Count))
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 live fallback`n`nNo summary.json.'
+          }
 
