@@ -582,6 +582,53 @@ def test_helper_script_interlock_is_opt_in_and_transfers_the_lock(
     assert "Clear-" not in auto[timeout:timeout_end]
 
 
+def test_interlocked_helper_never_rewrites_marker_after_handoff(
+    tmp_path: Path,
+) -> None:
+    installer = tmp_path / "cache" / "9.9.9" / "ClipperSetup-9.9.9.exe"
+    exe = tmp_path / "install" / "Clipper.exe"
+    txn = tmp_path / "state"
+    txn.mkdir()
+    script = "\n".join(
+        update._helper_script(
+            installer,
+            exe,
+            tmp_path / "update.log",
+            relaunch=False,
+            wait_pid=None,
+            interlock={
+                "transaction_root": str(txn),
+                "install_root": str(tmp_path / "install"),
+                "lock_path": str(txn / "transaction.lock"),
+                "journal_path": str(txn / "activation.json"),
+                "envelope_path": str(txn / "ClipperPayload-9.9.9.json"),
+                "envelope_sha256": "b" * 64,
+                "base_version": "9.9.8",
+                "target_version": "9.9.9",
+                "installer_sha256": "c" * 64,
+                "marker_path": str(txn / "setup-interlock.json"),
+                "claim_path": str(txn / "setup-claim.txt"),
+                "target_manifest_sha256": "d" * 64,
+                "setup_interlock_protocol": "1",
+                "journal_sha256": "e" * 64,
+            },
+        )
+    )
+    start = script.index("$proc = Start-Process -FilePath $installer")
+    # Setup is the only writer once it owns the handoff. A post-handoff PID
+    # rewrite recreated a marker that a very fast successful Setup had already
+    # quarantined (run 48628373834, exit 96).
+    assert "[System.IO.File]::WriteAllText($markerPath" not in script[start:]
+    assert "Set-SetupMarkerPid" not in script
+    assert "setup_pid" not in script
+    assert "phase = 'running'" not in script
+    # The one marker write is the durable pre-handoff CreateNew record.
+    assert script.count("[System.IO.File]::Open($markerPath") == 1
+    marker_open = script.index("[System.IO.File]::Open($markerPath")
+    assert script.index("[System.IO.FileMode]::CreateNew", marker_open) > marker_open
+    assert marker_open < start
+
+
 def test_setup_interlock_build_gate_substrings_match_the_helper_source() -> None:
     source = Path(update.__file__).read_text(encoding="utf-8")
     # packaging/build_installer.ps1 -SetupInterlock scans this exact source for

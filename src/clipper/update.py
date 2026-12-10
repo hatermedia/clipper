@@ -3171,7 +3171,9 @@ def _helper_script(
         # record (no BOM) packaging/clipper.nsi asserts. Both are written under
         # the transaction lock before Start-Process and removed only by the exact
         # Setup process after a verified complete install (or by this helper for
-        # its own pre-write exits, under the same lock).
+        # its own pre-write exits, under the same lock). After the handoff the
+        # helper never writes its marker again: Setup owns both records from the
+        # moment it starts, so it cannot be recreated behind Setup's back.
         "function Write-SetupMarker {",
         "  try {",
         "    $record = [pscustomobject]@{",
@@ -3190,7 +3192,6 @@ def _helper_script(
         "      install_root = $installDir",
         "      transaction_root = $markerRoot",
         "      started_at = (Get-Date).ToUniversalTime().ToString('o')",
-        "      setup_pid = 0",
         "    }",
         "    $encoding = New-Object System.Text.UTF8Encoding($false)",
         "    $bytes = $encoding.GetBytes(($record | ConvertTo-Json -Compress))",
@@ -3235,16 +3236,6 @@ def _helper_script(
         "    Write-UpdateLog \"setup claim could not be written: $_\"",
         "    return $false",
         "  }",
-        "}",
-        "function Set-SetupMarkerPid([int]$setupPid) {",
-        "  try {",
-        "    $record = [System.IO.File]::ReadAllText($markerPath) | ConvertFrom-Json",
-        "    $record.setup_pid = $setupPid",
-        "    $record.phase = 'running'",
-        "    [System.IO.File]::WriteAllText($markerPath, "
-        "($record | ConvertTo-Json -Compress), "
-        "(New-Object System.Text.UTF8Encoding($false)))",
-        "  } catch { Write-UpdateLog \"setup marker pid update failed: $_\" }",
         "}",
         "function Test-OwnSetupRecords {",
         "  try {",
@@ -3393,7 +3384,6 @@ def _helper_script(
         "  Fail-Update 'launch-failed' 'installer did not return a process handle' 90 "
         + ("$false" if interlock_enabled else "$true"),
         "}",
-        "if ($interlockWanted) { Set-SetupMarkerPid $proc.Id }",
         "$installerTimeoutMs = 900000",
         "$exited = $false",
         "try { $exited = $proc.WaitForExit($installerTimeoutMs) } catch {",
