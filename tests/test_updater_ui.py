@@ -133,6 +133,37 @@ def test_bar_is_determinate_only_when_bytes_are_measured() -> None:
     assert ui.bar_fraction(-5, 100) == 0.0
 
 
+@pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+def test_indeterminate_first_frame_shows_the_block(scale: float) -> None:
+    """Regression: frame zero used to place the whole block outside the track."""
+
+    state = ui.capture_scenarios()["working-indeterminate"]
+    assert state.busy
+    assert ui.bar_mode(state.total) == "indeterminate"
+    frame = ui.layout(state, scale)
+    block = ui._marquee_block(frame, state.marquee, scale)
+    assert block is not None, scale
+    # The still frame starts flush with the track and stays inside it.
+    assert block.x == frame.bar.x
+    assert block.right <= frame.bar.right
+    assert (block.y, block.h) == (frame.bar.y, frame.bar.h)
+    assert block.w >= int(round(frame.bar.w * 0.3)) - 1
+
+
+def test_indeterminate_block_travels_and_wraps_inside_the_bar() -> None:
+    frame = ui.layout(ui.capture_scenarios()["working-indeterminate"], 1.0)
+    start = ui._marquee_block(frame, 0, 1.0)
+    step = ui._marquee_block(frame, 40, 1.0)
+    assert step.x == start.x + 40
+    # Once it has left the track there is a gap, then it restarts inside it.
+    assert ui._marquee_block(frame, frame.bar.w, 1.0) is None
+    assert ui._marquee_block(frame, frame.bar.w + start.w, 1.0) == start
+    for offset in range(0, frame.bar.w + start.w + 40, 7):
+        rect = ui._marquee_block(frame, offset, 1.0)
+        if rect is not None:
+            assert frame.bar.x <= rect.x and rect.right <= frame.bar.right
+
+
 # --------------------------------------------------------------------------- #
 # Layout
 # --------------------------------------------------------------------------- #
@@ -432,6 +463,105 @@ def test_progress_announcements_are_quarter_stepped(monkeypatch) -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Accessibility contract: the card is an MSAA server
+# --------------------------------------------------------------------------- #
+@requires_windows
+def test_an_ole_apartment_is_entered_and_balanced(monkeypatch) -> None:
+    """Accessible objects are marshaled with LresultFromObject, which needs STA."""
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        ui.ole32, "OleInitialize", lambda reserved: calls.append("enter") or ui.S_OK
+    )
+    monkeypatch.setattr(ui.ole32, "OleUninitialize", lambda: calls.append("leave"))
+    assert ui._enter_com_apartment() is True
+    ui._leave_com_apartment()
+    assert calls == ["enter", "leave"]
+
+
+@requires_windows
+def test_an_existing_apartment_is_also_balanced(monkeypatch) -> None:
+    """S_FALSE means the thread already had an apartment; the call still counts."""
+
+    monkeypatch.setattr(ui.ole32, "OleInitialize", lambda reserved: ui.S_FALSE)
+    assert ui._enter_com_apartment() is True
+
+
+@requires_windows
+def test_a_refused_apartment_is_not_balanced(monkeypatch) -> None:
+    # RPC_E_CHANGED_MODE: the thread was already a different apartment, so this
+    # call failed and must not be matched by OleUninitialize.
+    monkeypatch.setattr(ui.ole32, "OleInitialize", lambda reserved: -2147417850)
+    assert ui._enter_com_apartment() is False
+
+
+@requires_windows
+def test_a_card_without_a_window_gives_the_apartment_back(monkeypatch) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        ui, "_enter_com_apartment", lambda: events.append("enter") or True
+    )
+    monkeypatch.setattr(ui, "_leave_com_apartment", lambda: events.append("leave"))
+    monkeypatch.setattr(ui.CardWindow, "_dpi_awareness", staticmethod(lambda: None))
+    monkeypatch.setattr(ui.kernel32, "GetModuleHandleW", lambda *args: 1)
+    monkeypatch.setattr(ui.user32, "LoadCursorW", lambda *args: 1)
+    monkeypatch.setattr(ui.user32, "RegisterClassW", lambda *args: 1)
+    monkeypatch.setattr(ui.user32, "CreateWindowExW", lambda *args: 0)
+
+    window = ui.CardWindow(version="0.9.13")
+    assert window.create() is False
+    assert window.hwnd is None
+    assert window._apartment is False
+    assert events == ["enter", "leave"]
+
+
+@requires_windows
+def test_destroy_gives_the_apartment_back_once(monkeypatch) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(ui, "_leave_com_apartment", lambda: events.append("leave"))
+    monkeypatch.setattr(ui.user32, "DestroyWindow", lambda hwnd: 1)
+
+    window = object.__new__(ui.CardWindow)
+    window.hwnd = 7
+    window._buttons = {}
+    window._panel_brush = None
+    window._apartment = True
+    window.destroy()
+    window.destroy()
+
+    assert events == ["leave"]
+    assert window.hwnd is None
+
+
+@requires_windows
+def test_wm_getobject_answers_the_client_object_with_zero(monkeypatch) -> None:
+    """Zero is the documented answer; Windows then supplies the default proxies."""
+
+    deferred: list[tuple] = []
+    monkeypatch.setattr(
+        ui.user32, "DefWindowProcW", lambda *args: deferred.append(args) or 77
+    )
+    window = object.__new__(ui.CardWindow)
+
+    assert window._on_getobject(5, 9, ui.OBJID_CLIENT) == 0
+    assert deferred == []
+    # Every other object id belongs to the default provider, never to this
+    # window: returning non-zero would claim an unmarshalable interface.
+    assert window._on_getobject(5, 9, -25) == 77  # UiaRootObjectId
+    assert deferred == [(5, ui.WM_GETOBJECT, 9, -25)]
+
+
+@requires_windows
+def test_the_window_proc_routes_wm_getobject_to_its_hook(monkeypatch) -> None:
+    window = object.__new__(ui.CardWindow)
+    seen: list[tuple] = []
+    monkeypatch.setattr(window, "_on_getobject", lambda *args: seen.append(args) or 0)
+
+    assert window._wndproc(5, ui.WM_GETOBJECT, 9, ui.OBJID_CLIENT) == 0
+    assert seen == [(5, 9, ui.OBJID_CLIENT)]
+
+
+# --------------------------------------------------------------------------- #
 # Contrast: the exact pairs the card paints (WCAG 2.x formula)
 # --------------------------------------------------------------------------- #
 def _channel(value: int) -> float:
@@ -587,6 +717,29 @@ def test_static_controls_are_created_visible(monkeypatch) -> None:
     assert len(buttons) == 2
     for _cls, style, _ident in buttons:
         assert style & ui.WS_CHILD
+        # A control that belongs on screen is created visible, like the statics.
+        assert style & ui.WS_VISIBLE
         assert style & ui.WS_TABSTOP
         assert style & ui.BS_OWNERDRAW
+
+
+# --------------------------------------------------------------------------- #
+# Hosted regression: run 48472847026 (empty indeterminate still frame, and a
+# UI Automation tree that exposed no Button/Text despite the native controls)
+# --------------------------------------------------------------------------- #
+@requires_windows
+def test_indeterminate_capture_paints_the_block() -> None:
+    """The hosted fill gate counts accent pixels; frame zero must have them."""
+
+    state = ui.capture_scenarios()["working-indeterminate"]
+    width, height, rgba = ui.render_state(state, 1.0)
+    assert (width, height) == ui.card_size(1.0)
+    frame = ui.layout(state, 1.0)
+    accent = 0
+    for y in range(frame.bar.y, frame.bar.bottom):
+        for x in range(frame.bar.x, frame.bar.right):
+            index = (y * width + x) * 4
+            if tuple(rgba[index : index + 3]) == (0x2F, 0x9B, 0xFF):
+                accent += 1
+    assert accent >= 200
 

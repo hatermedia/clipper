@@ -357,6 +357,7 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 
     LRESULT = ctypes.c_ssize_t
     WNDPROC = ctypes.WINFUNCTYPE(
@@ -450,6 +451,7 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     WM_DRAWITEM = 0x002B
     WM_CTLCOLORSTATIC = 0x0138
     WM_SETFONT = 0x0030
+    WM_GETOBJECT = 0x003D
     WM_COMMAND = 0x0111
     WM_TIMER = 0x0113
     WM_KEYDOWN = 0x0100
@@ -467,6 +469,10 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     EVENT_OBJECT_LIVEREGIONCHANGED = 0x8019
     OBJID_CLIENT = -4
     CHILDID_SELF = 0
+    # HRESULTs we distinguish when entering the OLE apartment the accessibility
+    # layer marshals through.
+    S_OK = 0
+    S_FALSE = 1
     DT_LEFT = 0x00000000
     DT_CENTER = 0x00000001
     DT_RIGHT = 0x00000002
@@ -631,6 +637,11 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
         ctypes.POINTER(wintypes.DWORD), wintypes.DWORD
     ]
 
+    ole32.OleInitialize.restype = ctypes.c_long
+    ole32.OleInitialize.argtypes = [wintypes.LPVOID]
+    ole32.OleUninitialize.restype = None
+    ole32.OleUninitialize.argtypes = []
+
 
 def _rgb(value: int) -> int:
     """COLORREF is 0x00BBGGRR; the tokens are 0xRRGGBB."""
@@ -639,6 +650,44 @@ def _rgb(value: int) -> int:
     green = (value >> 8) & 0xFF
     blue = value & 0xFF
     return (blue << 16) | (green << 8) | red
+
+
+# --------------------------------------------------------------------------- #
+# Accessibility plumbing (the card is an MSAA server)
+# --------------------------------------------------------------------------- #
+def _enter_com_apartment() -> bool:
+    """Put the card's thread in an OLE apartment; True when it must be balanced.
+
+    Windows hands the accessible objects of an MSAA server to assistive
+    technology by marshaling them with ``LresultFromObject``, and that
+    marshaling needs an OLE/COM apartment on the serving thread. A bare Python
+    thread has none, so the accessibility layer falls back to a provider-less
+    window: UI Automation then sees the card -- and every native child -- as a
+    bare ``Pane`` with no name, no InvokePattern and no text, even though the
+    controls are real. Entering the apartment is the documented prerequisite and
+    costs one call per card; :func:`_leave_com_apartment` balances it.
+    """
+
+    if not _IS_WINDOWS:
+        return False
+    try:
+        result = int(ole32.OleInitialize(None))
+    except Exception:  # noqa: BLE001 - no COM means no accessibility, never no card
+        return False
+    # S_FALSE means this thread already had an apartment. Every successful call,
+    # including S_FALSE, is balanced by exactly one OleUninitialize.
+    return result in (S_OK, S_FALSE)
+
+
+def _leave_com_apartment() -> None:
+    """Balance :func:`_enter_com_apartment`. Never raises."""
+
+    if not _IS_WINDOWS:
+        return
+    try:
+        ole32.OleUninitialize()
+    except Exception:  # noqa: BLE001 - teardown is best effort
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -804,6 +853,30 @@ def _draw_button(
         )
 
 
+def _marquee_block(frame: CardLayout, marquee: int, scale: float) -> Rect | None:
+    """The accent block of an indeterminate bar at *marquee* device pixels.
+
+    The block starts *inside* the track: frame zero is a real frame, so it has to
+    look like one. A still capture or the card's first paint must show the
+    travelling block, not an empty bar, which is why the offset moves the block
+    right from ``bar.x`` instead of sliding it in from outside the track.
+    """
+
+    if frame.bar.w <= 0:
+        return None
+    radius = max(1, int(round(BAR_RADIUS * scale)))
+    block = max(int(round(frame.bar.w * 0.3)), radius * 4)
+    # One trip across the track plus one block leaving it, then it restarts.
+    travel = frame.bar.w + block
+    offset = int(marquee) % travel
+    x = frame.bar.x + offset
+    left = max(x, frame.bar.x)
+    right = min(x + block, frame.bar.right)
+    if right <= left:
+        return None
+    return Rect(left, frame.bar.y, right - left, frame.bar.h)
+
+
 def _paint_bar(hdc, frame: CardLayout, state: ViewState, scale: float) -> None:
     radius = max(1, int(round(BAR_RADIUS * scale)))
     _fill_round(hdc, frame.bar, C_INSET, radius)
@@ -820,17 +893,9 @@ def _paint_bar(hdc, frame: CardLayout, state: ViewState, scale: float) -> None:
         return
     # Indeterminate: a block travelling left to right. Motion only, never a
     # number, because the real size is unknown.
-    block = max(int(round(frame.bar.w * 0.3)), radius * 4)
-    travel = frame.bar.w + block
-    offset = int(state.marquee) % travel
-    x = frame.bar.x - block + offset
-    left = max(x, frame.bar.x)
-    right = min(x + block, frame.bar.right)
-    if right > left:
-        _fill_round(
-            hdc, Rect(left, frame.bar.y, right - left, frame.bar.h),
-            C_ACCENT, radius,
-        )
+    block = _marquee_block(frame, state.marquee, scale)
+    if block is not None:
+        _fill_round(hdc, block, C_ACCENT, radius)
 
 
 def paint(hdc, state: ViewState, scale: float, mark=None, text: bool = True) -> None:
@@ -1139,11 +1204,17 @@ class CardWindow:
         self._mark = None
         self._mark_size = 0
         self._watchdog_timer = None
+        self._apartment = False
 
     # -- lifecycle ---------------------------------------------------------
     def create(self) -> bool:
         if not _IS_WINDOWS:
             return False
+        # The accessibility layer can only marshal this window's accessible
+        # objects from a thread that owns an apartment, so take one before the
+        # window exists and give it back if the window never appears.
+        self._apartment = _enter_com_apartment()
+        built = False
         try:
             self._dpi_awareness()
             instance = kernel32.GetModuleHandleW(None)
@@ -1167,6 +1238,7 @@ class CardWindow:
                 None, None, instance, None,
             )
             if not self.hwnd:
+                self.hwnd = None
                 return False
             self.scale = self._current_scale()
             self._place()
@@ -1174,10 +1246,15 @@ class CardWindow:
             self._create_controls()
             user32.ShowWindow(self.hwnd, SW_SHOW)
             user32.SetForegroundWindow(self.hwnd)
-            return True
+            built = True
+            return built
         except Exception:  # noqa: BLE001 - no display means no UI, never no update
             self.hwnd = None
             return False
+        finally:
+            if not built and self._apartment:
+                self._apartment = False
+                _leave_com_apartment()
 
     @staticmethod
     def _dpi_awareness() -> None:
@@ -1221,7 +1298,7 @@ class CardWindow:
         for ident in (ID_PRIMARY, ID_SECONDARY):
             handle = user32.CreateWindowExW(
                 0, "BUTTON", "",
-                WS_CHILD | WS_TABSTOP | BS_OWNERDRAW,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                 0, 0, 10, 10, self.hwnd, ident, instance, None,
             )
             if not handle:
@@ -1368,22 +1445,26 @@ class CardWindow:
             user32.SetFocus(self._buttons[ID_PRIMARY])
 
     def destroy(self) -> None:
-        if not self.hwnd:
-            return
-        for handle in self._buttons.values():
-            _BUTTON_STATE.pop(int(handle), None)
-        try:
-            user32.DestroyWindow(self.hwnd)
-        except Exception:  # noqa: BLE001
-            pass
-        # Free the themed brush only after the children can no longer paint.
-        if self._panel_brush is not None:
+        if self.hwnd:
+            for handle in self._buttons.values():
+                _BUTTON_STATE.pop(int(handle), None)
             try:
-                gdi32.DeleteObject(self._panel_brush)
+                user32.DestroyWindow(self.hwnd)
             except Exception:  # noqa: BLE001
                 pass
-            self._panel_brush = None
-        self.hwnd = None
+            # Free the themed brush only after the children can no longer paint.
+            if self._panel_brush is not None:
+                try:
+                    gdi32.DeleteObject(self._panel_brush)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._panel_brush = None
+            self.hwnd = None
+        if self._apartment:
+            # After the window and its children are gone, so no accessible
+            # object is still marshaling when the apartment closes.
+            self._apartment = False
+            _leave_com_apartment()
 
     def preview(self, state: ViewState, seconds: float = 8.0) -> None:
         """Show one state briefly, for the accessibility evidence run."""
@@ -1464,6 +1545,8 @@ class CardWindow:
         if msg == WM_DRAWITEM:
             self._on_drawitem(lparam)
             return 1
+        if msg == WM_GETOBJECT:
+            return self._on_getobject(hwnd, wparam, lparam)
         if msg == WM_CTLCOLORSTATIC:
             return self._on_ctlcolor(wparam, lparam)
         if msg == WM_COMMAND:
@@ -1591,6 +1674,22 @@ class CardWindow:
         self.view.detail = "Clipper could not be opened. Open it from the Start menu."
         self._sync_text()
         user32.InvalidateRect(self.hwnd, None, False)
+
+    def _on_getobject(self, hwnd, wparam, lparam):
+        """Answer the accessibility object requests correctly.
+
+        ``OBJID_CLIENT`` asks for an ``IAccessible`` this window does not
+        implement, so the documented answer is zero: Windows then builds its
+        own proxy for the card and for the standard ``BUTTON``/``STATIC``
+        children, which is what puts the actions and the two copy lines in the
+        MSAA/UI Automation tree. Every other object id belongs to the default
+        provider and must reach ``DefWindowProc`` -- returning a non-zero value
+        for one of them would claim an interface this window cannot marshal.
+        """
+
+        if (int(lparam) & 0xFFFFFFFF) == (OBJID_CLIENT & 0xFFFFFFFF):
+            return 0
+        return user32.DefWindowProcW(hwnd, WM_GETOBJECT, wparam, lparam)
 
     def _on_drawitem(self, lparam) -> None:
         item = ctypes.cast(lparam, ctypes.POINTER(DRAWITEMSTRUCT)).contents
