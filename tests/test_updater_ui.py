@@ -9,6 +9,7 @@ capture artifacts on a Windows host.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import struct
 import zlib
@@ -534,21 +535,214 @@ def test_destroy_gives_the_apartment_back_once(monkeypatch) -> None:
 
 
 @requires_windows
-def test_wm_getobject_answers_the_client_object_with_zero(monkeypatch) -> None:
-    """Zero is the documented answer; Windows then supplies the default proxies."""
+def test_wm_getobject_answers_objid_client_with_a_marshaled_object(monkeypatch) -> None:
+    """OBJID_CLIENT is answered with a marshaled IAccessible, never with zero."""
 
     deferred: list[tuple] = []
     monkeypatch.setattr(
         ui.user32, "DefWindowProcW", lambda *args: deferred.append(args) or 77
     )
+    asked: list[tuple] = []
+    monkeypatch.setattr(
+        ui,
+        "_std_accessible_lresult",
+        lambda hwnd, wparam: asked.append((hwnd, wparam)) or 0x55,
+    )
     window = object.__new__(ui.CardWindow)
 
-    assert window._on_getobject(5, 9, ui.OBJID_CLIENT) == 0
+    assert window._on_getobject(5, 9, ui.OBJID_CLIENT) == 0x55
+    assert asked == [(5, 9)]
     assert deferred == []
     # Every other object id belongs to the default provider, never to this
     # window: returning non-zero would claim an unmarshalable interface.
     assert window._on_getobject(5, 9, -25) == 77  # UiaRootObjectId
     assert deferred == [(5, ui.WM_GETOBJECT, 9, -25)]
+
+
+@requires_windows
+def test_the_client_object_is_marshaled_and_its_own_reference_released(
+    monkeypatch,
+) -> None:
+    created: list[tuple] = []
+    released: list[int] = []
+
+    def fake_create(hwnd, id_object, riid, out):
+        created.append((hwnd, id_object))
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = 0x1234
+        return ui.S_OK
+
+    monkeypatch.setattr(ui.oleacc, "CreateStdAccessibleObject", fake_create)
+    monkeypatch.setattr(
+        ui.oleacc, "LresultFromObject", lambda riid, wparam, sample: 0x77
+    )
+    monkeypatch.setattr(
+        ui, "_release_com", lambda sample: released.append(sample.value)
+    )
+
+    assert ui._std_accessible_lresult(5, 9) == 0x77
+    # The standard object is created for the client area of the message's hwnd.
+    assert created == [(5, ui.OBJID_CLIENT)]
+    # LresultFromObject owns the references it marshals; the card drops the one
+    # CreateStdAccessibleObject gave it, exactly once.
+    assert released == [0x1234]
+
+
+@requires_windows
+def test_an_accessible_object_that_cannot_be_created_answers_zero(monkeypatch) -> None:
+    released: list[int] = []
+    monkeypatch.setattr(
+        ui.oleacc, "CreateStdAccessibleObject", lambda *args: -2147467259
+    )
+    monkeypatch.setattr(
+        ui.oleacc, "LresultFromObject", lambda *args: pytest.fail("must not marshal")
+    )
+    monkeypatch.setattr(ui, "_release_com", lambda sample: released.append(sample))
+
+    assert ui._std_accessible_lresult(5, 9) == 0
+    assert released == []
+
+
+@requires_windows
+def test_an_unmarshalable_object_releases_and_answers_zero(monkeypatch) -> None:
+    """A failed handoff must not leak the object or return an HRESULT as LRESULT."""
+
+    released: list[int] = []
+
+    def fake_create(hwnd, id_object, riid, out):
+        ctypes.cast(out, ctypes.POINTER(ctypes.c_void_p))[0] = 0x99
+        return ui.S_OK
+
+    monkeypatch.setattr(ui.oleacc, "CreateStdAccessibleObject", fake_create)
+    monkeypatch.setattr(ui.oleacc, "LresultFromObject", lambda *args: -2147467259)
+    monkeypatch.setattr(
+        ui, "_release_com", lambda sample: released.append(sample.value)
+    )
+
+    assert ui._std_accessible_lresult(5, 9) == 0
+    assert released == [0x99]
+
+
+class _VARIANT(ctypes.Structure):
+    """VT_I4 variant naming an MSAA child; the default is CHILDID_SELF.
+
+    Windows-only layout (24 bytes on x64: 8-byte header plus the value union),
+    used only by the MSAA contract test below.
+    """
+
+    _fields_ = [
+        ("vt", ctypes.c_ushort),
+        ("reserved1", ctypes.c_ushort),
+        ("reserved2", ctypes.c_ushort),
+        ("reserved3", ctypes.c_ushort),
+        ("value", ctypes.c_longlong),
+        ("padding", ctypes.c_int64),
+    ]
+
+    def __init__(self, child: int = 0) -> None:
+        super().__init__()
+        self.vt = 3  # VT_I4
+        self.value = child
+
+
+@requires_windows
+def test_oleacc_refuses_an_invalid_window() -> None:
+    # Real oleacc, no window created: the documented failure path is a clean
+    # zero, which leaves the framework's own fallback in place.
+    assert ui._std_accessible_lresult(0, 0) == 0
+
+
+@requires_windows
+def test_the_card_object_exposes_its_native_children_and_their_roles() -> None:
+    """The standard object is a real MSAA server, not an opaque client area.
+
+    The card's contract with assistive technology is: ``OBJID_CLIENT`` resolves to
+    a client role whose child count is the native children, and each child
+    resolves on its own to a pushbutton or static-text role (the roles UIA maps
+    to Button/Text). This rebuilds that exact window shape off-screen, so it
+    proves the contract without a visible window and without a UIA dependency.
+    """
+
+    user32 = ui.user32
+    instance = ui.kernel32.GetModuleHandleW(None)
+    proc = ui.WNDPROC(lambda hwnd, msg, wparam, lparam: user32.DefWindowProcW(
+        hwnd, msg, wparam, lparam
+    ))
+    wc = ui.WNDCLASSW()
+    wc.lpfnWndProc = proc
+    wc.hInstance = instance
+    wc.lpszClassName = "ClipperUpdaterCardMsaaTest"
+    user32.RegisterClassW(ctypes.byref(wc))
+    parent = user32.CreateWindowExW(
+        0x00010000, "ClipperUpdaterCardMsaaTest", "Clipper update", 0x80000000,
+        0, 0, 384, 192, None, None, instance, None,
+    )
+    if not parent:
+        pytest.skip("no usable desktop for a hidden window")
+    button = user32.CreateWindowExW(
+        0, "BUTTON", "Open Clipper", 0x5001000B, 0, 0, 118, 30,
+        parent, ui.ID_PRIMARY, instance, None,
+    )
+    static = user32.CreateWindowExW(
+        0, "STATIC", ui.PHASE_COPY["preparing"], 0x50000000, 0, 0, 344, 22,
+        parent, ui.ID_PHASE, instance, None,
+    )
+    # IAccessible inherits IDispatch, so the three IDispatch slots come before
+    # get_accParent (7), get_accChildCount (8), get_accName (10), get_accRole (13).
+    child_count = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_long)
+    )
+    get_name = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, _VARIANT, ctypes.POINTER(ctypes.c_void_p)
+    )
+    get_role = ctypes.WINFUNCTYPE(
+        ctypes.c_long, ctypes.c_void_p, _VARIANT, ctypes.POINTER(_VARIANT)
+    )
+    oleaut32 = ctypes.WinDLL("oleaut32")
+    oleaut32.SysFreeString.argtypes = [ctypes.c_void_p]
+
+    def facts(hwnd):
+        pointer = ctypes.c_void_p()
+        created = ui.oleacc.CreateStdAccessibleObject(
+            hwnd, ui.OBJID_CLIENT,
+            ctypes.byref(ui.IID_IACCESSIBLE), ctypes.byref(pointer),
+        )
+        if created != ui.S_OK or not pointer.value:
+            return None
+        try:
+            vtable = ctypes.cast(
+                pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+            ).contents
+            count = ctypes.c_long(-1)
+            child_count(vtable[8])(pointer, ctypes.byref(count))
+            name = ctypes.c_void_p()
+            get_name(vtable[10])(pointer, _VARIANT(), ctypes.byref(name))
+            role = _VARIANT()
+            get_role(vtable[13])(pointer, _VARIANT(), ctypes.byref(role))
+            text = ctypes.wstring_at(name.value) if name.value else ""
+            if name.value:
+                oleaut32.SysFreeString(name)
+            return count.value, role.value, text
+        finally:
+            ui._release_com(pointer)
+
+    try:
+        assert ui._enter_com_apartment() is True
+        assert ui._std_accessible_lresult(parent, 0) > 0
+        client = facts(parent)
+        assert client is not None
+        # ROLE_SYSTEM_CLIENT (10) with the two native children as MSAA children:
+        # this is what keeps the buttons and copy lines in the tree.
+        assert client == (2, 10, "Clipper update")
+        button_facts = facts(button)
+        # ROLE_SYSTEM_PUSHBUTTON (43) and the button's own label.
+        assert button_facts == (0, 43, "Open Clipper")
+        # ROLE_SYSTEM_STATICTEXT (41): the headline copy is a real text element.
+        assert facts(static) == (0, 41, ui.PHASE_COPY["preparing"])
+    finally:
+        for hwnd in (static, button, parent):
+            if hwnd:
+                user32.DestroyWindow(hwnd)
+        ui._leave_com_apartment()
 
 
 @requires_windows

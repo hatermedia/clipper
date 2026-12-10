@@ -540,7 +540,7 @@ against the fill). Every state of these pairs is asserted in
    `Open Clipper` and `Close`. If the launcher already reopened Clipper, the
    status says so and the card closes itself.
 5. Safe failure, verified `rolled_back`: the headline is `Your previous version
-   was restored` — a completed restore is never described as "nothing changed" —
+   was restored`, a completed restore is never described as "nothing changed",
    followed by the reason and `Open Clipper to keep working.`.
 6. Unresolved: `The update needs repair` in the danger colour, why the install
    cannot be verified in plain words, and `Open Clipper from the Windows Start

@@ -108,8 +108,8 @@ Dialogs: Clip library, Watch folders and scan queue, app confirmations, the
 large clip preview dialog.
 
 Updater card (stable launcher, `src/clipper/updater_ui.py`): one small card with
-the product mark, the target version, the current phase, one bar, and — only when
-something stopped — a plain reason and the actions that are safe for the proven
+the product mark, the target version, the current phase, one bar, and (only when
+something stopped) a plain reason and the actions that are safe for the proven
 install state. It is not a wizard, has no settings, and never asks a question
 after the explicit **Restart and install** click.
 

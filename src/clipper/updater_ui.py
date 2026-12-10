@@ -642,6 +642,32 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     ole32.OleUninitialize.restype = None
     ole32.OleUninitialize.argtypes = []
 
+    # The MSAA object handoff. ``LresultFromObject`` is exported by oleacc, not
+    # ole32, and the interface it marshals is IAccessible.
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    IID_IACCESSIBLE = GUID(
+        0x618736E0, 0x3C3D, 0x11CF,
+        (ctypes.c_ubyte * 8)(0x81, 0x0C, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71),
+    )
+
+    oleacc = ctypes.WinDLL("oleacc", use_last_error=True)
+    oleacc.CreateStdAccessibleObject.restype = ctypes.c_long
+    oleacc.CreateStdAccessibleObject.argtypes = [
+        wintypes.HWND, wintypes.LONG,
+        ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+    ]
+    oleacc.LresultFromObject.restype = LRESULT
+    oleacc.LresultFromObject.argtypes = [
+        ctypes.POINTER(GUID), wintypes.WPARAM, ctypes.c_void_p,
+    ]
+
 
 def _rgb(value: int) -> int:
     """COLORREF is 0x00BBGGRR; the tokens are 0xRRGGBB."""
@@ -661,11 +687,9 @@ def _enter_com_apartment() -> bool:
     Windows hands the accessible objects of an MSAA server to assistive
     technology by marshaling them with ``LresultFromObject``, and that
     marshaling needs an OLE/COM apartment on the serving thread. A bare Python
-    thread has none, so the accessibility layer falls back to a provider-less
-    window: UI Automation then sees the card -- and every native child -- as a
-    bare ``Pane`` with no name, no InvokePattern and no text, even though the
-    controls are real. Entering the apartment is the documented prerequisite and
-    costs one call per card; :func:`_leave_com_apartment` balances it.
+    thread has none, so the object handoff in :func:`_std_accessible_lresult`
+    cannot work: an apartment is the documented prerequisite for the server, and
+    costs one call per card. :func:`_leave_com_apartment` balances it.
     """
 
     if not _IS_WINDOWS:
@@ -688,6 +712,63 @@ def _leave_com_apartment() -> None:
         ole32.OleUninitialize()
     except Exception:  # noqa: BLE001 - teardown is best effort
         pass
+
+
+def _release_com(pointer) -> None:
+    """Call ``IUnknown::Release`` through the object's own vtable. Never raises.
+
+    ``CreateStdAccessibleObject`` hands back one owned reference, and the
+    references ``LresultFromObject`` adds belong to the marshaling and the
+    client. Slot 2 is Release in every COM vtable, so this drops only the
+    reference the card created.
+    """
+
+    try:
+        vtable = ctypes.cast(
+            pointer, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+        ).contents
+        release = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])
+        release(pointer)
+    except Exception:  # noqa: BLE001 - a failed Release must never close a card
+        pass
+
+
+def _std_accessible_lresult(hwnd, wparam) -> int:
+    """The ``WM_GETOBJECT``/``OBJID_CLIENT`` answer: a marshaled IAccessible, or 0.
+
+    The card is one custom window that hosts four stock controls, and the
+    documented answer for a window in that position is a standard accessible
+    object: ``CreateStdAccessibleObject`` for the client area, handed to the
+    accessibility framework with ``LresultFromObject``, then released so only the
+    marshaled references remain. Answering ``0`` instead tells the framework the
+    window has no accessible content at all, which is what leaves its host and
+    every child as a bare ``Pane``.
+
+    ``0`` stays the answer whenever oleacc cannot build or marshal the object: a
+    broken accessibility layer must never break the card.
+    """
+
+    if not _IS_WINDOWS:
+        return 0
+    try:
+        sample = ctypes.c_void_p()
+        created = int(oleacc.CreateStdAccessibleObject(
+            hwnd, OBJID_CLIENT,
+            ctypes.byref(IID_IACCESSIBLE), ctypes.byref(sample),
+        ))
+        if created != S_OK or not sample:
+            return 0
+        try:
+            lresult = int(oleacc.LresultFromObject(
+                ctypes.byref(IID_IACCESSIBLE), wparam, sample,
+            ))
+        finally:
+            _release_com(sample)
+    except Exception:  # noqa: BLE001 - accessibility is never allowed to crash a card
+        return 0
+    # LresultFromObject reports failure as a negative HRESULT; only a real
+    # marshaled reference may be returned as the message result.
+    return lresult if lresult > 0 else 0
 
 
 # --------------------------------------------------------------------------- #
@@ -1678,17 +1759,23 @@ class CardWindow:
     def _on_getobject(self, hwnd, wparam, lparam):
         """Answer the accessibility object requests correctly.
 
-        ``OBJID_CLIENT`` asks for an ``IAccessible`` this window does not
-        implement, so the documented answer is zero: Windows then builds its
-        own proxy for the card and for the standard ``BUTTON``/``STATIC``
-        children, which is what puts the actions and the two copy lines in the
-        MSAA/UI Automation tree. Every other object id belongs to the default
-        provider and must reach ``DefWindowProc`` -- returning a non-zero value
-        for one of them would claim an interface this window cannot marshal.
+        ``OBJID_CLIENT`` asks for the MSAA object for this window's client area.
+        The card owns that area and hosts four stock controls inside it, so it
+        must be an MSAA server: a standard accessible object for the client area
+        is created and marshaled with ``LresultFromObject`` (see
+        :func:`_std_accessible_lresult`). That object is what lets the
+        accessibility framework resolve the card and its native children instead
+        of flattening the whole window into provider-less panes.
+
+        Every other object id belongs to the default provider and must reach
+        ``DefWindowProc``. ``UiaRootObjectId`` in particular asks for a UI
+        Automation provider, which this window does not implement; answering it
+        with an MSAA pointer would claim an interface the framework cannot
+        marshal.
         """
 
         if (int(lparam) & 0xFFFFFFFF) == (OBJID_CLIENT & 0xFFFFFFFF):
-            return 0
+            return _std_accessible_lresult(hwnd, wparam)
         return user32.DefWindowProcW(hwnd, WM_GETOBJECT, wparam, lparam)
 
     def _on_drawitem(self, lparam) -> None:

@@ -736,7 +736,7 @@ def fallback_decision(
     """Decide whether one consent record and one outcome may run Setup once.
 
     Pure and total: every unsafe or uncertain combination returns ``False`` with
-    a short machine reason. ``busy`` is deliberately absent — the caller checks
+    a short machine reason. ``busy`` is deliberately absent; the caller checks
     the transaction lock separately, because a busy transaction is retryable
     while the reasons here are terminal for this consent.
     """
