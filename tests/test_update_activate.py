@@ -575,3 +575,164 @@ def test_owned_install_requires_marker_and_executable(layout) -> None:
     assert update_activate._is_owned_install_dir(layout["install"]) is True
     (layout["install"] / "_internal/clipper/__init__.py").unlink()
     assert update_activate._is_owned_install_dir(layout["install"]) is False
+
+
+# --------------------------------------------------------------------------- #
+# Bounded first-rename retry and machine-readable failure facts
+# --------------------------------------------------------------------------- #
+def _locked_error(code: int) -> OSError:
+    """An OSError shaped like a Windows sharing/lock failure."""
+
+    error = OSError(13, "The process cannot access the file", None, code)
+    error.winerror = code
+    return error
+
+
+@requires_windows
+def test_first_rename_retries_a_transient_lock(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    monkeypatch.setattr(update_activate, "_FIRST_RENAME_DELAYS", (0.0,) * 4)
+    real_replace = update_activate._replace
+    calls = {"n": 0}
+
+    def flaky(source, destination):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise _locked_error(32)
+        return real_replace(source, destination)
+
+    monkeypatch.setattr(update_activate, "_replace", flaky)
+    journal = update_activate.activate(
+        layout["install"], layout["staged"], layout["manifest"],
+        version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+    )
+    assert journal.state == update_activate.STATE_COMMITTED
+    assert calls["n"] == 3
+    assert (layout["install"] / "Clipper.exe").read_bytes() == b"NEW-EXE" * 120
+
+
+@requires_windows
+def test_first_rename_does_not_retry_a_permanent_error(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    calls = {"n": 0}
+
+    def broken(source, destination):
+        calls["n"] += 1
+        raise _locked_error(2)  # file not found: retrying cannot help
+
+    monkeypatch.setattr(update_activate, "_replace", broken)
+    with pytest.raises(update_activate.ActivationError) as info:
+        update_activate.activate(
+            layout["install"], layout["staged"], layout["manifest"],
+            version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+        )
+    assert calls["n"] == 1
+    assert info.value.winerror == 2
+    assert info.value.rename_attempts == 1
+    # The install never moved and the journal records a clean rollback.
+    assert (layout["install"] / "Clipper.exe").read_bytes() == b"OLD-EXE" * 100
+    journal = update_activate.read_journal(layout["state"])
+    assert journal is not None and journal.state == update_activate.STATE_ROLLED_BACK
+
+
+@requires_windows
+def test_first_rename_gives_up_after_the_bound(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    monkeypatch.setattr(update_activate, "_FIRST_RENAME_DELAYS", (0.0,) * 4)
+    calls = {"n": 0}
+
+    def always_locked(source, destination):
+        calls["n"] += 1
+        raise _locked_error(5)
+
+    monkeypatch.setattr(update_activate, "_replace", always_locked)
+    with pytest.raises(update_activate.ActivationError) as info:
+        update_activate.activate(
+            layout["install"], layout["staged"], layout["manifest"],
+            version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+        )
+    assert calls["n"] == update_activate._FIRST_RENAME_ATTEMPTS
+    assert info.value.winerror == 5
+    assert info.value.rename_attempts == update_activate._FIRST_RENAME_ATTEMPTS
+    assert info.value.phase == update_activate.STATE_PREPARED
+    assert (layout["install"] / "Clipper.exe").read_bytes() == b"OLD-EXE" * 100
+
+
+@requires_windows
+def test_failure_after_the_swap_reports_the_phase_it_reached(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("simulated carry-forward failure")
+
+    monkeypatch.setattr(update_activate, "_carry_forward", boom)
+    with pytest.raises(RuntimeError) as info:
+        update_activate.activate(
+            layout["install"], layout["staged"], layout["manifest"],
+            version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+        )
+    assert info.value.phase == update_activate.STATE_VERIFIED
+    # The rollback restored the base tree.
+    assert (layout["install"] / "Clipper.exe").read_bytes() == b"OLD-EXE" * 100
+    journal = update_activate.read_journal(layout["state"])
+    assert journal is not None and journal.state == update_activate.STATE_ROLLED_BACK
+
+
+@requires_windows
+def test_precondition_failure_reports_no_phase(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    with pytest.raises(update_activate.ActivationBlocked) as info:
+        update_activate.activate(
+            layout["install"], layout["staged"], layout["manifest"],
+            version="9.9.8", base_version="9.9.9", state_root=layout["state"],
+        )
+    assert info.value.phase is None
+
+
+# --------------------------------------------------------------------------- #
+# Measured progress for the updater card
+# --------------------------------------------------------------------------- #
+@requires_windows
+def test_activate_reports_measured_byte_progress(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    seen: list[tuple[str, int, int]] = []
+    journal = update_activate.activate(
+        layout["install"], layout["staged"], layout["manifest"],
+        version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+        progress=lambda action, done, total: seen.append((action, done, total)),
+    )
+    assert journal.state == update_activate.STATE_COMMITTED
+    actions = [action for action, _done, _total in seen]
+    for expected in (
+        update_activate.PROGRESS_VERIFY_STAGED,
+        update_activate.PROGRESS_SWAP,
+        update_activate.PROGRESS_VERIFY_LIVE,
+        update_activate.PROGRESS_INSTALL,
+    ):
+        assert expected in actions, actions
+
+    # Measured phases announce their real total first and finish exactly at it.
+    for action in (
+        update_activate.PROGRESS_VERIFY_STAGED,
+        update_activate.PROGRESS_VERIFY_LIVE,
+        update_activate.PROGRESS_INSTALL,
+    ):
+        values = [(done, total) for name, done, total in seen if name == action]
+        assert values[0][0] == 0
+        assert values[0][1] > 0
+        assert values[-1] == (values[0][1], values[0][1])
+
+    # The swap is a phase marker, never a fabricated percentage.
+    assert [(done, total) for name, done, total in seen
+            if name == update_activate.PROGRESS_SWAP] == [(0, 0)]
+
+
+@requires_windows
+def test_activate_without_progress_behaves_identically(layout, monkeypatch) -> None:
+    _no_registry(monkeypatch)
+    journal = update_activate.activate(
+        layout["install"], layout["staged"], layout["manifest"],
+        version="9.9.9", base_version="9.9.8", state_root=layout["state"],
+    )
+    assert journal.state == update_activate.STATE_COMMITTED
+    assert (layout["install"] / "Clipper.exe").read_bytes() == b"NEW-EXE" * 120

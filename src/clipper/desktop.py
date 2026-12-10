@@ -173,6 +173,9 @@ from .update import (
     check_with_cache,
     cleanup_download,
     download_installer,
+    fetch_release_by_tag,
+    installed_release_proof,
+    installer_asset_name,
     is_installed_build,
     installer_progress_supported,
     launch_installer,
@@ -408,8 +411,8 @@ class UpdateDownloadWorker(QThread):
                 destination=cached_installer_path(self.release),
                 progress=self._progress,
             )
-            # download_installer registers the official checksum/publisher-
-            # verified bytes in this process, so hand that digest to the GUI:
+            # download_installer registers the official signed-checksum-verified
+            # bytes in this process, so hand that digest to the GUI:
             # an immediate "Restart and install" then needs no second network
             # round trip and no fresh-download retry reset.
             digest = verified_installer_digest(path) or ""
@@ -467,8 +470,192 @@ class CompactDownloadWorker(QThread):
                 raise compact_offer.CompactOfferError(
                     "The smaller update staged no verified files."
                 )
+            # Negotiate the optional launcher flags once, off the GUI thread. An
+            # old launcher answers nothing, so the handoff stays exactly as it
+            # was before this interface existed.
+            install_root = str(staged.get("install_root") or "").strip()
+            capabilities: list[str] = []
+            if install_root:
+                try:
+                    capabilities = sorted(
+                        compact_offer.launcher_capabilities(Path(install_root))
+                    )
+                except Exception:  # noqa: BLE001 - probing never blocks an offer
+                    capabilities = []
+            staged = dict(staged)
+            staged["launcher_capabilities"] = capabilities
             self.ready.emit(str(archive), summary, staged)
         except Exception as exc:  # noqa: BLE001 - any failure falls back
+            self.failed.emit(str(exc))
+
+    def _progress(self, done: int, total: int) -> None:
+        if self.isInterruptionRequested():
+            raise UpdateError("Download cancelled.")
+        self.progress.emit(done, total)
+
+
+class AutomaticFallbackWorker(QThread):
+    """Prove, download, and re-prove the full signed installer for one consent.
+
+    It is only started after the app has cheaply matched a specific compact
+    attempt to a fresh consent record. The heavy, fail-closed gates run here, off
+    the Qt UI thread:
+
+    1. the Ed25519-signed envelope/checksums and the complete live install tree
+       are verified against the signed base manifest (existing update_recovery);
+    2. the consented tag is resolved through the pinned GitHub API and its
+       installer digest is bound to the authenticated signed checksums;
+    3. after download, the same full proof is repeated immediately before the
+       handoff, and the installer bytes must match the digest the authenticated
+       signed sums named.
+
+    Trust is the release's Ed25519-signed ``SHA256SUMS`` plus the pinned key.
+    Authenticode is not required for shipped artifacts (``UPDATE_PUBLISHER`` is
+    empty); it remains an optional extra when configured. It never launches
+    anything. A failure is terminal for this consent: the record was consumed
+    before this worker started, so a later launch can only offer the manual full
+    installer.
+    """
+
+    progress = Signal(int, int)
+    status = Signal(str)
+    resolved = Signal(object)
+    ready = Signal(object)
+    failed = Signal(str)
+
+    def __init__(
+        self, *, attempt: dict, correlation: dict, generation: int
+    ) -> None:
+        super().__init__()
+        self.attempt = attempt if isinstance(attempt, dict) else {}
+        self.correlation = correlation if isinstance(correlation, dict) else {}
+        self.generation = generation
+
+    def _prove(self, installer_name: str = ""):
+        return compact_offer.prove_authenticated_base_parity(
+            self.attempt,
+            self.correlation,
+            installer_name=installer_name,
+        )
+
+    def _settled(self) -> bool:
+        try:
+            settled, _reason = compact_offer.transaction_settled(
+                str(self.attempt.get("transaction_root") or "")
+            )
+        except Exception:  # noqa: BLE001 - uncertainty is never settled
+            return False
+        return bool(settled)
+
+    def run(self) -> None:
+        try:
+            tag = str(self.attempt.get("tag") or "")
+            consented_version = str(self.attempt.get("version") or "")
+            release = fetch_release_by_tag(tag)
+            if release.version != consented_version or release.tag != tag:
+                raise UpdateError(
+                    "The published release no longer matches the update that "
+                    "was consented to."
+                )
+            if not release.has_installer:
+                raise UpdateError(
+                    "The consented release has no Windows installer to fall "
+                    "back to."
+                )
+            try:
+                installer_name = installer_asset_name(
+                    release.installer_name, release.version
+                )
+            except UpdateError as exc:
+                raise UpdateError(
+                    "The consented release installer name is unusable."
+                ) from exc
+            if self.isInterruptionRequested():
+                return
+
+            # Heavy proof before any installer bytes are downloaded.
+            proof, _reason = self._prove(installer_name)
+            if proof is None:
+                self.failed.emit(
+                    "The installed copy no longer matches the signed base "
+                    "update, so the full installer did not start."
+                )
+                return
+            if not proof.installer_sha256:
+                self.failed.emit(
+                    "The approved update does not name a full installer, so it "
+                    "was not started."
+                )
+                return
+            if not self._settled():
+                self.failed.emit(
+                    "Another update started while the fallback was being "
+                    "prepared, so the full installer did not start."
+                )
+                return
+            self.resolved.emit({"release": release, "generation": self.generation})
+
+            path = download_installer(
+                release,
+                destination=cached_installer_path(release),
+                progress=self._progress,
+            )
+            digest = (verified_installer_digest(path) or "").lower()
+            if not digest:
+                raise UpdateError("The full installer could not be verified.")
+            if digest != proof.installer_sha256.lower():
+                self.failed.emit(
+                    "The full installer did not match the signed release that "
+                    "was approved, so it was not started."
+                )
+                return
+            # Record the pending update off the UI thread; this hashes the
+            # installer again and is exactly the durability a manual download
+            # writes. It never makes bytes trusted by itself.
+            try:
+                save_pending_update(release, path, verified=True)
+            except (UpdateError, OSError):
+                pass
+
+            # Re-prove complete base parity as close to the handoff as possible,
+            # then require the helper's interlock to hold the same transaction
+            # lock across Setup itself.
+            final, _reason = self._prove(installer_name)
+            if final is None:
+                self.failed.emit(
+                    "The installed copy changed before the full installer could "
+                    "start, so it was not started."
+                )
+                return
+            if (
+                final.installer_sha256.lower() != proof.installer_sha256.lower()
+                or final.envelope_sha256 != proof.envelope_sha256
+            ):
+                self.failed.emit(
+                    "The signed update changed before the full installer could "
+                    "start, so it was not started."
+                )
+                return
+            if not self._settled():
+                self.failed.emit(
+                    "Another update started before the full installer could run, "
+                    "so it was not started."
+                )
+                return
+            if self.isInterruptionRequested():
+                return
+            self.ready.emit(
+                {
+                    "release": release,
+                    "installer": str(path),
+                    "digest": digest,
+                    "proof": final.as_interlock(),
+                    "generation": self.generation,
+                }
+            )
+        except UpdateError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001 - never strand a half state
             self.failed.emit(str(exc))
 
     def _progress(self, done: int, total: int) -> None:
@@ -2945,6 +3132,12 @@ class MainWindow(QMainWindow):
         self._compact_outcome_fallback_version = ""
         self._compact_outcome_message = ""
         self._compact_outcome_ack_value = ""
+        # Automatic signed full-installer fallback. Empty means no fallback this
+        # launch; "active" means its download/launch is in flight; "failed" keeps
+        # the terminal copy from being replaced by a startup update pass.
+        self._update_fallback_state = ""
+        self._fallback_attempt: dict = {}
+        self._compact_outcome_retry_done = False
         try:
             self._compact_outcome_fallback_version = str(
                 self.qsettings.value("compact_outcome_fallback_version", "") or ""
@@ -5044,6 +5237,12 @@ class MainWindow(QMainWindow):
     def check_updates(self, manual: bool = False) -> None:
         if self._diagnostic or self._update_shutdown:
             return
+        if getattr(self, "_update_fallback_state", "") == "active":
+            return
+        if getattr(self, "_update_fallback_state", "") == "failed" and not manual:
+            # The terminal fallback copy stays up for this launch; a manual check
+            # may still refresh it.
+            return
         if self.update_check_worker is not None and self.update_check_worker.isRunning():
             return
         self._manual_update_check = manual
@@ -5110,6 +5309,9 @@ class MainWindow(QMainWindow):
             self.update_check_worker = None
             return
         self.update_check_worker = None
+        if getattr(self, "_update_fallback_state", "") == "active":
+            # The consented fallback owns the bar; never replace it mid-download.
+            return
         if release is None:
             if self.update_installer is not None:
                 # Nothing newer exists, but a downloaded installer is still
@@ -5464,7 +5666,7 @@ class MainWindow(QMainWindow):
         if release is not None and not self._diagnostic:
             try:
                 # download_installer already recorded this file as a fresh,
-                # checksum/publisher-verified download, so saving it again here
+                # signed-checksum-verified download, so saving it again here
                 # must not pass new_download: that would reset the retry budget
                 # a second time and could re-arm automatic installation.
                 save_pending_update(release, path, verified=True)
@@ -5601,13 +5803,21 @@ class MainWindow(QMainWindow):
             return None
         if recorded_at <= 0:
             return None
-        return {
+        result = {
             "version": version,
             "status": status,
             "relaunched": relaunched,
             "recorded_at": recorded_at,
             "signature": f"{version}|{recorded_at:.6f}|{status}",
         }
+        # New launchers additionally prove which consent record this outcome
+        # belongs to and what the live install looks like afterwards. A missing
+        # or incomplete block stays a legacy outcome: it can only use the manual
+        # full-installer prompt.
+        correlation = compact_offer.outcome_correlation(outcome)
+        if correlation is not None:
+            result["correlation"] = correlation
+        return result
 
     def _compact_outcome_fallback_text(self, version: str, status: str) -> str:
         if status == "refused":
@@ -5657,15 +5867,22 @@ class MainWindow(QMainWindow):
         The runner records a per-release result after a detached apply. A
         failed/refused attempt for a still-pending newer version becomes an
         explicit full-installer prompt; a successful attempt clears any fallback.
-        Nothing is ever downloaded, installed, or retried from here, and one
-        attempt is acknowledged in settings so later launches stay quiet.
+
+        For a new launcher the outcome also names the exact consent record it
+        belongs to and what the live install looks like afterwards. When that
+        attempt is proved not to have disturbed the signed base install, the app
+        automatically downloads and runs the ordinary signed full installer once,
+        before falling back to the manual prompt. Every unproven, unresolved,
+        stale or busy case keeps the existing manual route; nothing runs twice.
         """
 
         if self._diagnostic or self._update_shutdown or self._closing:
             return
         if self.update_installer is not None:
             return
-        if self._update_intent in {"compact_install", "install"}:
+        if self._update_intent in {"compact_install", "install", "fallback"}:
+            return
+        if getattr(self, "_update_fallback_state", ""):
             return
         if (
             self.update_download_worker is not None
@@ -5686,6 +5903,87 @@ class MainWindow(QMainWindow):
         status = str(result["status"])
         signature = str(result["signature"])
         acknowledged = signature == self._compact_outcome_ack()
+        correlation = result.get("correlation")
+        if (
+            isinstance(correlation, dict)
+            and status in {"failed", "refused"}
+            and version_is_newer(version, __version__)
+        ):
+            decision, attempt = self._automatic_fallback_decision(correlation)
+            if decision.automatic:
+                # Claim the consent before anything else. The atomic rename is
+                # the only guard against a second launch starting Setup too.
+                if compact_offer.consume_fallback_attempt(attempt):
+                    self._ack_compact_outcome(signature)
+                    self._start_automatic_fallback(attempt or {}, result)
+                    return
+                if not compact_offer.fallback_attempt_pending(attempt):
+                    # Another launch already claimed this exact attempt; it owns
+                    # the one allowed Setup and this window must not offer a
+                    # second one for the same consent.
+                    return
+            elif decision.reason == "setup-interrupted":
+                # A durable automatic-Setup marker exists. Compact and automatic
+                # work stay paused; the full installer is the deliberate recovery
+                # path, with the usual caution if that earlier Setup still runs.
+                compact_offer.consume_fallback_attempt(attempt)
+                message = (
+                    "An automatic update was interrupted. Smaller updates are "
+                    "paused until support reconciles the install; let any running "
+                    "Setup finish (or close it), then download the full installer "
+                    "to repair Clipper."
+                )
+                self._set_compact_outcome_fallback(version, message)
+                release = self.update_release
+                if isinstance(release, ReleaseInfo) and release.has_installer:
+                    self._view_release_only = False
+                    self._update_intent = "download"
+                    self.update_action.setText("Download update")
+                else:
+                    self._view_release_only = True
+                    self._update_intent = "view"
+                    self.update_action.setText("View release")
+                self.update_label.setText(
+                    f"Clipper {version}: an automatic update was interrupted \u00b7 "
+                    "smaller updates are paused"
+                )
+                self.update_action.setToolTip(message)
+                self.update_action.setEnabled(True)
+                self.update_bar.show()
+                if not acknowledged:
+                    self.status.setText(f"Update: {message}")
+                    self._ack_compact_outcome(signature)
+                return
+            elif decision.reason in {"busy", "recovery-pending", "lock-unavailable"}:
+                # Never force Setup over a live transaction or a running job; the
+                # ordinary manual prompt stays available and the fresh consent can
+                # still be used by a later launch.
+                self._set_compact_outcome_fallback(
+                    version, self._compact_outcome_fallback_text(version, status)
+                )
+                release = self.update_release
+                if isinstance(release, ReleaseInfo) and release.version == version:
+                    self._show_compact_outcome_fallback(release)
+                if not acknowledged:
+                    self.status.setText(
+                        f"Update: {self._compact_outcome_fallback_text(version, status)} "
+                        "The full installer is available."
+                    )
+                    self._ack_compact_outcome(signature)
+                if (
+                    decision.reason == "busy"
+                    and not getattr(self, "_compact_outcome_retry_done", False)
+                ):
+                    # The launcher may still be finishing its own write. Re-read
+                    # once after it has had time to release the transaction lock;
+                    # this re-proves the lock, it does not assume elapsed time.
+                    self._compact_outcome_retry_done = True
+                    QTimer.singleShot(1500, self._surface_compact_outcome)
+                return
+            else:
+                # Terminal for the automatic route: spend the consent so a later
+                # launch can never silently retry it.
+                compact_offer.consume_fallback_attempt(attempt)
         if status == "applied":
             # The new tree is live or the attempt is not this install's target:
             # never fall back to replacing it with the old full installer.
@@ -5732,6 +6030,354 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Update: {message} The full installer is available.")
         self._ack_compact_outcome(signature)
 
+    # ------------------------------------------- automatic signed full fallback
+    def _automatic_fallback_decision(self, correlation: dict):
+        """Prove one outcome may run the full installer, and return its consent.
+
+        Local facts come first: the app must be the installed build, no other
+        update may be selected or downloading, no job may be running (an
+        automatic close would cancel it), and the transaction root must be
+        settled with no journal and no lock holder. Only then is the pure
+        consent/outcome match evaluated.
+        """
+
+        attempt: dict | None = None
+        try:
+            attempt = compact_offer.find_fallback_attempt(
+                str(correlation.get("attempt_id") or "")
+            )
+        except Exception:  # noqa: BLE001 - a bad record means no consent
+            attempt = None
+        if not is_installed_build():
+            return compact_offer.FallbackDecision(False, "not-installed"), attempt
+        if self.update_installer is not None:
+            # A previously downloaded installer was not part of this consent;
+            # never impose its launch on the user.
+            return compact_offer.FallbackDecision(False, "already-downloaded"), attempt
+        if self._busy():
+            return compact_offer.FallbackDecision(False, "busy"), attempt
+        if (
+            self.pending_verify_worker is not None
+            and self.pending_verify_worker.isRunning()
+        ):
+            return compact_offer.FallbackDecision(False, "busy"), attempt
+        if (
+            self.update_check_worker is not None
+            and self.update_check_worker.isRunning()
+        ):
+            return compact_offer.FallbackDecision(False, "busy"), attempt
+        try:
+            settled, settle_reason = compact_offer.transaction_settled()
+        except Exception:  # noqa: BLE001 - uncertainty is never "settled"
+            settled, settle_reason = False, "lock-unavailable"
+        if not settled:
+            return compact_offer.FallbackDecision(False, settle_reason), attempt
+        proof = None
+        try:
+            proof = installed_release_proof()
+        except Exception:  # noqa: BLE001 - no proof means no automatic install
+            proof = None
+        install_root, installed_version = proof if proof else (None, None)
+        decision = compact_offer.fallback_decision(
+            attempt,
+            correlation,
+            now=time.time(),
+            installed_version=installed_version,
+            install_root=install_root,
+        )
+        return decision, attempt
+
+    def _start_automatic_fallback(self, attempt: dict, result: dict) -> None:
+        """Run the consent-bound full-installer download, with visible progress.
+
+        The dialog bar is the normal, prominent surface for the second attempt:
+        it names the failed smaller update, shows the download, then hands off to
+        Setup's own window. The consent record was already consumed.
+        """
+
+        version = str(result.get("version") or attempt.get("version") or "")
+        correlation = result.get("correlation")
+        if not isinstance(correlation, dict):
+            self._fallback_failed(
+                "the approved update could not be matched to this install",
+                self._update_generation,
+                version,
+            )
+            return
+        self._update_generation += 1
+        generation = self._update_generation
+        self._update_fallback_state = "active"
+        self._fallback_attempt = attempt
+        self._compact_archive = None
+        self._compact_summary = {}
+        self._compact_staged = {}
+        self.compact_offer = None
+        self.update_installer = None
+        self.update_digest = ""
+        self._view_release_only = False
+        self._update_intent = "fallback"
+        self.update_label.setText(
+            f"Clipper {version}: the smaller update did not apply \u00b7 "
+            "verifying the signed base\u2026"
+        )
+        self.update_action.setText("Verifying\u2026")
+        self.update_action.setToolTip("")
+        self.update_action.setEnabled(False)
+        self.status.setText(
+            "Update: the smaller update did not apply; verifying the signed "
+            "base before the full installer."
+        )
+        self.update_bar.show()
+
+        worker = AutomaticFallbackWorker(
+            attempt=attempt, correlation=correlation, generation=generation
+        )
+        worker.progress.connect(
+            lambda done, total, gen=generation, ver=version: (
+                self._fallback_progress(done, total, gen, ver)
+            )
+        )
+        worker.resolved.connect(
+            lambda payload, gen=generation: self._fallback_resolved(payload, gen)
+        )
+        worker.ready.connect(
+            lambda payload, gen=generation: self._fallback_ready(payload, gen)
+        )
+        worker.failed.connect(
+            lambda message, gen=generation, ver=version: self._fallback_failed(
+                message, gen, ver
+            )
+        )
+        worker.finished.connect(worker.deleteLater)
+        self.update_download_worker = worker
+        worker.start()
+
+    def _fallback_resolved(
+        self, payload: object, generation: int | None = None
+    ) -> None:
+        if self._update_generation_guard(generation):
+            return
+        data = payload if isinstance(payload, dict) else {}
+        release = data.get("release")
+        if not isinstance(release, ReleaseInfo):
+            return
+        if release.version != str(self._fallback_attempt.get("version") or ""):
+            return
+        # Binding the exact consented release also stops the routine update check
+        # from replacing this bar while the fallback is still downloading.
+        self.update_release = release
+        self.update_label.setText(
+            f"Clipper {release.version}: the smaller update did not apply \u00b7 "
+            "downloading the full update\u2026"
+        )
+
+    def _fallback_progress(
+        self,
+        done: int,
+        total: int,
+        generation: int | None = None,
+        version: str = "",
+    ) -> None:
+        if self._update_generation_guard(generation):
+            return
+        prefix = (
+            f"Downloading the full Clipper {version} update"
+            if version
+            else "Downloading the full update"
+        )
+        if total > 0:
+            percent = min(100, int(done * 100 / total))
+            self.update_label.setText(
+                f"{prefix}\u2026 {percent}% "
+                f"({done / (1024 * 1024):.0f} of {total / (1024 * 1024):.0f} MB)"
+            )
+        else:
+            self.update_label.setText(
+                f"{prefix}\u2026 {done / (1024 * 1024):.0f} MB"
+            )
+
+    def _fallback_ready(self, payload: object, generation: int | None = None) -> None:
+        if self._update_generation_guard(generation):
+            return
+        self.update_download_worker = None
+        self._update_fallback_state = ""
+        data = payload if isinstance(payload, dict) else {}
+        release = data.get("release")
+        installer = data.get("installer")
+        digest = str(data.get("digest") or "").lower()
+        proof = data.get("proof")
+        consented = str(self._fallback_attempt.get("version") or "")
+        if (
+            not isinstance(release, ReleaseInfo)
+            or not release.has_installer
+            or not isinstance(installer, str)
+            or not installer
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or not isinstance(proof, dict)
+        ):
+            self._fallback_failed(
+                "the full installer could not be prepared", generation, consented
+            )
+            return
+        if consented and release.version != consented:
+            self._fallback_failed(
+                "the downloaded full release did not match the consented update",
+                generation,
+                consented,
+            )
+            return
+        # The GUI must not hand off anything the worker did not prove for this
+        # exact consent record. These are cheap equality checks; the heavy proof
+        # already ran in the worker, and the helper repeats identity under its
+        # transaction lock.
+        approval = {
+            "version": consented,
+            "envelope_sha256": str(
+                self._fallback_attempt.get("envelope_digest") or ""
+            ),
+            "base_version": str(self._fallback_attempt.get("base_version") or ""),
+            "install_root": str(self._fallback_attempt.get("install_root") or ""),
+            "installer_sha256": digest,
+        }
+        if (
+            str(proof.get("target_version") or "") != approval["version"]
+            or str(proof.get("envelope_sha256") or "").lower()
+            != approval["envelope_sha256"].lower()
+            or str(proof.get("base_version") or "") != approval["base_version"]
+            or str(proof.get("install_root") or "") != approval["install_root"]
+            or str(proof.get("installer_sha256") or "").lower()
+            != approval["installer_sha256"]
+        ):
+            self._fallback_failed(
+                "the approved update could not be re-confirmed before install",
+                generation,
+                consented,
+            )
+            return
+        current = self.update_release
+        if isinstance(current, ReleaseInfo) and version_is_newer(
+            current.version, release.version
+        ):
+            # A newer offer appeared while the older fallback downloaded: never
+            # run an installer the current UI no longer represents.
+            self._fallback_failed(
+                "a newer release replaced this update before the fallback started",
+                generation,
+                release.version,
+            )
+            return
+        self.update_release = release
+        self.update_installer = Path(installer)
+        self.update_digest = digest
+        self._launch_fallback_installer(
+            release, Path(installer), generation, interlock=proof
+        )
+
+    def _launch_fallback_installer(
+        self,
+        release: ReleaseInfo,
+        installer: Path,
+        generation: int | None = None,
+        *,
+        interlock: dict | None = None,
+    ) -> bool:
+        """Hand the verified full installer to Setup with its normal handoff.
+
+        *interlock* is the proven envelope/base identity. ``launch_installer``
+        validates its paths and passes it to the helper, which holds the shared
+        transaction byte lock across Setup and revalidates identity under it.
+        """
+
+        try:
+            launch_installer(
+                installer,
+                wait_pid=os.getpid(),
+                relaunch=True,
+                release=release,
+                automatic=False,
+                progress=True,
+                interlock=interlock,
+            )
+        except UpdateError as exc:
+            self.update_installer = None
+            self.update_digest = ""
+            self._fallback_failed(str(exc), generation, release.version)
+            return False
+        self._update_fallback_state = "active"
+        self.update_label.setText(f"Installing Clipper {release.version}\u2026")
+        if installer_progress_supported(installer):
+            self.status.setText(
+                "Update: the smaller update did not apply. Setup is installing "
+                "the full signed update in its own window and reopens Clipper "
+                "when it finishes."
+            )
+        else:
+            self.status.setText(
+                "Update: the smaller update did not apply. Clipper closes while "
+                "Setup installs the full update and reopens when it finishes."
+            )
+        self.update_action.setEnabled(False)
+        self._update_shutdown = True
+        QTimer.singleShot(1200, self.close)
+        return True
+
+    def _fallback_failed(
+        self,
+        message: str,
+        generation: int | None = None,
+        version: str = "",
+    ) -> None:
+        """Paint the terminal full-installer failure and keep it visible.
+
+        The automatic attempt is spent; the user gets an explicit manual action
+        and a dialog, never a stale "smaller update" note that hides the failure.
+        """
+
+        if self._update_generation_guard(generation):
+            return
+        self.update_download_worker = None
+        self._update_fallback_state = "failed"
+        self._update_generation += 1
+        release = self.update_release
+        label_version = (
+            version
+            or (release.version if isinstance(release, ReleaseInfo) else "")
+            or str(self._fallback_attempt.get("version") or "")
+        )
+        reason = str(message or "").strip() or "the full update could not be started"
+        if label_version:
+            terminal = (
+                f"The smaller update to Clipper {label_version} did not apply, "
+                "and the full update did not start. Download the full installer "
+                "to update."
+            )
+        else:
+            terminal = (
+                "The update did not install. Download the full installer to update."
+            )
+        self.update_installer = None
+        self.update_digest = ""
+        can_download = isinstance(release, ReleaseInfo) and release.has_installer
+        self._view_release_only = not can_download
+        self._update_intent = "download" if can_download else "view"
+        self.update_label.setText(terminal)
+        self.update_action.setText(
+            "Download update" if can_download else "View release"
+        )
+        self.update_action.setToolTip(reason)
+        self.update_action.setEnabled(True)
+        self.update_bar.show()
+        self.status.setText(f"Update: {terminal}")
+        if label_version:
+            self._set_compact_outcome_fallback(label_version, terminal)
+        show_message(
+            self,
+            "Update not installed",
+            terminal,
+            kind="warning",
+            detail=reason,
+        )
+
     def _resume_pending_update(self) -> None:
         """Start one background pass over a cached update, then offer it.
 
@@ -5745,6 +6391,10 @@ class MainWindow(QMainWindow):
         """
 
         if self._diagnostic or self._update_shutdown or self._closing:
+            return
+        if getattr(self, "_update_fallback_state", ""):
+            # A fallback download or its terminal result owns the bar this
+            # launch; a cached pending record must not replace it.
             return
         if (
             self.update_installer is not None
@@ -6050,6 +6700,12 @@ class MainWindow(QMainWindow):
         after this process exits. The runner re-verifies with its pinned keys,
         waits for this PID, and swaps with a journaled rollback path that the
         separate `recover` entry can complete even if this app never returns.
+
+        Before the handoff the app records one attempt id + the exact signed
+        envelope digest it staged, and passes the optional ``--attempt-id`` and
+        ``--progress`` flags only when the launcher advertises them. That is the
+        only consent that can later arm the automatic signed full-installer
+        fallback; an older launcher keeps the exact old handoff.
         """
 
         if self._update_shutdown:
@@ -6084,23 +6740,73 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Update: {reason}")
             return
 
+        capabilities = frozenset(
+            str(item).strip().lower().replace("_", "-")
+            for item in (staged.get("launcher_capabilities") or ())
+            if str(item).strip()
+        )
+        launcher_dir = Path(str(handoff["runner"])).parent
+        command = [
+            handoff["runner"],
+            "--config", handoff["config"],
+            "--json", "apply",
+            "--wait-pid", str(handoff["wait_pid"]),
+            "--relaunch",
+        ]
+        attempt_id = ""
+        if compact_offer.LAUNCHER_FALLBACK_CAPABILITIES <= capabilities:
+            envelope_digest = str(staged.get("envelope_digest") or "")
+            candidate = compact_offer.new_attempt_id()
+            install_root = str(
+                handoff.get("install_root")
+                or compact_offer.update._local_install_root()
+                or ""
+            )
+            transaction_root = str(
+                handoff.get("transaction_root")
+                or compact_offer.update._default_state_root()
+            )
+            record = compact_offer.record_fallback_attempt(
+                attempt_id=candidate,
+                version=str(release.version),
+                base_version=str(staged.get("base_version") or __version__),
+                tag=str(release.tag),
+                envelope_digest=envelope_digest,
+                install_root=install_root,
+                transaction_root=transaction_root,
+            )
+            if record is not None:
+                attempt_id = candidate
+                command.extend(["--attempt-id", attempt_id])
+        if "progress" in capabilities:
+            command.append("--progress")
+
         try:
             # The runner is a separate process with its own pinned keys. It waits
             # for this PID, re-verifies the staged tree, swaps, and only then
             # starts the updated app exactly once. Passing --relaunch is what
             # makes "Restart and install" actually restart: without it this
             # process closes and no app opens again.
+            #
+            # It runs hidden from the launcher's own directory, never from the
+            # install root this process must release before the swap.
             subprocess.Popen(
-                [
-                    handoff["runner"],
-                    "--config", handoff["config"],
-                    "--json", "apply",
-                    "--wait-pid", str(handoff["wait_pid"]),
-                    "--relaunch",
-                ],
+                command,
                 close_fds=True,
+                cwd=str(launcher_dir),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception as exc:  # noqa: BLE001 - never strand the app mid-restart
+            if attempt_id:
+                # The runner never started, so nothing may consume this consent
+                # on a later launch.
+                compact_offer.discard_fallback_attempt(
+                    attempt_id,
+                    str(
+                        handoff.get("transaction_root")
+                        or compact_offer.update._default_state_root()
+                    ),
+                )
             reason = str(exc).strip() or "The update runner could not be started."
             self._compact_failed(reason, self._update_generation)
             self.status.setText(f"Update: {reason}")

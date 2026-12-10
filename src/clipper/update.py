@@ -339,6 +339,16 @@ def _safe_installer_name(name: str | None, version: str) -> str:
     return candidate
 
 
+def installer_asset_name(name: str | None, version: str) -> str:
+    """Validate and return a release's full-installer asset name.
+
+    Public wrapper for callers that must bind a resolved release to the signed
+    asset name before using the normal download path.
+    """
+
+    return _safe_installer_name(name, version)
+
+
 def _installer_name_version(name: str) -> str | None:
     """Return the version segment of a setup filename, if it is well formed."""
 
@@ -1913,12 +1923,20 @@ def run_compact_update(
         mapping_root = (
             Path(state_root) if state_root is not None else _default_state_root()
         )
-        work_root = update_activate.prepare_activation_root(
-            root,
-            candidate.release.version,
-            state_root=mapping_root,
-        )
-        return stage_compact_update(candidate, archive, work_root)
+        try:
+            with update_activate.transaction_lock(mapping_root):
+                work_root = update_activate.prepare_activation_root(
+                    root,
+                    candidate.release.version,
+                    state_root=mapping_root,
+                )
+                return stage_compact_update(candidate, archive, work_root)
+        except update_activate.SetupInterlockBlocked as exc:
+            raise CompactUpdateUnavailable(str(exc)) from exc
+        except update_activate.TransactionBusy as exc:
+            raise CompactUpdateUnavailable(
+                "another update transaction is active; refusing to stage"
+            ) from exc
 
     if not update_activate.activation_supported():
         raise ActivationBlocked("Compact activation is only supported on Windows.")
@@ -1952,6 +1970,8 @@ def run_compact_update(
                 state_root=resolved_state_root,
                 base_manifest=candidate.base_manifest,
             )
+    except update_activate.SetupInterlockBlocked as exc:
+        raise CompactUpdateUnavailable(str(exc)) from exc
     except update_activate.TransactionBusy as exc:
         raise CompactUpdateUnavailable(
             "another update transaction is active; refusing to run"
@@ -1987,8 +2007,11 @@ def recover_pending_activation() -> str:
 
     if not update_activate.activation_supported():
         return "none"
+    state_root = Path(_default_state_root())
+    if update_activate.setup_interlock_present(state_root):
+        return "unresolved"
     try:
-        return update_activate.recover_interrupted_activation(_default_state_root())
+        return update_activate.recover_interrupted_activation(state_root)
     except Exception:  # pragma: no cover - defensive: startup must never fail
         return "unresolved"
 
@@ -2479,6 +2502,30 @@ def is_installed_build() -> bool:
         return False
 
 
+def installed_release_proof() -> tuple[Path, str] | None:
+    """Prove the running install root and the version its own tree names.
+
+    An automatic fallback must not trust ``__version__`` or a plain local flag:
+    the app has to be the registered installed build, its executable has to still
+    exist at that root, and the payload's own ``BUILD_INFO.txt`` has to name a
+    version. Returns ``(root, BUILD_INFO version)`` or ``None``.
+    """
+
+    if os.name != "nt" or not is_installed_build():
+        return None
+    try:
+        exe = installed_exe()
+        root = exe.parent
+        if not exe.is_file() or not (root / "Clipper.exe").is_file():
+            return None
+    except (OSError, ValueError):
+        return None
+    version = _local_version_file_ok(root)
+    if not version:
+        return None
+    return root, version
+
+
 def _existing_clipper_exe(folder: str | Path | None) -> Path | None:
     """``folder\\Clipper.exe`` when that file really exists, else ``None``."""
 
@@ -2636,6 +2683,26 @@ def install_failure_message(outcome: str, detail: str = "") -> str:
             "The installer changed after Clipper verified it, so it was not run. "
             "Download the update again."
         )
+    if outcome == "interlocked":
+        return (
+            "Another update was applying, so the full installer was not started. "
+            "Retry the update."
+        )
+    if outcome == "interlock-failed":
+        return (
+            "The install or the signed update changed, so the full installer was "
+            "not started. Retry the update."
+        )
+    if outcome == "marker-failed":
+        return (
+            "Clipper could not record that an automatic Setup was starting, so it "
+            "was not run. Retry the update."
+        )
+    if outcome == "installer-uncertain":
+        return (
+            "Setup's outcome could not be confirmed. Clipper will not run it again "
+            "automatically; use the full installer or contact support."
+        )
     if outcome == "timeout":
         return "Setup took too long and was stopped. Retry to install the update."
     if outcome == "launch-failed":
@@ -2773,6 +2840,7 @@ def _helper_script(
     expected_sha256: str = "",
     progress: bool = False,
     split_launcher_exit: bool = False,
+    interlock: dict[str, str] | None = None,
 ) -> list[str]:
     installer_dir = installer_path.parent
     if exe.name.lower() == "clipper.exe":
@@ -2783,6 +2851,8 @@ def _helper_script(
             / "Programs"
             / "Clipper"
         )
+    interlock_values = interlock or {}
+    interlock_enabled = bool(interlock_values)
     status_function: list[str] = []
     if status_path is not None:
         status_function = [
@@ -2840,6 +2910,7 @@ def _helper_script(
         "  if (Test-Path -LiteralPath $exe) { Start-Process -FilePath $exe }",
         "}",
         "function Complete-Run([int]$code, [bool]$relaunchApp) {",
+        "  Release-UpdateInterlock",
         "  Remove-TempDirs",
         "  if ($relaunchApp) { Start-ClipperIfWanted }",
         "  exit $code",
@@ -2865,6 +2936,147 @@ def _helper_script(
         "  return $actual -eq $expectedSha256",
         "}",
         f"$installDir = {_ps_quote(str(install_dir).rstrip(chr(92)))}",
+        # Automatic full-installer interlock. It uses the same byte lock as
+        # update_activate.transaction_lock (msvcrt.locking on transaction.lock):
+        # FileStream.Lock(0, 1) is a Windows byte-range lock and conflicts with
+        # that msvcrt lock, so Setup cannot start while an activation is in
+        # flight and an activation cannot start while the helper holds it.
+        f"$interlockWanted = ${'true' if interlock_enabled else 'false'}",
+        f"$lockPath = {_ps_quote(str(interlock_values.get('lock_path') or ''))}",
+        f"$journalPath = {_ps_quote(str(interlock_values.get('journal_path') or ''))}",
+        (
+            "$envelopePath = "
+            + _ps_quote(str(interlock_values.get("envelope_path") or ""))
+        ),
+        (
+            "$expectedEnvelopeSha256 = "
+            + _ps_quote(
+                str(interlock_values.get("envelope_sha256") or "").lower()
+            )
+        ),
+        (
+            "$expectedBaseVersion = "
+            + _ps_quote(str(interlock_values.get("base_version") or ""))
+        ),
+        (
+            "$expectedTargetVersion = "
+            + _ps_quote(str(interlock_values.get("target_version") or ""))
+        ),
+        (
+            "$markerRoot = "
+            + _ps_quote(str(interlock_values.get("transaction_root") or ""))
+        ),
+        (
+            "$markerPath = "
+            + _ps_quote(str(interlock_values.get("marker_path") or ""))
+        ),
+        "$interlockStream = $null",
+        "function Release-UpdateInterlock {",
+        "  if ($null -ne $script:interlockStream) {",
+        "    try { $script:interlockStream.Unlock(0, 1) } catch { }",
+        "    try { $script:interlockStream.Dispose() } catch { }",
+        "    $script:interlockStream = $null",
+        "  }",
+        "}",
+        "function Acquire-UpdateInterlock {",
+        "  try {",
+        "    $parent = Split-Path -Parent $lockPath",
+        "    if ($parent) { $null = New-Item -ItemType Directory -Force "
+        "-Path $parent -ErrorAction Stop }",
+        "    $script:interlockStream = [System.IO.File]::Open("
+        "$lockPath, [System.IO.FileMode]::OpenOrCreate, "
+        "[System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::ReadWrite)",
+        "    if ($script:interlockStream.Length -lt 1) {",
+        "      $script:interlockStream.WriteByte(0)",
+        "      $script:interlockStream.Flush()",
+        "    }",
+        "    $script:interlockStream.Lock(0, 1)",
+        "    return $true",
+        "  } catch {",
+        "    Write-UpdateLog \"interlock unavailable: $_\"",
+        "    Release-UpdateInterlock",
+        "    return $false",
+        "  }",
+        "}",
+        "function Test-InterlockIdentity {",
+        "  # Holding the transaction lock means no activation can be mid-swap. A",
+        "  # journal of any state is still a contradiction for this known-safe",
+        "  # fallback, so fail closed rather than run Setup over it.",
+        "  if (Test-Path -LiteralPath $journalPath) {",
+        "    Write-UpdateLog 'activation journal present; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  $info = Join-Path $installDir 'BUILD_INFO.txt'",
+        "  try { $first = ([System.IO.File]::ReadAllLines($info))[0] } catch {",
+        "    Write-UpdateLog 'BUILD_INFO unreadable; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if ($first -ne ('Clipper ' + $expectedBaseVersion)) {",
+        "    Write-UpdateLog 'installed version changed; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if (-not (Test-Path -LiteralPath $envelopePath)) {",
+        "    Write-UpdateLog 'signed envelope missing; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  try { $hash = Get-FileHash -LiteralPath $envelopePath "
+        "-Algorithm SHA256 } catch {",
+        "    Write-UpdateLog 'signed envelope unreadable; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if ($hash.Hash.ToLowerInvariant() -ne $expectedEnvelopeSha256) {",
+        "    Write-UpdateLog 'signed envelope changed; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  return $true",
+        "}",
+        # Durable, non-expiring evidence that an automatic Setup may have been
+        # writing. Presence is what blocks compact/launch later; the contents are
+        # diagnostics only. Written under the transaction lock immediately before
+        # Start-Process and deleted only after a confirmed exact-Setup exit.
+        "function Write-SetupMarker {",
+        "  try {",
+        "    $record = [pscustomobject]@{",
+        "      schema = 1",
+        "      kind = 'clipper-automatic-setup-interlock'",
+        "      phase = 'starting'",
+        "      installer = $installer",
+        "      installer_sha256 = $expectedSha256",
+        "      target_version = $expectedTargetVersion",
+        "      base_version = $expectedBaseVersion",
+        "      envelope_sha256 = $expectedEnvelopeSha256",
+        "      install_root = $installDir",
+        "      transaction_root = $markerRoot",
+        "      started_at = (Get-Date).ToUniversalTime().ToString('o')",
+        "      setup_pid = 0",
+        "    }",
+        "    $encoding = New-Object System.Text.UTF8Encoding($false)",
+        "    $bytes = $encoding.GetBytes(($record | ConvertTo-Json -Compress))",
+        "    $stream = [System.IO.File]::Open($markerPath, "
+        "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
+        "[System.IO.FileShare]::Read)",
+        "    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } "
+        "finally { $stream.Dispose() }",
+        "    return $true",
+        "  } catch {",
+        "    Write-UpdateLog \"setup marker could not be written: $_\"",
+        "    return $false",
+        "  }",
+        "}",
+        "function Set-SetupMarkerPid([int]$setupPid) {",
+        "  try {",
+        "    $record = [System.IO.File]::ReadAllText($markerPath) | ConvertFrom-Json",
+        "    $record.setup_pid = $setupPid",
+        "    $record.phase = 'running'",
+        "    [System.IO.File]::WriteAllText($markerPath, "
+        "($record | ConvertTo-Json -Compress), "
+        "(New-Object System.Text.UTF8Encoding($false)))",
+        "  } catch { Write-UpdateLog \"setup marker pid update failed: $_\" }",
+        "}",
+        "function Clear-SetupMarker {",
+        "  try { [System.IO.File]::Delete($markerPath) } "
+        "catch { Write-UpdateLog \"setup marker could not be cleared: $_\" }",
+        "}",
         # Only touch Clipper processes running from this install folder; an
         # unrelated program that happens to be called Clipper.exe is left alone.
         "function Get-ClipperProcess { @(Get-CimInstance Win32_Process "
@@ -2894,11 +3106,34 @@ def _helper_script(
         "  Fail-Update 'aborted' 'Clipper did not exit; aborting before install' 92 $false",
         "}",
         f"$installer = {_ps_quote(str(installer_path))}",
+        # The automatic path holds the transaction lock across Setup. Acquire it
+        # only after the app has exited, then revalidate the exact install,
+        # journal and signed envelope before any installer bytes run. Every
+        # failure releases the lock via Complete-Run and reopens the old app.
+        "if ($interlockWanted) {",
+        "  if (-not (Acquire-UpdateInterlock)) {",
+        "    Fail-Update 'interlocked' 'another update transaction is active; "
+        "refusing to run Setup' 95",
+        "  }",
+        "  if (-not (Test-InterlockIdentity)) {",
+        "    Fail-Update 'interlock-failed' 'the install or signed update changed; "
+        "refusing to run Setup' 95",
+        "  }",
+        "}",
         # The app has exited and the wait interval has passed, so re-prove the
         # bytes match the digest the app verified before starting the installer.
         "if (-not (Test-InstallerDigest)) {",
         "  Fail-Update 'integrity-failed' "
         "'installer changed after verification; refusing to run it' 94",
+        "}",
+        # Durable evidence is written last, while the transaction lock is held
+        # and immediately before Start-Process. If the helper dies at any point
+        # from here on, the marker's presence makes compact/launch fail closed.
+        "if ($interlockWanted) {",
+        "  if (-not (Write-SetupMarker)) {",
+        "    Fail-Update 'marker-failed' 'the automatic Setup marker could not be "
+        "written; refusing to run Setup' 95 $false",
+        "  }",
         "}",
         "Write-UpdateLog 'running installer'",
         # Attended handoffs run Setup with its own progress window
@@ -2909,33 +3144,61 @@ def _helper_script(
         "  $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs "
         "-PassThru -ErrorAction Stop",
         "} catch {",
-        "  Fail-Update 'launch-failed' \"installer launch failed: $_\" 90",
+        # The automatic marker already exists. A failed Start-Process is not
+        # proof that no Setup process began, so keep the marker and do not
+        # relaunch over it; support reconciliation decides. Manual keeps its
+        # previous safe relaunch.
+        "  Fail-Update 'launch-failed' \"installer launch failed: $_\" 90 "
+        + ("$false" if interlock_enabled else "$true"),
         "}",
         "if ($null -eq $proc) {",
-        "  Fail-Update 'launch-failed' 'installer did not return a process handle' 90",
+        "  Fail-Update 'launch-failed' 'installer did not return a process handle' 90 "
+        + ("$false" if interlock_enabled else "$true"),
         "}",
+        "if ($interlockWanted) { Set-SetupMarkerPid $proc.Id }",
         "$installerTimeoutMs = 900000",
-        "if (-not $proc.WaitForExit($installerTimeoutMs)) {",
+        "$exited = $false",
+        "try { $exited = $proc.WaitForExit($installerTimeoutMs) } catch {",
+        "  Write-UpdateLog \"installer wait failed: $_\"",
+        "  Fail-Update 'installer-uncertain' 'Setup outcome could not be confirmed; "
+        "not running it again automatically' 96 $false",
+        "}",
+        "if (-not $exited) {",
         "  Write-UpdateLog 'installer timed out; terminating it'",
         "  & \"$env:SystemRoot\\System32\\taskkill.exe\" /F /PID $proc.Id /T | Out-Null",
-        "  Fail-Update 'timeout' 'installer timed out; terminating it' 93 $false",
+        "  $stopped = $false",
+        "  try { $stopped = $proc.WaitForExit(10000) } catch { $stopped = $false }",
+        "  if ($stopped) {",
+        "    if ($interlockWanted) { Clear-SetupMarker }",
+        "    Fail-Update 'timeout' 'installer timed out; terminating it' 93 $false",
+        "  }",
+        "  Fail-Update 'installer-uncertain' 'Setup did not exit after the timeout; "
+        "not running it again automatically' 96 $false",
         "}",
-        "$proc.Refresh()",
-        "if ($proc.ExitCode -ne 0) {",
+        "try { $proc.Refresh(); $exitCode = $proc.ExitCode } catch {",
+        "  Fail-Update 'installer-uncertain' 'Setup exited but its result could not "
+        "be read; not running it again automatically' 96 $false",
+        "}",
+        "if ($exitCode -ne 0) {",
         # Start the app again only when the install is known to have stopped
         # before writing: exit 3 always, and exit 4 only for a build that keeps
         # its late launcher refusal on a separate exit. Cancel, timeout, unknown
         # and late errors may leave a partial payload, so the failure stays
         # visible in the durable result instead of being papered over.
         "  $preWrite = $false",
-        "  if ($proc.ExitCode -eq 3) { $preWrite = $true }",
-        "  if ($proc.ExitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }",
-        "  Fail-Update 'installer-failed' ('installer failed: ' + $proc.ExitCode) "
+        "  if ($exitCode -eq 3) { $preWrite = $true }",
+        "  if ($exitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }",
+        "  if ($interlockWanted) { Clear-SetupMarker }",
+        "  Fail-Update 'installer-failed' ('installer failed: ' + $exitCode) "
         "91 $preWrite",
         "}",
+        "if ($interlockWanted) { Clear-SetupMarker }",
         "Write-UpdateLog 'installer finished'",
         "if (Get-Command Write-UpdateStatus -ErrorAction SilentlyContinue) "
         "{ Write-UpdateStatus 'installed' '' }",
+        # Release before touching temp files or relaunching the app: the new
+        # app (or a launcher) may take the same transaction lock immediately.
+        "Release-UpdateInterlock",
         "if ($keepInstaller) { Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue } "
         "else { Remove-InstallerDir }",
         "Remove-HelperDir",
@@ -3008,6 +3271,64 @@ def _record_launch_failure(
         _record_auto_outcome(release, outcome, message)
 
 
+_INTERLOCK_KEYS = (
+    "transaction_root",
+    "install_root",
+    "lock_path",
+    "journal_path",
+    "envelope_path",
+    "envelope_sha256",
+    "base_version",
+    "target_version",
+    "installer_sha256",
+    "marker_path",
+)
+
+
+def _validated_interlock(
+    interlock: dict | None, exe: Path
+) -> dict[str, str] | None:
+    """Validate the automatic-full-installer interlock facts, or refuse.
+
+    Only the automatic fallback supplies this; a manual call passes ``None`` and
+    keeps the exact previous helper. Every field becomes a PowerShell literal, so
+    incomplete, outside-the-state-root or mismatched values fail closed here.
+    """
+
+    if interlock is None:
+        return None
+    if not isinstance(interlock, dict):
+        raise UpdateError("The automatic install interlock is malformed.")
+    values = {key: str(interlock.get(key) or "").strip() for key in _INTERLOCK_KEYS}
+    if not all(values.values()):
+        raise UpdateError("The automatic install interlock is incomplete.")
+    for key in ("envelope_sha256", "installer_sha256"):
+        values[key] = values[key].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", values[key]):
+            raise UpdateError("The automatic install interlock digest is malformed.")
+    for key in ("base_version", "target_version"):
+        if not re.fullmatch(r"\d+(?:\.\d+){1,3}", values[key]):
+            raise UpdateError("The automatic install interlock version is malformed.")
+    try:
+        transaction = Path(values["transaction_root"]).resolve()
+        install_root = Path(values["install_root"]).resolve()
+        for key in ("lock_path", "journal_path", "envelope_path", "marker_path"):
+            if not _path_within(Path(values[key]), transaction):
+                raise UpdateError(
+                    "The automatic install interlock path is outside the "
+                    "update state root."
+                )
+        if install_root != exe.parent.resolve():
+            raise UpdateError(
+                "The automatic install interlock does not belong to this install."
+            )
+    except OSError as exc:
+        raise UpdateError("The automatic install interlock paths are unusable.") from exc
+    values["transaction_root"] = str(transaction)
+    values["install_root"] = str(install_root)
+    return values
+
+
 def launch_installer(
     installer: Path | str,
     *,
@@ -3016,6 +3337,7 @@ def launch_installer(
     release: ReleaseInfo | None = None,
     automatic: bool = False,
     progress: bool = False,
+    interlock: dict[str, str] | None = None,
 ) -> Path:
     """Install after this process exits, then optionally relaunch.
 
@@ -3036,6 +3358,19 @@ def launch_installer(
     a refusal is explained in a native dialog. It is ignored for ``automatic``
     installs and for installers older than 0.9.11, which stay silent exactly as
     before; CLI and scripted callers never pass it.
+
+    ``interlock`` is supplied only by the automatic signed full fallback. The
+    helper then takes the same exclusive byte lock on the update transaction
+    file that staging/activation use (``update_activate.transaction_lock``),
+    revalidates the journal, installed base version and authenticated envelope
+    digest under that lock, writes a durable non-expiring automatic-Setup marker
+    immediately before ``Start-Process``, runs Setup, and deletes the marker only
+    after a confirmed exact-Setup exit before relaunching the app. If the lock is
+    held or any fact changed, Setup is not started and a durable
+    ``interlocked``/``interlock-failed`` result is written. If the helper or
+    Setup outcome is uncertain, the marker remains and compact writes, recovery
+    and the normal shortcut fail closed until support reconciles it. Manual
+    callers never pass ``interlock``, so their handoff is unchanged.
 
     A failed handoff reopens the app only when the install is known to have
     stopped before writing (helper-side verification/launch failures, Setup
@@ -3075,7 +3410,15 @@ def launch_installer(
             )
     elif automatic:
         raise UpdateError("An automatic install needs its release metadata.")
+    if interlock is not None and trusted_digest.lower() != str(
+        (interlock or {}).get("installer_sha256") or ""
+    ).lower():
+        raise UpdateError(
+            "The verified installer does not match the signed update that was "
+            "approved."
+        )
     exe = installed_exe()
+    interlock_values = _validated_interlock(interlock, exe)
     # A source/pip CLI has no app to relaunch; the installer adds a Start Menu
     # shortcut instead of opening python.exe with no arguments.
     if relaunch and not getattr(sys, "frozen", False):
@@ -3108,7 +3451,8 @@ def launch_installer(
     _update_log(
         f"install requested: {installer_path} relaunch={relaunch} "
         f"wait_pid={wait_pid} automatic={automatic} attempt={attempt} "
-        f"progress={progress} launcher_exit_split={supports_attended}"
+        f"progress={progress} launcher_exit_split={supports_attended} "
+        f"interlock={bool(interlock_values)}"
     )
 
     lines = _helper_script(
@@ -3124,6 +3468,7 @@ def launch_installer(
         expected_sha256=trusted_digest,
         progress=progress,
         split_launcher_exit=supports_attended,
+        interlock=interlock_values,
     )
 
     try:
@@ -3185,8 +3530,18 @@ def launch_installer(
 
 
 def _spawn_helper(command: list[str]) -> None:
-    """Start the detached PowerShell helper (patched out in tests)."""
+    """Start the detached PowerShell helper (patched out in tests).
 
+    The helper (and Setup, which inherits it) runs from the system temp root,
+    never from the install root: a process whose working directory is the payload
+    folder can keep Setup from replacing or moving that folder. The directory is
+    deliberately not one the helper later deletes, so cleanup still succeeds.
+    """
+
+    try:
+        workdir = str(Path(tempfile.gettempdir()).resolve())
+    except (OSError, ValueError):
+        workdir = None
     shell_started = False
     if os.name == "nt":
         try:
@@ -3198,7 +3553,7 @@ def _spawn_helper(command: list[str]) -> None:
                 "open",
                 command[0],
                 parameters,
-                None,
+                workdir,
                 0,  # SW_HIDE
             )
             _update_log(f"ShellExecute result={result} powershell={command[0]}")
@@ -3220,6 +3575,7 @@ def _spawn_helper(command: list[str]) -> None:
             command,
             creationflags=creationflags,
             close_fds=True,
+            cwd=workdir,
         )
         _update_log(f"Popen helper pid={process.pid}")
     except OSError as exc:

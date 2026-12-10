@@ -20,16 +20,32 @@ running.
 Apply outcomes are plain JSON written by the runner under
 ``<transaction_root>/outcomes/apply-<version>.json``. ``read_apply_outcomes`` is
 the read-only contract the desktop may use to report what actually happened.
+
+A new launcher can additionally echo the app's per-attempt id plus the digest of
+the signed envelope it authenticated, and state what the live install looks like
+afterwards. When that outcome proves a specific consented attempt left the signed
+base install intact, the desktop may run the ordinary signed *full* installer
+once. ``record_fallback_attempt``, ``fallback_decision``,
+``prove_authenticated_base_parity`` and ``consume_fallback_attempt`` are the
+app-side half of that contract; the parity proof reuses the existing signed
+envelope/base-manifest verifiers, and every unproven, unresolved, stale or busy
+case keeps the existing manual fallback.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
+import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import update
 from .update_manifest import ManifestError
@@ -37,6 +53,49 @@ from .update_manifest import ManifestError
 OUTCOME_SCHEMA = 1
 OUTCOME_KIND = "compact-apply-outcome"
 OUTCOME_DIR = "outcomes"
+
+# --------------------------------------------------------------------------- #
+# Automatic signed full-installer fallback
+# --------------------------------------------------------------------------- #
+# A compact "Restart and install" may leave the old install provably intact
+# (``unchanged`` or ``rolled_back``). Only for that exact attempt, and only with
+# the user's fresh consent for that exact release, may the app automatically run
+# the ordinary signed full installer once. Everything below is the app-owned half
+# of that contract; the launcher owns the authenticated outcome half.
+FALLBACK_DIR = "fallback"
+FALLBACK_SCHEMA = 1
+FALLBACK_KIND = "compact-fallback-consent"
+FALLBACK_CONSENT = "restart-and-install"
+# Consent is bound to one click. It must be recent enough that a relaunch still
+# describes the same intent, and the outcome must have been written in the small
+# window after that click. These bounds are not used to decide whether Setup is
+# still writing: that is proven by the transaction lock and the outcome itself.
+FALLBACK_CONSENT_MAX_AGE = 24 * 60 * 60
+FALLBACK_OUTCOME_MAX_DELAY = 6 * 60 * 60
+FALLBACK_CLOCK_SKEW = 5 * 60
+FALLBACK_RECORD_RETENTION = 30 * 24 * 60 * 60
+
+# The launcher's machine-readable install states. Only a state that proves the
+# signed base tree is still live may feed an automatic full install.
+INSTALL_STATE_INSTALLED = "installed"
+INSTALL_STATE_UNCHANGED = "unchanged"
+INSTALL_STATE_ROLLED_BACK = "rolled_back"
+INSTALL_STATE_UNRESOLVED = "unresolved"
+KNOWN_SAFE_INSTALL_STATES = frozenset(
+    {INSTALL_STATE_UNCHANGED, INSTALL_STATE_ROLLED_BACK}
+)
+
+# Capabilities the launcher must advertise before the app hands it an attempt id.
+# A launcher that does not advertise them is left alone (no flags, manual path),
+# which is what keeps this change compatible with the 0.9.11 launcher.
+LAUNCHER_FALLBACK_CAPABILITIES = frozenset({"attempt-id", "progress"})
+
+_ATTEMPT_ID_RE = re.compile(
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
+)
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+_VERSION_RE = re.compile(r"\d+(?:\.\d+){1,3}\Z")
+_TAG_RE = re.compile(r"v?[0-9][0-9A-Za-z._+-]*\Z")
 
 
 class CompactOfferError(RuntimeError):
@@ -207,6 +266,734 @@ def _default_transaction_root() -> Path:
 
 
 # --------------------------------------------------------------------------- #
+# Launcher capability negotiation
+# --------------------------------------------------------------------------- #
+def _parse_launcher_capabilities(raw: bytes | str) -> frozenset[str]:
+    """Read the capability document a new launcher prints on request.
+
+    Unknown runs, empty output, malformed JSON and an unexpected schema all mean
+    "no capabilities": the caller then keeps the old, flag-less handoff rather
+    than guessing at an interface the launcher never promised.
+    """
+
+    if isinstance(raw, bytes):
+        try:
+            text = raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return frozenset()
+    else:
+        text = str(raw or "").lstrip("\ufeff")
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        return frozenset()
+    if not isinstance(payload, dict) or payload.get("schema") != 1:
+        return frozenset()
+    names: set[str] = set()
+    declared = payload.get("capabilities")
+    if isinstance(declared, list):
+        for item in declared:
+            if isinstance(item, str) and item.strip():
+                names.add(item.strip().lower().replace("_", "-"))
+    for key, value in payload.items():
+        if not isinstance(key, str) or value is not True:
+            continue
+        names.add(key.strip().lower().replace("_", "-"))
+    return frozenset(names)
+
+
+def launcher_capabilities(
+    install_root: Path | None = None,
+    *,
+    runner: Path | str | None = None,
+    timeout: float = 6.0,
+) -> frozenset[str]:
+    """Ask the provisioned launcher which optional apply flags it understands.
+
+    New launchers answer a side-effect-free ``capabilities`` command with a small
+    JSON document. An older launcher rejects the unknown command before it does
+    anything, so the app falls back to the exact 0.9.11 handoff: no flags, no
+    attempt correlation, and therefore only the existing manual full-installer
+    offer. The process runs hidden with its working directory outside the install
+    root, so probing can never hold the payload folder open.
+    """
+
+    if runner is None:
+        root = (
+            Path(install_root)
+            if install_root is not None
+            else update._local_install_root()
+        )
+        if root is None:
+            return frozenset()
+        provisioned = _provisioned_runner(root)
+        if provisioned is None:
+            return frozenset()
+        exe = provisioned["runner"]
+        config = provisioned["config"]
+    else:
+        exe = Path(runner)
+        config = exe.parent / "launcher.json"
+    try:
+        if not exe.is_file() or not config.is_file():
+            return frozenset()
+        completed = subprocess.run(
+            [str(exe), "--config", str(config), "--json", "capabilities"],
+            cwd=str(exe.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=max(1.0, float(timeout)),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return frozenset()
+    if completed.returncode != 0:
+        return frozenset()
+    return _parse_launcher_capabilities(completed.stdout)
+
+
+# --------------------------------------------------------------------------- #
+# Per-attempt consent for an automatic full-installer fallback
+# --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class FallbackDecision:
+    """Whether the automatic signed fallback may run, and why not."""
+
+    automatic: bool
+    reason: str
+
+
+def new_attempt_id() -> str:
+    """A fresh correlation id for exactly one compact handoff."""
+
+    return str(uuid.uuid4())
+
+
+def _fallback_root(transaction_root: Path | str | None = None) -> Path:
+    root = (
+        Path(transaction_root)
+        if transaction_root is not None
+        else _default_transaction_root()
+    )
+    return root / FALLBACK_DIR
+
+
+def _normalised_digest(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    return text if _DIGEST_RE.fullmatch(text) else ""
+
+
+def _tag_matches_version(tag: str, version: str) -> bool:
+    cleaned = tag[1:] if tag.lower().startswith("v") else tag
+    return cleaned == version
+
+
+def _safe_timestamp(value: Any) -> float:
+    try:
+        stamp = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return stamp if stamp > 0 else 0.0
+
+
+def _same_path(left: Any, right: Any) -> bool:
+    if not left or not right:
+        return False
+    try:
+        return os.path.normcase(os.path.abspath(str(left))) == os.path.normcase(
+            os.path.abspath(str(right))
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def record_fallback_attempt(
+    *,
+    attempt_id: str,
+    version: str,
+    base_version: str,
+    tag: str,
+    envelope_digest: str,
+    install_root: Path | str,
+    transaction_root: Path | str | None = None,
+    now: float | None = None,
+) -> Path | None:
+    """Persist exactly one consented compact attempt before the handoff.
+
+    This is the app's side of the correlation: a random id, the exact target and
+    base versions, the release tag and the digest of the signed envelope the app
+    staged, plus the roots it was proved against. It is written atomically and is
+    never overwritten. A failure returns ``None`` so the caller can still do the
+    ordinary install, just without arming an automatic fallback.
+    """
+
+    attempt_id = str(attempt_id or "").strip().lower()
+    version = str(version or "").strip()
+    base_version = str(base_version or "").strip()
+    tag = str(tag or "").strip()
+    digest = _normalised_digest(envelope_digest)
+    if not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+        return None
+    if not _VERSION_RE.fullmatch(version) or not _VERSION_RE.fullmatch(base_version):
+        return None
+    if not _TAG_RE.fullmatch(tag) or not _tag_matches_version(tag, version):
+        return None
+    if not digest:
+        return None
+    root = Path(transaction_root) if transaction_root is not None else None
+    install = str(install_root or "").strip()
+    transaction = str(root if root is not None else "")
+    if not install or not transaction:
+        return None
+    stamp = _safe_timestamp(now if now is not None else time.time())
+    if stamp <= 0:
+        return None
+    folder = _fallback_root(transaction)
+    target = folder / f"attempt-{attempt_id}.json"
+    payload = {
+        "schema": FALLBACK_SCHEMA,
+        "kind": FALLBACK_KIND,
+        "consent": FALLBACK_CONSENT,
+        "attempt_id": attempt_id,
+        "version": version,
+        "base_version": base_version,
+        "tag": tag,
+        "envelope_digest": digest,
+        "install_root": install,
+        "transaction_root": transaction,
+        "created_at": stamp,
+    }
+    temp = target.with_name(target.name + ".part")
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            return None
+        temp.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(temp, target)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return None
+    _prune_fallback_attempts(folder, stamp)
+    return target
+
+
+def _prune_fallback_attempts(folder: Path, now: float) -> None:
+    """Best-effort cleanup of updater-owned records only."""
+
+    for pattern in ("attempt-*.json", "attempt-*.json.used", "attempt-*.json.part"):
+        try:
+            candidates = list(folder.glob(pattern))
+        except OSError:
+            continue
+        for path in candidates:
+            try:
+                if now - path.stat().st_mtime > FALLBACK_RECORD_RETENTION:
+                    path.unlink(missing_ok=True)
+            except OSError:
+                continue
+
+
+def _valid_attempt(value: Any) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    if value.get("schema") != FALLBACK_SCHEMA or value.get("kind") != FALLBACK_KIND:
+        return None
+    if str(value.get("consent") or "") != FALLBACK_CONSENT:
+        return None
+    return _decision_record(value)
+
+
+def _decision_record(value: Any) -> dict | None:
+    """Normalise the fields a fallback decision needs, or ``None``.
+
+    Deliberately does not require the file wrapper keys, so a record read from
+    disk and the already-normalised summary it produced both work.
+    """
+
+    if not isinstance(value, dict):
+        return None
+    attempt_id = str(value.get("attempt_id") or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+        return None
+    version = str(value.get("version") or "").strip()
+    base_version = str(value.get("base_version") or "").strip()
+    tag = str(value.get("tag") or "").strip()
+    digest = _normalised_digest(value.get("envelope_digest"))
+    created_at = _safe_timestamp(value.get("created_at"))
+    install_root = str(value.get("install_root") or "").strip()
+    transaction_root = str(value.get("transaction_root") or "").strip()
+    if not (
+        _VERSION_RE.fullmatch(version)
+        and _VERSION_RE.fullmatch(base_version)
+        and _TAG_RE.fullmatch(tag)
+        and _tag_matches_version(tag, version)
+        and digest
+        and created_at > 0
+        and install_root
+        and transaction_root
+    ):
+        return None
+    return {
+        "attempt_id": attempt_id,
+        "version": version,
+        "base_version": base_version,
+        "tag": tag,
+        "envelope_digest": digest,
+        "created_at": created_at,
+        "install_root": install_root,
+        "transaction_root": transaction_root,
+        "record_path": str(value.get("record_path") or ""),
+    }
+
+
+def read_fallback_attempts(
+    transaction_root: Path | str | None = None,
+) -> list[dict]:
+    """Return unconsumed consent records, newest first. Never writes anything."""
+
+    folder = _fallback_root(transaction_root)
+    if not folder.is_dir():
+        return []
+    results: list[dict] = []
+    for path in folder.glob("attempt-*.json"):
+        try:
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        attempt = _valid_attempt(value)
+        if attempt is None:
+            continue
+        attempt["record_path"] = str(path)
+        results.append(attempt)
+    results.sort(key=lambda item: float(item.get("created_at") or 0.0), reverse=True)
+    return results
+
+
+def latest_fallback_attempt(
+    transaction_root: Path | str | None = None,
+) -> dict | None:
+    """The newest unconsumed consent record, or ``None``."""
+
+    attempts = read_fallback_attempts(transaction_root)
+    return attempts[0] if attempts else None
+
+
+def find_fallback_attempt(
+    attempt_id: str,
+    transaction_root: Path | str | None = None,
+) -> dict | None:
+    """The unconsumed record for one exact attempt id, or ``None``.
+
+    An outcome must be correlated with *its own* consent record, never with
+    whichever record happens to be newest.
+    """
+
+    cleaned = str(attempt_id or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(cleaned):
+        return None
+    path = _fallback_root(transaction_root) / f"attempt-{cleaned}.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    attempt = _valid_attempt(value)
+    if attempt is None or attempt["attempt_id"] != cleaned:
+        return None
+    attempt["record_path"] = str(path)
+    return attempt
+
+
+def consume_fallback_attempt(
+    attempt: dict | None,
+    transaction_root: Path | str | None = None,
+) -> bool:
+    """Atomically claim one consent record. Exactly one caller can win.
+
+    The rename is the whole synchronisation: a second process (or a second launch
+    of this one) either finds the file already gone or loses the rename, and then
+    must not start Setup.
+    """
+
+    if not isinstance(attempt, dict):
+        return False
+    attempt_id = str(attempt.get("attempt_id") or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+        return False
+    folder = _fallback_root(transaction_root)
+    target = folder / f"attempt-{attempt_id}.json"
+    used = folder / f"attempt-{attempt_id}.json.used"
+    try:
+        os.replace(target, used)
+    except OSError:
+        return False
+    return True
+
+
+def fallback_attempt_pending(
+    attempt: dict | None,
+    transaction_root: Path | str | None = None,
+) -> bool:
+    """True when this consent record is still unclaimed on disk."""
+
+    if not isinstance(attempt, dict):
+        return False
+    attempt_id = str(attempt.get("attempt_id") or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(attempt_id):
+        return False
+    target = _fallback_root(transaction_root) / f"attempt-{attempt_id}.json"
+    try:
+        return target.is_file()
+    except OSError:
+        return False
+
+
+def discard_fallback_attempt(
+    attempt_id: str,
+    transaction_root: Path | str | None = None,
+) -> None:
+    """Remove an unspent record after its handoff never started."""
+
+    cleaned = str(attempt_id or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(cleaned):
+        return
+    folder = _fallback_root(transaction_root)
+    for path in (
+        folder / f"attempt-{cleaned}.json",
+        folder / f"attempt-{cleaned}.json.part",
+        folder / f"attempt-{cleaned}.json.used",
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def outcome_correlation(value: dict) -> dict | None:
+    """Extract the launcher's authenticated correlation fields, or ``None``.
+
+    ``None`` means this outcome cannot drive an automatic fallback: it is either
+    from an older launcher that never wrote the fields, or internally incomplete.
+    The caller keeps its existing manual behaviour in both cases.
+    """
+
+    if not isinstance(value, dict):
+        return None
+    attempt_id = str(value.get("attempt_id") or "").strip().lower()
+    digest = _normalised_digest(
+        value.get("envelope_digest")
+        or value.get("envelope_sha256")
+        or value.get("authenticated_envelope_digest")
+    )
+    state = str(value.get("install_state") or "").strip().lower()
+    if not _ATTEMPT_ID_RE.fullmatch(attempt_id) or not digest:
+        return None
+    if state not in {
+        INSTALL_STATE_INSTALLED,
+        INSTALL_STATE_UNCHANGED,
+        INSTALL_STATE_ROLLED_BACK,
+        INSTALL_STATE_UNRESOLVED,
+    }:
+        return None
+    version = str(value.get("version") or "").strip()
+    base_version = str(value.get("base_version") or "").strip()
+    status = str(value.get("status") or "").strip().lower()
+    applied = value.get("applied")
+    recorded_at = _safe_timestamp(value.get("recorded_at"))
+    if not (
+        _VERSION_RE.fullmatch(version)
+        and (not base_version or _VERSION_RE.fullmatch(base_version))
+        and isinstance(applied, bool)
+        and applied == (status == "applied")
+        and recorded_at > 0
+    ):
+        return None
+    return {
+        "attempt_id": attempt_id,
+        "envelope_digest": digest,
+        "install_state": state,
+        "version": version,
+        "base_version": base_version,
+        "status": status,
+        "applied": applied,
+        "recorded_at": recorded_at,
+        "transaction_root": str(value.get("transaction_root") or ""),
+        "install_root": str(value.get("install_dir") or ""),
+    }
+
+
+def fallback_decision(
+    attempt: dict | None,
+    correlation: dict | None,
+    *,
+    now: float,
+    installed_version: str | None,
+    install_root: Path | str | None,
+) -> FallbackDecision:
+    """Decide whether one consent record and one outcome may run Setup once.
+
+    Pure and total: every unsafe or uncertain combination returns ``False`` with
+    a short machine reason. ``busy`` is deliberately absent — the caller checks
+    the transaction lock separately, because a busy transaction is retryable
+    while the reasons here are terminal for this consent.
+    """
+
+    if not isinstance(attempt, dict):
+        return FallbackDecision(False, "no-consent")
+    record = _decision_record(attempt)
+    if record is None:
+        return FallbackDecision(False, "invalid-consent")
+    if not isinstance(correlation, dict):
+        return FallbackDecision(False, "no-authenticated-outcome")
+    if correlation.get("version") != record["version"]:
+        return FallbackDecision(False, "version-mismatch")
+    # A failure outcome may omit base_version (the launcher only echoes it when
+    # it has a plan). The envelope digest already binds the exact signed base the
+    # app staged; the installed-state proof below re-proves it locally.
+    recorded_base = str(correlation.get("base_version") or "")
+    if recorded_base and recorded_base != record["base_version"]:
+        return FallbackDecision(False, "base-version-mismatch")
+    if correlation.get("envelope_digest") != record["envelope_digest"]:
+        return FallbackDecision(False, "envelope-mismatch")
+    if correlation.get("attempt_id") != record["attempt_id"]:
+        return FallbackDecision(False, "attempt-mismatch")
+    if not _same_path(
+        correlation.get("transaction_root"), record["transaction_root"]
+    ):
+        return FallbackDecision(False, "transaction-mismatch")
+    if correlation.get("status") not in {"failed", "refused"}:
+        return FallbackDecision(False, "not-a-failure")
+    if correlation.get("applied") is not False:
+        return FallbackDecision(False, "not-a-failure")
+    if correlation.get("install_state") not in KNOWN_SAFE_INSTALL_STATES:
+        return FallbackDecision(False, "install-not-known-safe")
+    if not installed_version:
+        return FallbackDecision(False, "no-installed-state")
+    if installed_version != record["base_version"]:
+        return FallbackDecision(False, "installed-state-mismatch")
+    if not _same_path(install_root, record["install_root"]):
+        return FallbackDecision(False, "install-root-mismatch")
+    created_at = record["created_at"]
+    stamp = _safe_timestamp(now)
+    if stamp <= 0 or created_at - stamp > FALLBACK_CLOCK_SKEW:
+        return FallbackDecision(False, "consent-time-invalid")
+    if stamp - created_at > FALLBACK_CONSENT_MAX_AGE:
+        return FallbackDecision(False, "stale-consent")
+    recorded_at = _safe_timestamp(correlation.get("recorded_at"))
+    if recorded_at < created_at - FALLBACK_CLOCK_SKEW:
+        return FallbackDecision(False, "outcome-before-consent")
+    if recorded_at > created_at + FALLBACK_OUTCOME_MAX_DELAY:
+        return FallbackDecision(False, "stale-outcome")
+    return FallbackDecision(True, "known-safe")
+
+
+@dataclass(frozen=True)
+class BaseParityProof:
+    """The authenticated signed base a fallback may run Setup over.
+
+    Produced only by :func:`prove_authenticated_base_parity`, using the existing
+    signed envelope/base-manifest verifiers from ``update_recovery``. The strings
+    are the exact facts the full-installer helper must revalidate under its lock.
+    """
+
+    envelope_path: str
+    envelope_sha256: str
+    base_version: str
+    target_version: str
+    install_root: str
+    transaction_root: str
+    verified_files: int
+    installer_name: str = ""
+    installer_sha256: str = ""
+    lock_path: str = ""
+    journal_path: str = ""
+    marker_path: str = ""
+
+    def as_interlock(self) -> dict[str, str]:
+        """The plain fields the helper script re-checks before Setup runs."""
+
+        return {
+            "transaction_root": self.transaction_root,
+            "install_root": self.install_root,
+            "lock_path": self.lock_path,
+            "journal_path": self.journal_path,
+            "envelope_path": self.envelope_path,
+            "envelope_sha256": self.envelope_sha256,
+            "base_version": self.base_version,
+            "target_version": self.target_version,
+            "installer_sha256": self.installer_sha256,
+            "marker_path": self.marker_path,
+        }
+
+
+def prove_authenticated_base_parity(
+    attempt: dict | None,
+    correlation: dict | None,
+    *,
+    installer_name: str = "",
+) -> tuple[BaseParityProof | None, str]:
+    """Prove the live install is exactly the authenticated signed base.
+
+    Reuses the existing trust chain rather than re-implementing any crypto:
+
+    * ``update_recovery.select_signed_authority`` verifies the Ed25519-signed
+      checksums and the signed envelope against the pinned release key, and
+      selects the base manifest by the digest the envelope records;
+    * ``update_recovery.verify_backup_matches_manifest`` re-hashes the complete
+      live install tree against that signed base manifest;
+    * ``update.installed_release_proof`` re-proves the running registered build;
+    * the authenticated ``SHA256SUMS-<target>.txt`` names the full installer
+      digest, which binds a later API-resolved tag to this exact signed release.
+
+    This hashes the install tree and must run off the Qt UI thread. Returns
+    ``(proof, "")`` or ``(None, reason)``; every failure is a refusal.
+    """
+
+    record = _decision_record(attempt)
+    if record is None:
+        return None, "invalid-consent"
+    if not isinstance(correlation, dict):
+        return None, "no-authenticated-outcome"
+    if (
+        correlation.get("attempt_id") != record["attempt_id"]
+        or correlation.get("envelope_digest") != record["envelope_digest"]
+        or correlation.get("version") != record["version"]
+    ):
+        return None, "identity-mismatch"
+    root = Path(record["install_root"])
+    transaction = Path(record["transaction_root"])
+    try:
+        from . import update_recovery
+
+        authority = update_recovery.select_signed_authority(
+            transaction, update.UPDATE_PUBLIC_KEYS
+        )
+    except Exception:  # noqa: BLE001 - missing/invalid signatures are a refusal
+        return None, "signed-chain-unavailable"
+    try:
+        envelope_sha256 = update.sha256_file(authority.envelope_path).lower()
+    except Exception:  # noqa: BLE001 - unreadable envelope is a refusal
+        return None, "envelope-unreadable"
+    if envelope_sha256 != record["envelope_digest"]:
+        return None, "envelope-mismatch"
+    if (
+        str(authority.version) != record["version"]
+        or str(authority.base_version) != record["base_version"]
+    ):
+        return None, "release-identity-mismatch"
+    if str(authority.target_manifest.get("version")) != record["version"]:
+        return None, "target-manifest-mismatch"
+    try:
+        live = update.installed_release_proof()
+    except Exception:  # noqa: BLE001 - no local proof means no automatic install
+        live = None
+    if live is None or live[1] != record["base_version"] or not _same_path(
+        live[0], root
+    ):
+        return None, "installed-state-changed"
+    if update._local_version_file_ok(root) != record["base_version"]:
+        return None, "installed-version-changed"
+    try:
+        verified_files = update_recovery.verify_backup_matches_manifest(
+            root, authority.base_manifest, allow_extra=True
+        )
+    except Exception:  # noqa: BLE001 - any mismatch means "not the signed base"
+        return None, "base-parity-mismatch"
+
+    installer_sha256 = ""
+    validated_name = ""
+    if installer_name:
+        try:
+            validated_name = update._safe_installer_name(
+                installer_name, record["version"]
+            )
+            name_version = update._installer_name_version(validated_name)
+            if name_version is None or update.parse_version(
+                name_version
+            ) != update.parse_version(record["version"]):
+                return None, "installer-version-mismatch"
+            checksums_text = authority.checksums_path.read_bytes().decode("utf-8")
+            listing = update.parse_checksums(checksums_text)
+        except (OSError, UnicodeDecodeError, update.UpdateError):
+            return None, "signed-sums-unreadable"
+        candidate = listing.get(validated_name.lower(), "")
+        if not _DIGEST_RE.fullmatch(candidate or ""):
+            return None, "installer-not-in-signed-sums"
+        installer_sha256 = candidate
+
+    try:
+        from . import update_activate
+
+        lock_path = str(update_activate.transaction_lock_path(transaction))
+        journal_path = str(update_activate.journal_path(transaction))
+        marker_path = str(update_activate.setup_interlock_path(transaction))
+    except Exception:  # noqa: BLE001 - without an interlock path there is no handoff
+        return None, "interlock-paths-unavailable"
+
+    return (
+        BaseParityProof(
+            envelope_path=str(authority.envelope_path),
+            envelope_sha256=envelope_sha256,
+            base_version=record["base_version"],
+            target_version=record["version"],
+            install_root=str(root),
+            transaction_root=str(transaction),
+            verified_files=int(verified_files),
+            installer_name=validated_name,
+            installer_sha256=installer_sha256,
+            lock_path=lock_path,
+            journal_path=journal_path,
+            marker_path=marker_path,
+        ),
+        "",
+    )
+
+
+def transaction_settled(
+    transaction_root: Path | str | None = None,
+) -> tuple[bool, str]:
+    """Prove no launcher transaction is still in flight before an auto launch.
+
+    Elapsed time is never used for this. A durable automatic-Setup marker, a
+    journal that still needs recovery, an unavailable lock, or an actual lock
+    holder all mean "not settled"; only a marker-free, acquirable lock over a
+    journal-free root does. The full-installer helper also takes this same byte
+    lock for the whole Setup run, so a transaction cannot start between this
+    check and the install.
+    """
+
+    from . import update_activate
+
+    root = (
+        Path(transaction_root)
+        if transaction_root is not None
+        else _default_transaction_root()
+    )
+    try:
+        if update_activate.setup_interlock_present(root):
+            return False, "setup-interrupted"
+    except Exception:  # noqa: BLE001 - uncertainty is never settled
+        return False, "setup-interrupted"
+    try:
+        if update_activate.recovery_needed(root):
+            return False, "recovery-pending"
+    except Exception:  # noqa: BLE001 - unreadable journal is uncertainty
+        return False, "recovery-unreadable"
+    try:
+        with update_activate.transaction_lock(root):
+            return True, ""
+    except update_activate.SetupInterlockBlocked:
+        return False, "setup-interrupted"
+    except update_activate.TransactionBusy:
+        return False, "busy"
+    except Exception:  # noqa: BLE001 - lock unavailable is uncertainty
+        return False, "lock-unavailable"
+
+
+# --------------------------------------------------------------------------- #
 # Offer
 # --------------------------------------------------------------------------- #
 def build_offer(
@@ -238,6 +1025,13 @@ def build_offer(
         if transaction_root is not None
         else _default_transaction_root()
     )
+    try:
+        from . import update_activate
+
+        if update_activate.setup_interlock_present(transaction):
+            return None
+    except Exception:  # noqa: BLE001 - uncertainty never offers a compact update
+        return None
     provisioned = _provisioned_runner(root)
     if provisioned is None:
         return None
@@ -332,6 +1126,8 @@ def stage_for_runner(
             return _stage_for_runner(
                 release, archive, transaction_root, install_root=install_root
             )
+    except update_activate.SetupInterlockBlocked as exc:
+        raise CompactOfferError(str(exc)) from exc
     except update_activate.TransactionBusy as exc:
         raise CompactOfferError(
             "another update transaction is active; refusing to stage"
@@ -364,6 +1160,13 @@ def _stage_for_runner(
     if root is None:
         raise CompactOfferError("this build has no installed root")
     transaction_root = Path(transaction_root)
+    from . import update_activate
+
+    if update_activate.setup_interlock_present(transaction_root):
+        raise CompactOfferError(
+            "an automatic Setup was interrupted; compact updates are paused "
+            "until support reconciles the install"
+        )
 
     provisioned = _provisioned_runner(root)
     if provisioned is None:
@@ -498,6 +1301,12 @@ def _stage_for_runner(
         "base_version": base_version,
         "base_manifest_name": base_name,
         "envelope_name": envelope_name,
+        "envelope_digest": (
+            hashlib.sha256(plan.signed_envelope_bytes).hexdigest()
+            if plan.signed_envelope_bytes
+            else ""
+        ),
+        "base_manifest_digest": hashlib.sha256(plan.signed_manifest_bytes).hexdigest(),
         "install_root": str(root),
         "transaction_root": str(transaction_root),
     }
@@ -640,6 +1449,20 @@ def describe_blockers(release: update.ReleaseInfo | None) -> dict:
     install_root = update._local_install_root()
     if install_root is None:
         return {"available": False, "reason": "not_installed"}
+    try:
+        from . import update_activate
+
+        if update_activate.setup_interlock_present(_default_transaction_root()):
+            return {
+                "available": False,
+                "reason": "setup_interrupted",
+                "detail": (
+                    "an automatic Setup was interrupted; compact updates stay "
+                    "paused until support reconciles the install"
+                ),
+            }
+    except Exception:  # noqa: BLE001 - uncertainty is not availability
+        return {"available": False, "reason": "setup_interrupted"}
     provisioned = _provisioned_runner(install_root)
     if provisioned is None:
         return {

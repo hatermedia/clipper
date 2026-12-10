@@ -1,0 +1,490 @@
+"""Tests for the stable-launcher update card (src/clipper/updater_ui.py).
+
+These cover the parts that decide what the card *says* and where it puts it:
+phase copy, measured-versus-unmeasured bars, terminal copy, DPI layout, the
+console-hide guard, the PNG evidence writer, and the no-display fallback. They
+never create a window, so they run anywhere; the real card is reviewed from the
+capture artifacts on a Windows host.
+"""
+
+from __future__ import annotations
+
+import os
+import struct
+import zlib
+
+import pytest
+
+from clipper import updater_ui as ui
+
+requires_windows = pytest.mark.skipif(
+    os.name != "nt", reason="native window types are Windows-only"
+)
+
+
+# --------------------------------------------------------------------------- #
+# Copy
+# --------------------------------------------------------------------------- #
+def test_every_reported_phase_has_copy() -> None:
+    for phase in (
+        "preparing",
+        "waiting-for-clipper",
+        "rechecking-update",
+        "checking-install",
+        "starting-install",
+        "verify-base",
+        "verify-staged",
+        "swap",
+        "verify-live",
+        "install",
+        "verifying-install",
+        "starting-clipper",
+    ):
+        assert ui.phase_label(phase), phase
+
+
+def test_install_phase_names_the_target_version() -> None:
+    assert ui.phase_label("swap", "0.9.13") == "Installing Clipper 0.9.13"
+    assert ui.phase_label("starting-install", "0.9.13") == "Installing Clipper 0.9.13"
+    # Phases that are not "installing" never invent a version.
+    assert "0.9.13" not in ui.phase_label("verify-staged", "0.9.13")
+
+
+def test_unknown_phase_falls_back_to_the_neutral_phase() -> None:
+    assert ui.phase_label("not-a-phase") == ui.PHASE_COPY["preparing"]
+
+
+def test_terminal_text_distinguishes_safe_from_unresolved() -> None:
+    success = ui.ViewState(outcome=ui.OUTCOME_SUCCESS)
+    assert ui.headline_text(success) == "Clipper is up to date"
+    assert "Starting Clipper" in ui.status_text(success)
+
+    unchanged = ui.ViewState(outcome=ui.OUTCOME_UNCHANGED)
+    assert ui.headline_text(unchanged) == "Couldn't install the update"
+    status = ui.status_text(unchanged)
+    assert "Nothing was changed." in status
+    assert ui.KEEP_WORKING_HINT in status
+
+    # A completed rollback is a restore, not a no-op: it must never borrow the
+    # "Nothing was changed" wording.
+    rolled_back = ui.ViewState(outcome=ui.OUTCOME_ROLLED_BACK)
+    assert ui.headline_text(rolled_back) == ui.RESTORED
+    rolled_status = ui.status_text(rolled_back)
+    assert "Nothing was changed" not in rolled_status
+    assert ui.RESTORED not in rolled_status  # already said in the headline
+    assert ui.KEEP_WORKING_HINT in rolled_status
+
+    relaunching = ui.ViewState(outcome=ui.OUTCOME_ROLLED_BACK, relaunching=True)
+    assert "opening again" in ui.status_text(relaunching)
+    assert "Nothing was changed" not in ui.status_text(relaunching)
+
+    unresolved = ui.ViewState(outcome=ui.OUTCOME_UNRESOLVED)
+    assert ui.headline_text(unresolved) == "The update needs repair"
+    unresolved_status = ui.status_text(unresolved)
+    # Never claims anything was unchanged when the tree is unknown.
+    assert "Nothing was changed" not in unresolved_status
+    # No in-card reopen action exists in this state, so the copy names the real
+    # route instead of implying a button.
+    assert "Windows Start menu" in unresolved_status
+    assert "try repair" in unresolved_status
+
+
+def test_busy_status_is_actionable_and_never_invents_progress() -> None:
+    unmeasured = ui.ViewState(phase_id="verify-staged")
+    assert ui.status_text(unmeasured) == ui.BUSY_HINT
+    assert "%" not in ui.status_text(unmeasured)
+
+    measured = ui.ViewState(phase_id="install", done=42, total=100)
+    status = ui.status_text(measured)
+    assert status.startswith("42% of this step.")
+    # Measured progress still tells the user not to interfere.
+    assert ui.BUSY_HINT in status
+
+
+def test_reason_text_is_plain_and_never_mentions_a_path() -> None:
+    class Boom(RuntimeError):
+        pass
+
+    locked = Boom("The install folder could not be moved aside; nothing was changed.")
+    locked.winerror = 32
+    assert "install folder" in ui.detail_for(locked)
+    assert "C:" not in ui.detail_for(locked)
+
+    running = Boom("Clipper did not exit; refusing to replace the install")
+    assert "still running" in ui.detail_for(running)
+
+    busy = Boom("another update transaction is active; refusing to apply")
+    assert "already running" in ui.detail_for(busy)
+
+    unresolved = Boom("the staged tree does not match the signed manifest")
+    assert ui.detail_for(unresolved) == "The update could not be verified."
+
+
+# --------------------------------------------------------------------------- #
+# Bar honesty
+# --------------------------------------------------------------------------- #
+def test_bar_is_determinate_only_when_bytes_are_measured() -> None:
+    assert ui.bar_mode(0) == "indeterminate"
+    assert ui.bar_mode(1024) == "determinate"
+    assert ui.percent_text(0, 0) == ""
+    assert ui.percent_text(42, 100) == "42%"
+    assert ui.percent_text(200, 100) == "100%"
+    assert ui.bar_fraction(0, 0) == 0.0
+    assert ui.bar_fraction(-5, 100) == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Layout
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+def test_working_layout_stays_inside_the_card(scale: float) -> None:
+    state = ui.ViewState(phase_id="install", version="0.9.13", done=42, total=100)
+    frame = ui.layout(state, scale)
+    width, height = ui.card_size(scale)
+    assert (frame.width, frame.height) == (width, height)
+    assert frame.buttons == ()
+    for rect in (frame.mark, frame.wordmark, frame.version, frame.headline,
+                 frame.bar, frame.status):
+        assert 0 <= rect.x and rect.right <= frame.width, (scale, rect)
+        assert 0 <= rect.y and rect.bottom <= frame.height, (scale, rect)
+    # The phase owns the full text width, so long copy is never squeezed.
+    assert frame.headline.right == frame.width - frame.pad
+    assert frame.status.y > frame.bar.bottom
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_terminal_layout_keeps_buttons_inside_and_ordered(scale: float) -> None:
+    state = ui.ViewState(
+        outcome=ui.OUTCOME_UNCHANGED,
+        buttons=("Open Clipper", "Close"),
+    )
+    frame = ui.layout(state, scale)
+    assert [label for _rect, label, _ident in frame.buttons] == [
+        "Open Clipper",
+        "Close",
+    ]
+    primary, secondary = frame.buttons[0][0], frame.buttons[1][0]
+    # Primary is the right-most action and every button clears the bottom edge.
+    assert primary.right <= frame.width - frame.pad
+    assert primary.x > secondary.x
+    assert secondary.right <= primary.x
+    for rect, _label, _ident in frame.buttons:
+        assert rect.bottom <= frame.height
+        assert rect.y >= frame.status.bottom
+
+
+def test_single_action_is_not_styled_as_the_accent_primary() -> None:
+    one = ui.layout(ui.ViewState(outcome=ui.OUTCOME_UNRESOLVED, buttons=("Close",)))
+    assert ui._is_primary(ui.ID_PRIMARY, one) is False
+    two = ui.layout(
+        ui.ViewState(outcome=ui.OUTCOME_UNCHANGED, buttons=("Open Clipper", "Close"))
+    )
+    assert ui._is_primary(ui.ID_PRIMARY, two) is True
+    assert ui._is_primary(ui.ID_SECONDARY, two) is False
+
+
+def test_layout_emits_the_real_child_control_ids() -> None:
+    """A separate index here would not match the created BUTTON ids."""
+
+    frame = ui.layout(
+        ui.ViewState(outcome=ui.OUTCOME_UNCHANGED, buttons=("Open Clipper", "Close"))
+    )
+    assert [ident for _rect, _label, ident in frame.buttons] == [
+        ui.ID_PRIMARY,
+        ui.ID_SECONDARY,
+    ]
+    single = ui.layout(ui.ViewState(outcome=ui.OUTCOME_UNRESOLVED, buttons=("Close",)))
+    assert [ident for _rect, _label, ident in single.buttons] == [ui.ID_PRIMARY]
+
+
+@requires_windows
+def test_sync_buttons_shows_the_controls_layout_named(monkeypatch) -> None:
+    """Regression: layout ids and the real control ids must be the same values."""
+
+    window = object.__new__(ui.CardWindow)
+    window.hwnd = 1
+    window.scale = 1.0
+    window.view = ui.ViewState(
+        outcome=ui.OUTCOME_UNCHANGED, buttons=("Open Clipper", "Close")
+    )
+    window._buttons = {ui.ID_PRIMARY: 1011, ui.ID_SECONDARY: 1012}
+    texts: list[tuple[int, str]] = []
+    positions: list[tuple] = []
+    hidden: list[int] = []
+    monkeypatch.setattr(
+        ui.user32, "SetWindowTextW", lambda handle, text: texts.append((handle, text)) or 1
+    )
+    monkeypatch.setattr(
+        ui.user32, "SetWindowPos", lambda *args: positions.append(args) or 1
+    )
+    monkeypatch.setattr(
+        ui.user32, "ShowWindow", lambda handle, cmd: hidden.append(handle) or 1
+    )
+    monkeypatch.setattr(ui.user32, "SetFocus", lambda handle: 0)
+
+    window._sync_buttons()
+
+    assert dict(texts) == {1011: "Open Clipper", 1012: "Close"}
+    assert {args[0] for args in positions} == {1011, 1012}
+    # Nothing is hidden: both actions are really on screen.
+    assert hidden == []
+
+
+def test_terminal_layout_has_no_bar_but_keeps_the_status_line() -> None:
+    state = ui.ViewState(outcome=ui.OUTCOME_UNRESOLVED, done=40, total=100)
+    frame = ui.layout(state)
+    # The painter draws the bar only while busy; the status line sits below it.
+    assert not state.busy
+    assert frame.status.y > frame.bar.bottom
+    assert frame.status.bottom <= frame.height
+
+
+# --------------------------------------------------------------------------- #
+# Long copy at the supported scales
+# --------------------------------------------------------------------------- #
+# Conservative width estimate for the shipped Inter sizes: 0.58 em for the
+# 15 px phase line, 0.52 em for the 12 px status line. A string that fits by
+# this estimate fits in the real render at the same scale.
+def _estimate(text: str, px: float, scale: float) -> float:
+    return len(text) * px * 0.58 * scale
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_every_shipped_phase_fits_the_headline(scale: float) -> None:
+    frame = ui.layout(ui.ViewState(phase_id="install"), scale)
+    for phase_id in ui.PHASE_COPY:
+        label = ui.phase_label(phase_id, "0.9.13")
+        assert _estimate(label, 15, scale) <= frame.headline.w, (scale, label)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_terminal_status_fits_the_reserved_band(scale: float) -> None:
+    cases = [
+        ui.ViewState(outcome=ui.OUTCOME_SUCCESS),
+        ui.ViewState(
+            outcome=ui.OUTCOME_UNCHANGED,
+            detail="Windows was still using the install folder.",
+            buttons=("Open Clipper", "Close"),
+        ),
+        ui.ViewState(
+            outcome=ui.OUTCOME_UNCHANGED,
+            detail="Clipper was still running.",
+            relaunching=True,
+        ),
+        ui.ViewState(
+            outcome=ui.OUTCOME_ROLLED_BACK,
+            detail="The update stopped before it changed anything.",
+            buttons=("Open Clipper", "Close"),
+        ),
+        ui.ViewState(
+            outcome=ui.OUTCOME_ROLLED_BACK,
+            detail="Clipper was still running.",
+            relaunching=True,
+        ),
+        ui.ViewState(
+            outcome=ui.OUTCOME_UNRESOLVED,
+            detail="The installed files no longer match the last verified release.",
+            buttons=("Close",),
+        ),
+        ui.ViewState(phase_id="install", done=42, total=100),
+    ]
+    for state in cases:
+        frame = ui.layout(state, scale)
+        text = ui.status_text(state)
+        line_height = 16 * scale
+        per_line = frame.status.w / (12 * 0.52 * scale)
+        lines = max(1, -(-len(text) // int(per_line)))
+        # The worst unresolved copy uses all three reserved lines; nothing
+        # shipped may need a fourth.
+        assert lines <= 3, (scale, text, lines)
+        assert lines * line_height <= frame.status.h + 1, (scale, text, lines)
+
+
+# --------------------------------------------------------------------------- #
+# Console guard
+# --------------------------------------------------------------------------- #
+def test_console_is_hidden_only_when_exclusively_owned() -> None:
+    assert ui._console_is_ours(1, True) is True
+    assert ui._console_is_ours(2, True) is False
+    assert ui._console_is_ours(0, False) is False
+    assert ui._console_is_ours(1, False) is False
+
+
+# --------------------------------------------------------------------------- #
+# Evidence writer
+# --------------------------------------------------------------------------- #
+def test_png_writer_encodes_the_exact_pixels(tmp_path) -> None:
+    rgba = bytes([
+        255, 0, 0, 255,
+        0, 255, 0, 255,
+        0, 0, 255, 255,
+        255, 255, 255, 0,
+    ])
+    path = tmp_path / "card.png"
+    ui._write_png(path, 2, 2, rgba)
+    data = path.read_bytes()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    width, height = struct.unpack(">II", data[16:24])
+    assert (width, height) == (2, 2)
+    start = data.index(b"IDAT") + 4
+    length = struct.unpack(">I", data[start - 8 : start - 4])[0]
+    raw = zlib.decompress(data[start : start + length])
+    assert raw == b"\x00" + rgba[:8] + b"\x00" + rgba[8:]
+
+
+def test_corner_mask_rounds_only_the_corners() -> None:
+    mask = ui._corner_mask(20, 20, 4)
+    assert mask[0] == 0                      # top-left corner
+    assert mask[19] == 0                     # top-right corner
+    assert mask[10 * 20 + 10] == 255         # centre
+    assert mask[10 * 20 + 0] == 255          # mid-left edge
+
+
+# --------------------------------------------------------------------------- #
+# Session fallback
+# --------------------------------------------------------------------------- #
+def test_session_runs_headless_when_no_window_can_be_created(monkeypatch) -> None:
+    seen: list = []
+
+    def work(progress):
+        seen.append(progress)
+        return {"applied": True}
+
+    monkeypatch.setattr(ui.CardWindow, "create", lambda self: False)
+    result = ui.run_apply_session(work, version="9.9.9")
+    assert result == {"applied": True}
+    # No progress object is handed out when there is no card to report to.
+    assert seen == [None]
+
+
+# --------------------------------------------------------------------------- #
+# Accessibility contract: native static names + change announcements
+# --------------------------------------------------------------------------- #
+def _fake_window(monkeypatch):
+    """A CardWindow-like object with no HWND whose names and events are recorded."""
+
+    window = object.__new__(ui.CardWindow)
+    written: list[tuple[int, str]] = []
+    events: list[tuple] = []
+    # No window and no native objects: the sync path only needs handles and the
+    # two calls it makes into user32.
+    window.hwnd = 1
+    window._statics = {ui.ID_PHASE: 11, ui.ID_STATUS: 12}
+    window._text = {}
+    window._announced = ()
+    monkeypatch.setattr(
+        ui.user32, "SetWindowTextW", lambda handle, text: written.append((handle, text)) or 1
+    )
+    monkeypatch.setattr(ui.user32, "NotifyWinEvent", lambda *args: events.append(args))
+    return window, written, events
+
+
+@requires_windows
+def test_phase_and_status_are_native_static_names(monkeypatch) -> None:
+    window, written, events = _fake_window(monkeypatch)
+    window.view = ui.ViewState(
+        phase_id="swap", version="0.9.13", done=42, total=100
+    )
+    window._sync_text()
+
+    # Exactly the two native controls carry the visible text a screen reader needs.
+    assert written == [
+        (11, "Installing Clipper 0.9.13"),
+        (12, ui.status_text(window.view)),
+    ]
+    # The measured percentage is part of the announced status, not a painted extra.
+    assert written[1][1].startswith("42% of this step.")
+    names = [args for args in events if args[0] == ui.EVENT_OBJECT_NAMECHANGE]
+    assert len(names) == 2
+    assert any(args[0] == ui.EVENT_OBJECT_LIVEREGIONCHANGED for args in events)
+
+
+@requires_windows
+def test_terminal_status_is_announced_with_its_reason(monkeypatch) -> None:
+    window, written, events = _fake_window(monkeypatch)
+    window.view = ui.ViewState(
+        outcome=ui.OUTCOME_UNRESOLVED,
+        detail="The installed files no longer match the last verified release.",
+        buttons=("Close",),
+    )
+    window._sync_text()
+    assert written[0][1] == "The update needs repair"
+    assert "no longer match" in written[1][1]
+    assert ui.REPAIR_HINT in written[1][1]
+    assert any(args[0] == ui.EVENT_OBJECT_NAMECHANGE for args in events)
+
+
+@requires_windows
+def test_progress_announcements_are_quarter_stepped(monkeypatch) -> None:
+    window, _written, events = _fake_window(monkeypatch)
+    window._announced = window._announce_key()
+    for done in (1, 5, 24, 26, 49, 51, 99, 100):
+        window.view = ui.ViewState(phase_id="verify-staged", done=done, total=100)
+        window._sync_text()
+    live = [args for args in events if args[0] == ui.EVENT_OBJECT_LIVEREGIONCHANGED]
+    # One phase change plus the 25/50/75/100 quarter steps: eight percentage
+    # updates must not mean eight interruptions.
+    assert len(live) == 5
+
+
+# --------------------------------------------------------------------------- #
+# Contrast: the exact pairs the card paints (WCAG 2.x formula)
+# --------------------------------------------------------------------------- #
+def _channel(value: int) -> float:
+    channel = value / 255
+    return channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+
+
+def _luminance(color: int) -> float:
+    return (
+        0.2126 * _channel((color >> 16) & 0xFF)
+        + 0.7152 * _channel((color >> 8) & 0xFF)
+        + 0.0722 * _channel(color & 0xFF)
+    )
+
+
+def _contrast(a: int, b: int) -> float:
+    high, low = sorted((_luminance(a), _luminance(b)), reverse=True)
+    return (high + 0.05) / (low + 0.05)
+
+
+def test_primary_label_meets_4_5_on_every_filled_state() -> None:
+    for fill in (ui.C_ACCENT, ui.C_ACCENT_HOVER, ui.C_ACCENT_PRESSED):
+        assert _contrast(ui.C_ON_ACCENT, fill) >= 4.5, fill
+    # The shipped light text would not clear 4.5 on the accent; that is why the
+    # filled-button label token is dark.
+    assert _contrast(ui.C_TEXT, ui.C_ACCENT) < 4.5
+
+
+def test_secondary_label_meets_4_5_on_every_fill() -> None:
+    for fill in (ui.C_SURFACE, ui.C_SURFACE_HOVER, ui.C_INSET):
+        assert _contrast(ui.C_TEXT, fill) >= 4.5, fill
+
+
+def test_focus_ring_meets_3_against_its_own_background() -> None:
+    for fill in (ui.C_ACCENT, ui.C_ACCENT_HOVER, ui.C_ACCENT_PRESSED):
+        assert _contrast(ui.C_FOCUS_ON_ACCENT, fill) >= 3, fill
+    for fill in (ui.C_SURFACE, ui.C_SURFACE_HOVER, ui.C_INSET):
+        assert _contrast(ui.C_FOCUS_ON_SURFACE, fill) >= 3, fill
+
+
+def test_secondary_boundary_meets_3_against_fill_and_card() -> None:
+    for background in (ui.C_SURFACE, ui.C_SURFACE_HOVER, ui.C_INSET, ui.C_APP):
+        assert _contrast(ui.C_CONTROL_BORDER, background) >= 3, background
+    # The divider token used before was below 3 as a control boundary.
+    assert _contrast(ui.C_LINE, ui.C_SURFACE) < 3
+
+
+def test_draw_button_paints_the_pairs_these_tests_measure() -> None:
+    import inspect
+
+    source = inspect.getsource(ui._draw_button)
+    for token in (
+        "C_ON_ACCENT",
+        "C_ACCENT_HOVER",
+        "C_ACCENT_PRESSED",
+        "C_CONTROL_BORDER",
+        "C_FOCUS_ON_ACCENT",
+        "C_FOCUS_ON_SURFACE",
+    ):
+        assert token in source, token

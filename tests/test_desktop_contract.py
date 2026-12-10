@@ -1673,6 +1673,105 @@ def test_compact_install_without_a_staged_tree_never_starts_the_runner(monkeypat
     assert any(item[0] == "compact_failed" for item in calls)
 
 
+def test_compact_install_negotiates_flags_and_spawns_outside_the_install(
+    monkeypatch,
+) -> None:
+    """A new launcher gets the attempt id and progress flag, hidden, safe cwd.
+
+    The working directory must be the launcher folder, never the install root the
+    runner has to rename while this process exits.
+    """
+
+    from types import SimpleNamespace
+
+    import clipper.desktop as desktop
+
+    fake, calls, state, _spawned = _compact_fake(monkeypatch)
+    fake._compact_staged = {
+        "version": "9.9.9",
+        "complete": True,
+        "verified_files": 3,
+        "envelope_digest": "a" * 64,
+        "launcher_capabilities": ["attempt_id", "progress"],
+    }
+    fixed = "12345678-1234-4234-8234-123456789abc"
+    spawned: list[tuple] = []
+    recorded: list[dict] = []
+
+    class _Subprocess:
+        CREATE_NO_WINDOW = 0x08000000
+
+        @staticmethod
+        def Popen(command, **kwargs):
+            spawned.append((list(command), dict(kwargs)))
+            return SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(desktop, "subprocess", _Subprocess)
+    monkeypatch.setattr(desktop.compact_offer, "new_attempt_id", lambda: fixed)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "record_fallback_attempt",
+        lambda **kwargs: recorded.append(kwargs) or Path("C:/ClipperData/fallback/x.json"),
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "discard_fallback_attempt", lambda *a, **k: None
+    )
+
+    MainWindow._install_compact(fake, _release())
+
+    assert len(spawned) == 1
+    command, kwargs = spawned[0]
+    assert recorded and recorded[0]["attempt_id"] == fixed
+    assert recorded[0]["envelope_digest"] == "a" * 64
+    assert command[command.index("--attempt-id") + 1] == fixed
+    assert "--progress" in command
+    assert Path(kwargs["cwd"]) == Path("C:/Programs/ClipperLauncher")
+    assert kwargs["creationflags"] == 0x08000000
+
+
+def test_compact_install_without_capabilities_keeps_the_old_handoff(
+    monkeypatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import clipper.desktop as desktop
+
+    fake, calls, state, _spawned = _compact_fake(monkeypatch)
+    fake._compact_staged = {
+        "version": "9.9.9",
+        "complete": True,
+        "verified_files": 3,
+        "envelope_digest": "a" * 64,
+    }
+    spawned: list[tuple] = []
+
+    class _Subprocess:
+        CREATE_NO_WINDOW = 0x08000000
+
+        @staticmethod
+        def Popen(command, **kwargs):
+            spawned.append((list(command), dict(kwargs)))
+            return SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(desktop, "subprocess", _Subprocess)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "record_fallback_attempt",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError("no attempt may be recorded for an old launcher")
+        ),
+    )
+
+    MainWindow._install_compact(fake, _release())
+
+    command, kwargs = spawned[0]
+    assert "--attempt-id" not in command
+    assert "--progress" not in command
+    assert "--relaunch" in command
+    assert Path(kwargs["cwd"]) == Path("C:/Programs/ClipperLauncher")
+    assert kwargs["creationflags"] == 0x08000000
+
+
 def test_pending_verify_worker_never_launches_after_shutdown(monkeypatch) -> None:
     fake, calls, state, tokens = _fake_window(monkeypatch, installed=True)
     calls.clear()

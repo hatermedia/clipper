@@ -82,15 +82,27 @@ if (-not (Test-Path $Entry)) {
 }
 
 $Args = @(
+    # Console subsystem is deliberate: ``route``/``apply --json`` are documented
+    # external contracts (JSON on stdout, exit codes), and a windowed build would
+    # lose stdout entirely. The console is hidden at runtime by updater_ui when
+    # this process is its sole owner, so a shortcut launch shows no console while
+    # a real terminal keeps its output.
     "--noconfirm", "--clean", "--onedir", "--console",
     "--name", "ClipperLauncher",
+    "--icon", (Join-Path $Root "packaging\icon.ico"),
     "--distpath", $Dist,
     "--workpath", $Work,
     "--specpath", $Work,
     "--paths", (Join-Path $Root "src"),
+    # Inter is bundled so the update card keeps the Clipper type identity without
+    # depending on anything inside the install payload it may be repairing.
+    "--add-data", ((Join-Path $Root "src\clipper\assets\fonts\Inter-Regular.ttf") + ";clipper/assets/fonts"),
+    "--add-data", ((Join-Path $Root "src\clipper\assets\fonts\Inter-Bold.ttf") + ";clipper/assets/fonts"),
     "--hidden-import", "clipper.update_recovery",
     "--hidden-import", "clipper.update_manifest",
     "--hidden-import", "clipper.update",
+    "--hidden-import", "clipper.update_activate",
+    "--hidden-import", "clipper.updater_ui",
     "--hidden-import", "clipper.signing",
     "--exclude-module", "PySide6",
     "--exclude-module", "numpy",

@@ -6,10 +6,11 @@ non-goals. Where this file and the code disagree, the code is the current state
 and this file is the target; every target below names its evidence.
 
 Scope is the native Windows desktop app: `src/clipper/desktop.py`, its
-`assets/` fonts and PNGs, and this file plus `PRODUCT.md`. The CLI, the local
-web UI, the installer, and `packaging/` are out of scope and keep their current
+`assets/` fonts and PNGs, this file plus `PRODUCT.md`, and the updater card the
+stable launcher renders (`src/clipper/updater_ui.py`). The CLI, the local web UI,
+the installer, and `packaging/` are out of scope and keep their current
 contracts. Updater **user-interface** copy and states are in scope because they
-render inside this window. Updater **implementation** (verification, download,
+render on these surfaces. Updater **implementation** (verification, download,
 launch, state machine in `update.py`) is out of scope.
 
 ## 1. Identity
@@ -484,3 +485,117 @@ Update this file in the same change that alters a color role, a size token, the
 type scale, or a named interaction. Keep it short: a role table, a scale, and
 rules that can be checked. Long prose here is a bug, because a stale design doc
 is worse than none.
+
+## 13. Updater card (stable launcher)
+
+The card in `src/clipper/updater_ui.py` is the one visible surface while an
+update is applied. It lives in the stable launcher because that process outlives
+the install-directory swap, so it may not import Qt or anything from the payload
+it is repairing: it is Win32 + GDI through `ctypes`, and this section is its
+authority.
+
+**Identity.** Same rules as the main window: near-black card, the product icon,
+`CLIPPER` in Inter Bold with wide tracking, the target version in 10 to 11 px
+muted text, the blue accent `#2f9bff` for the only measured progress and for the
+primary action. No new palette, no illustration, no gradient, no glass, no hero.
+Inter is bundled into the launcher for this card and falls back to Segoe UI.
+
+**Filled-button colours.** The accent is light, so the label on it is dark
+`#1a1a1a` (the card token), not the app's light text: `#f2f2f2` on `#2f9bff` is
+only 2.59:1. Measured pairs: base 6.01:1, hover `#2e8fe6` 5.13:1, pressed
+`#4fa9ff` 7.00:1. Pressing lightens rather than darkens for exactly this reason.
+The secondary button keeps `#f2f2f2` on `#202020` (14.55:1) and uses the shipped
+`control_border` token `#757575` as its boundary, 3.54:1 against its fill and
+3.78:1 against the card; the old `#3a3a3a` divider was 1.43:1, i.e. invisible.
+Focus rings are `#1a1a1a` inside a filled button (6.01:1 against the accent,
+5.13 to 7.00 across its states) and `#2f9bff` inside a secondary button (5.63:1
+against the fill). Every state of these pairs is asserted in
+`tests/test_updater_ui.py`, and no other surface changes.
+
+**Metrics (DIP; all multiplied by the window DPI scale).**
+
+| Element | Value |
+| --- | --- |
+| Card | 384 x 192, corner radius 14, 1 px `#3a3a3a` border |
+| Padding | 20 |
+| Mark | 26 square, at 20, 22 |
+| Wordmark | 12 / 700, tracking +2, at mark right + 10 |
+| Version | 11 / 400 `#9aa0a8`, right-aligned |
+| Phase | 15 / 600 `#f2f2f2`, top 56, full width |
+| Percentage | 12 / 400 `#c6c6cb`, on the status line, only when measured |
+| Bar | full width minus padding, 6 tall, radius 3, track `#171717` |
+| Status / reason | 12 / 400 `#c6c6cb`, up to three wrapped lines |
+| Buttons | 30 tall; primary 118, secondary 84; radius 6 |
+
+**States.**
+
+1. Working, measured: phase label, determinate bar, and a status line that
+   starts with the measured percentage followed by the same "you don't need to
+   do anything" hint.
+2. Working, unmeasured: phase label, indeterminate travelling block, and the
+   hint alone. No number is invented.
+3. Success: `Clipper is up to date` / `Starting Clipper...`, closes itself.
+4. Safe failure, proven `unchanged`: `Couldn't install the update`, the reason in
+   plain words, `Nothing was changed.`, and the next action. The actions are
+   `Open Clipper` and `Close`. If the launcher already reopened Clipper, the
+   status says so and the card closes itself.
+5. Safe failure, verified `rolled_back`: the headline is `Your previous version
+   was restored` — a completed restore is never described as "nothing changed" —
+   followed by the reason and `Open Clipper to keep working.`.
+6. Unresolved: `The update needs repair` in the danger colour, why the install
+   cannot be verified in plain words, and `Open Clipper from the Windows Start
+   menu to try repair.` This state offers no reopen button and no automatic
+   retry, because the tree is not known to be sound, so the copy names the real
+   route (the installed shortcut runs the authenticated repair) instead of
+   implying an in-card action.
+
+**Honesty and interaction rules.**
+
+- A percentage and a determinate bar appear only when the pipeline reported a
+  byte total for that phase. Never estimate, never animate a fake percentage.
+- A failure never shows a progress bar, and the phase text is not rewritten to
+  look like work that is still happening.
+- Every busy and every failure state names the next action: do nothing and leave
+  the card alone while it works, open Clipper when it is safe, or open Clipper to
+  repair. The card never ends on a bare status.
+- The phase line owns the full text width so long copy fits at 100 and 150
+  percent; the status line may wrap to two lines and is sized for that.
+- Closing is ignored while the swap is in progress: the transaction is not
+  cancellable, and killing the process mid-swap is worse than no cancel button.
+  `Esc` and the window close button work once a terminal state is shown.
+- Keyboard: `Tab` moves between the owner-draw buttons, `Enter` activates the
+  primary action, focus is drawn as a 2 px inner ring. Buttons are real `BUTTON`
+  children so the platform provides focus, pressed, and hover states.
+- The window is a 384 DIP card centred on the primary work area, per-monitor v2
+  DPI aware, with a rounded window region on Windows 11 and a square card on
+  Windows 10. It appears in the taskbar so it can be found, and `route` shows no
+  card at all.
+
+**Accessibility.** The phase and status lines are real native `STATIC` child
+controls, not drawn text: Windows accessibility (MSAA/UIA) exposes them as
+`StaticText` names, so Narrator and screen readers read the current phase, the
+measured percentage and the terminal reason. They are themed through
+`WM_CTLCOLORSTATIC` with the card colours and use the same Inter fonts and
+rectangles as the painted capture path. On every visible change the card fires
+`EVENT_OBJECT_NAMECHANGE` for both names plus `EVENT_OBJECT_LIVEREGIONCHANGED`,
+and it throttles announcements while a measured phase is running to phase changes
+and quarter steps so progress does not interrupt the user. The window title stays
+`Clipper update`; the card never traps focus and the statics are not in the tab
+order.
+
+**Console note.** The launcher is a console-subsystem process, so Windows creates
+its console before any launcher code runs; hiding it at startup can therefore
+still show a brief flash on a shortcut launch. The guaranteed-silent path is the
+one the app uses: it starts the launcher with `CREATE_NO_WINDOW`, so an update
+handoff never creates a console at all.
+
+**Evidence.** This is a new surface, so there is no before capture. Captures at
+100 and 150 percent are produced from the code itself with
+`python -m clipper.updater_ui --capture <dir> --scales 1.0,1.5`, which renders
+each state through the same `layout`/`paint` path used on screen and writes PNGs
+with the real corner mask. 200 percent is exploratory, matching the main window
+rule. Required review: the six state captures at both scales, a focus capture,
+contrast values for every foreground/background pair, and a live UI Automation
+read of the two static names (the accessibility contract above), judged by an
+independent DeepSeek reviewer on those images. Text-only or reconstructed
+evidence is not a pass.

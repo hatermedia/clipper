@@ -485,6 +485,96 @@ def test_helper_script_records_durable_outcome_and_keeps_cache(
     assert "attempt = 2" in script.replace("    ", " ")
 
 
+def test_helper_script_interlock_is_opt_in_and_locks_across_setup(
+    tmp_path: Path,
+) -> None:
+    installer = tmp_path / "cache" / "9.9.9" / "ClipperSetup-9.9.9.exe"
+    exe = tmp_path / "install" / "Clipper.exe"
+    txn = tmp_path / "state"
+    manual = "\n".join(
+        update._helper_script(
+            installer,
+            exe,
+            tmp_path / "update.log",
+            relaunch=True,
+            wait_pid=0,
+        )
+    )
+    # Manual callers keep the exact previous handoff: the lock code is present
+    # but disabled and never called.
+    assert "$interlockWanted = $false" in manual
+    assert "Acquire-UpdateInterlock" in manual
+    assert "Fail-Update 'interlocked'" in manual
+
+    auto = "\n".join(
+        update._helper_script(
+            installer,
+            exe,
+            tmp_path / "update.log",
+            relaunch=True,
+            wait_pid=0,
+            interlock={
+                "transaction_root": str(txn),
+                "install_root": str(tmp_path / "install"),
+                "lock_path": str(txn / "transaction.lock"),
+                "journal_path": str(txn / "activation.json"),
+                "envelope_path": str(txn / "ClipperPayload-9.9.9.json"),
+                "envelope_sha256": "b" * 64,
+                "base_version": "9.9.8",
+                "target_version": "9.9.9",
+                "installer_sha256": "c" * 64,
+                "marker_path": str(txn / "setup-interlock.json"),
+            },
+        )
+    )
+    assert "$interlockWanted = $true" in auto
+    assert "$script:interlockStream.Lock(0, 1)" in auto
+    assert "Test-InterlockIdentity" in auto
+    assert "Fail-Update 'interlock-failed'" in auto
+    # Durable marker ordering: written just before Start-Process, cleared only
+    # after the exact Setup process exits, before the lock is released.
+    marker_write = auto.index("if (-not (Write-SetupMarker))")
+    start = auto.index("Start-Process -FilePath $installer")
+    marker_clear = auto.rindex("if ($interlockWanted) { Clear-SetupMarker }")
+    release = auto.rindex("Release-UpdateInterlock")
+    relaunch = auto.rindex("Start-ClipperIfWanted")
+    assert marker_write < start < marker_clear < release < relaunch
+    assert "$markerPath = '" in auto
+
+
+def test_interlock_validation_refuses_missing_or_mismatched_facts(
+    tmp_path: Path,
+) -> None:
+    install = tmp_path / "install"
+    txn = tmp_path / "state"
+    good = {
+        "transaction_root": str(txn),
+        "install_root": str(install),
+        "lock_path": str(txn / "transaction.lock"),
+        "journal_path": str(txn / "activation.json"),
+        "envelope_path": str(txn / "ClipperPayload-9.9.9.json"),
+        "envelope_sha256": "b" * 64,
+        "base_version": "9.9.8",
+        "target_version": "9.9.9",
+        "installer_sha256": "c" * 64,
+        "marker_path": str(txn / "setup-interlock.json"),
+    }
+    assert update._validated_interlock(None, install / "Clipper.exe") is None
+    assert update._validated_interlock(good, install / "Clipper.exe") is not None
+
+    for key, value in (
+        ("installer_sha256", ""),
+        ("envelope_sha256", "not-a-digest"),
+        ("lock_path", str(tmp_path / "outside" / "transaction.lock")),
+        ("marker_path", str(tmp_path / "outside" / "setup-interlock.json")),
+        ("install_root", str(tmp_path / "other-install")),
+    ):
+        bad = dict(good)
+        bad[key] = value
+        with pytest.raises(update.UpdateError):
+            update._validated_interlock(bad, install / "Clipper.exe")
+
+
 def test_helper_script_is_utf8_bom_crlf_without_double_cr(tmp_path: Path) -> None:
     script = tmp_path / "install.ps1"
     update._write_helper_script(
@@ -839,6 +929,28 @@ def test_installed_build_requires_exact_registered_exe(
 
     monkeypatch.setattr(update, "_registered_install_exe", lambda: None)
     assert not update.is_installed_build()
+
+
+def test_installed_release_proof_reads_the_payload_build_info(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "Programs" / "Clipper"
+    root.mkdir(parents=True)
+    exe = root / "Clipper.exe"
+    exe.write_bytes(b"MZ")
+    (root / "BUILD_INFO.txt").write_text("Clipper 9.9.8\n", encoding="utf-8")
+    monkeypatch.setattr(update, "is_installed_build", lambda: True)
+    monkeypatch.setattr(update, "installed_exe", lambda: exe)
+
+    assert update.installed_release_proof() == (root, "9.9.8")
+
+    # Without the payload's own provenance there is no installed-state proof.
+    (root / "BUILD_INFO.txt").write_text("not a clipper build\n", encoding="utf-8")
+    assert update.installed_release_proof() is None
+
+    (root / "BUILD_INFO.txt").write_text("Clipper 9.9.8\n", encoding="utf-8")
+    (root / "Clipper.exe").unlink()
+    assert update.installed_release_proof() is None
 
 
 def test_cleanup_download_only_removes_update_temp_dir() -> None:
@@ -2090,6 +2202,10 @@ def test_install_failure_message_falls_back_without_a_resolved_folder(
     assert "changed after Clipper verified it" in update.install_failure_message(
         "integrity-failed"
     )
+    assert "could not be confirmed" in update.install_failure_message(
+        "installer-uncertain"
+    )
+    assert "could not record" in update.install_failure_message("marker-failed")
     assert "did not finish" in update.install_failure_message("aborted")
     assert "did not finish" in update.install_failure_message("no-result")
     assert "did not finish" in update.install_failure_message("")

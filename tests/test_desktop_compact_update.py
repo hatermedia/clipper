@@ -10,6 +10,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from clipper import compact_offer  # noqa: E402
 import clipper.desktop as desktop  # noqa: E402
 from clipper.desktop import (  # noqa: E402
+    AutomaticFallbackWorker,
     CompactDownloadWorker,
     MainWindow,
     UpdateCheckWorker,
@@ -116,6 +118,8 @@ def _window(monkeypatch, *, release=None, generation: int = 0):
         _compact_outcome_fallback_version="",
         _compact_outcome_message="",
         _compact_outcome_ack_value="",
+        _update_fallback_state="",
+        _fallback_attempt={},
         qsettings=_Settings(),
         queue_worker=None,
         pending_verify_worker=None,
@@ -157,6 +161,13 @@ def _window(monkeypatch, *, release=None, generation: int = 0):
         "_download_failed",
         "_download_progress",
         "_install_compact",
+        "_automatic_fallback_decision",
+        "_start_automatic_fallback",
+        "_fallback_resolved",
+        "_fallback_progress",
+        "_fallback_ready",
+        "_fallback_failed",
+        "_launch_fallback_installer",
     ):
         setattr(fake, name, getattr(MainWindow, name).__get__(fake))
     return fake, calls, state
@@ -237,13 +248,13 @@ def test_compact_status_shows_staging_and_ignores_a_superseded_release(
     fake, calls, state = _window(
         monkeypatch, release=_release("9.9.10"), generation=2
     )
-    MainWindow._compact_status(fake, "Preparing the smaller update…", 2, "9.9.10")
+    MainWindow._compact_status(fake, "Preparing the smaller updateâ€¦", 2, "9.9.10")
     assert "Preparing" in state["label"]
-    assert state["action"] == "Preparing…"
+    assert state["action"] == "Preparingâ€¦"
 
     state["label"] = ""
     state["action"] = ""
-    MainWindow._compact_status(fake, "Preparing the smaller update…", 2, "9.9.9")
+    MainWindow._compact_status(fake, "Preparing the smaller updateâ€¦", 2, "9.9.9")
     assert state["label"] == ""
     assert state["action"] == ""
 
@@ -844,6 +855,402 @@ def test_outcome_fallback_never_bypasses_the_signed_full_installer() -> None:
     assert "download_installer" in inspect.getsource(desktop.UpdateDownloadWorker.run)
     source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
     assert "QTimer.singleShot(600, self._surface_compact_outcome)" in source
+
+
+# --------------------------------------------------------------------------- #
+# Automatic signed full-installer fallback
+# --------------------------------------------------------------------------- #
+def _correlated_outcome(
+    version: str = "99.0.0",
+    *,
+    attempt_id: str = "12345678-1234-4234-8234-123456789abc",
+    install_state: str = "unchanged",
+    recorded_at: float | None = None,
+    **extra: object,
+) -> dict:
+    if recorded_at is None:
+        recorded_at = time.time()
+    value = _outcome(version, "failed", recorded_at=recorded_at, **extra)
+    value.update(
+        {
+            "attempt_id": attempt_id,
+            "envelope_digest": "a" * 64,
+            "install_state": install_state,
+            "base_version": desktop.__version__,
+            "transaction_root": "C:/ClipperData",
+            "install_dir": "C:/Programs/Clipper",
+        }
+    )
+    return value
+
+
+def _consent(version: str = "99.0.0", *, created_at: float | None = None) -> dict:
+    if created_at is None:
+        created_at = time.time()
+    return {
+        "attempt_id": "12345678-1234-4234-8234-123456789abc",
+        "version": version,
+        "base_version": desktop.__version__,
+        "tag": f"v{version}",
+        "envelope_digest": "a" * 64,
+        "created_at": created_at,
+        "install_root": "C:/Programs/Clipper",
+        "transaction_root": "C:/ClipperData",
+    }
+
+
+def _proof_ok(monkeypatch, *, busy: bool = False, settled: bool = True) -> None:
+    monkeypatch.setattr(desktop, "is_installed_build", lambda: True)
+    monkeypatch.setattr(
+        desktop, "installed_release_proof", lambda: (Path("C:/Programs/Clipper"), desktop.__version__)
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "transaction_settled",
+        lambda *args, **kwargs: (settled, "" if settled else "busy"),
+    )
+
+
+def test_known_safe_outcome_starts_the_consented_full_fallback(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    outcome = _correlated_outcome()
+    consent = _consent()
+    started: list[tuple] = []
+    consumed: list[dict] = []
+
+    _proof_ok(monkeypatch)
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "find_fallback_attempt", lambda *args, **kwargs: consent
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "consume_fallback_attempt",
+        lambda attempt, *args, **kwargs: consumed.append(attempt) or True,
+    )
+    fake._start_automatic_fallback = lambda attempt, result: started.append(
+        (attempt, result)
+    )
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert consumed == [consent]
+    assert started and started[0][0]["attempt_id"] == consent["attempt_id"]
+    assert fake._compact_outcome_fallback_version == ""
+    # The automatic attempt is acknowledged so a relaunch stays quiet.
+    assert fake._compact_outcome_ack() == (
+        f"99.0.0|{outcome['recorded_at']:.6f}|failed"
+    )
+
+
+def test_unresolved_outcome_spends_consent_and_keeps_manual_fallback(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch)
+    outcome = _correlated_outcome(install_state="unresolved")
+    consent = _consent()
+    consumed: list[dict] = []
+    started: list[tuple] = []
+
+    _proof_ok(monkeypatch)
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "find_fallback_attempt", lambda *args, **kwargs: consent
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "consume_fallback_attempt",
+        lambda attempt, *args, **kwargs: consumed.append(attempt) or True,
+    )
+    fake._start_automatic_fallback = lambda attempt, result: started.append(attempt)
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert started == []
+    assert consumed == [consent], "an unsafe outcome must never auto-retry later"
+    assert fake._compact_outcome_fallback_version == "99.0.0"
+    assert any(
+        item[0] == "status" and "could not be installed" in item[1] for item in calls
+    )
+
+
+def test_busy_transaction_keeps_fresh_consent_and_offers_the_manual_path(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch, release=_release("99.0.0"))
+    outcome = _correlated_outcome()
+    consent = _consent()
+    consumed: list[dict] = []
+    started: list[tuple] = []
+
+    _proof_ok(monkeypatch, settled=False)
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "find_fallback_attempt", lambda *args, **kwargs: consent
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "consume_fallback_attempt",
+        lambda attempt, *args, **kwargs: consumed.append(attempt) or True,
+    )
+    fake._start_automatic_fallback = lambda attempt, result: started.append(attempt)
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert started == []
+    assert consumed == [], "a busy transaction is retryable; do not spend consent"
+    assert fake._compact_outcome_fallback_version == "99.0.0"
+    assert any(item[0] == "show_bar" for item in calls)
+
+
+def test_setup_interrupted_marker_pauses_compact_with_clear_copy(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    outcome = _correlated_outcome()
+    consent = _consent()
+    consumed: list[dict] = []
+    started: list[tuple] = []
+
+    _proof_ok(monkeypatch)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "transaction_settled",
+        lambda *args, **kwargs: (False, "setup-interrupted"),
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "find_fallback_attempt", lambda *args, **kwargs: consent
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "consume_fallback_attempt",
+        lambda attempt, *args, **kwargs: consumed.append(attempt) or True,
+    )
+    fake._start_automatic_fallback = lambda attempt, result: started.append(attempt)
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert started == []
+    assert consumed == [consent]
+    assert "paused" in state["label"]
+    assert fake._compact_outcome_fallback_version == "99.0.0"
+    assert state["action"] == "View release"
+
+
+def test_consent_already_claimed_by_another_launch_stays_silent(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    outcome = _correlated_outcome()
+    consent = _consent()
+    started: list[tuple] = []
+
+    _proof_ok(monkeypatch)
+    monkeypatch.setattr(
+        desktop.compact_offer, "latest_apply_outcome", lambda *args, **kwargs: outcome
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "find_fallback_attempt", lambda *args, **kwargs: consent
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "consume_fallback_attempt",
+        lambda attempt, *args, **kwargs: False,
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "fallback_attempt_pending",
+        lambda attempt, *args, **kwargs: False,
+    )
+    fake._start_automatic_fallback = lambda attempt, result: started.append(attempt)
+
+    MainWindow._surface_compact_outcome(fake)
+
+    assert started == []
+    assert fake._compact_outcome_fallback_version == ""
+    assert not [item for item in calls if item[0] == "status"]
+
+
+def _base_proof(
+    consent: dict,
+    *,
+    installer_digest: str = "b" * 64,
+    envelope_digest: str = "a" * 64,
+):
+    return compact_offer.BaseParityProof(
+        envelope_path="C:/ClipperData/ClipperPayload-99.0.0.json",
+        envelope_sha256=envelope_digest,
+        base_version=consent["base_version"],
+        target_version=consent["version"],
+        install_root=consent["install_root"],
+        transaction_root=consent["transaction_root"],
+        verified_files=10,
+        installer_name="ClipperSetup-99.0.0.exe",
+        installer_sha256=installer_digest,
+        lock_path="C:/ClipperData/transaction.lock",
+        journal_path="C:/ClipperData/activation.json",
+        marker_path="C:/ClipperData/setup-interlock.json",
+    )
+
+
+def test_automatic_fallback_worker_refuses_a_replaced_release(monkeypatch) -> None:
+    wrong = _release("99.0.1")
+    ready: list[object] = []
+    failed: list[str] = []
+
+    monkeypatch.setattr(desktop, "fetch_release_by_tag", lambda tag: wrong)
+    worker = AutomaticFallbackWorker(
+        attempt=_consent(), correlation=_correlated_outcome(), generation=3
+    )
+    worker.ready.connect(ready.append)
+    worker.failed.connect(failed.append)
+    worker.run()
+
+    assert ready == []
+    assert failed and "no longer matches" in failed[0]
+
+
+def test_automatic_fallback_worker_emits_only_verified_installer(monkeypatch) -> None:
+    release = _release("99.0.0")
+    consent = _consent()
+    downloads: list[tuple] = []
+    ready: list[object] = []
+    proof = _base_proof(consent)
+
+    monkeypatch.setattr(desktop, "fetch_release_by_tag", lambda tag: release)
+    monkeypatch.setattr(
+        desktop,
+        "download_installer",
+        lambda candidate, **kwargs: downloads.append(candidate)
+        or Path("C:/cache/ClipperSetup-99.0.0.exe"),
+    )
+    monkeypatch.setattr(desktop, "verified_installer_digest", lambda path: "b" * 64)
+    monkeypatch.setattr(desktop, "save_pending_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "prove_authenticated_base_parity",
+        lambda *args, **kwargs: (proof, ""),
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "transaction_settled", lambda *args, **kwargs: (True, "")
+    )
+
+    worker = AutomaticFallbackWorker(
+        attempt=consent, correlation=_correlated_outcome(), generation=4
+    )
+    worker.ready.connect(ready.append)
+    worker.failed.connect(lambda message: (_ for _ in ()).throw(AssertionError(message)))
+    worker.run()
+
+    assert downloads == [release]
+    assert ready and ready[0]["digest"] == "b" * 64
+    assert ready[0]["installer"].endswith("ClipperSetup-99.0.0.exe")
+    assert ready[0]["proof"]["envelope_sha256"] == "a" * 64
+
+
+def test_automatic_fallback_worker_rebinds_to_authenticated_installer(
+    monkeypatch,
+) -> None:
+    release = _release("99.0.0")
+    consent = _consent()
+    proof = _base_proof(consent)
+    failed: list[str] = []
+
+    monkeypatch.setattr(desktop, "fetch_release_by_tag", lambda tag: release)
+    monkeypatch.setattr(
+        desktop,
+        "download_installer",
+        lambda candidate, **kwargs: Path("C:/cache/ClipperSetup-99.0.0.exe"),
+    )
+    monkeypatch.setattr(desktop, "verified_installer_digest", lambda path: "d" * 64)
+    monkeypatch.setattr(desktop, "save_pending_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        desktop.compact_offer,
+        "prove_authenticated_base_parity",
+        lambda *args, **kwargs: (proof, ""),
+    )
+    monkeypatch.setattr(
+        desktop.compact_offer, "transaction_settled", lambda *args, **kwargs: (True, "")
+    )
+
+    worker = AutomaticFallbackWorker(
+        attempt=consent, correlation=_correlated_outcome(), generation=5
+    )
+    worker.ready.connect(lambda payload: (_ for _ in ()).throw(AssertionError(payload)))
+    worker.failed.connect(failed.append)
+    worker.run()
+
+    assert failed and "did not match the signed release" in failed[0]
+
+
+def test_fallback_ready_passes_the_proven_interlock_to_setup(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    consent = _consent()
+    fake._fallback_attempt = consent
+    release = _release("99.0.0")
+    proof = _base_proof(consent)
+    launches: list[tuple] = []
+
+    monkeypatch.setattr(desktop, "save_pending_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        desktop,
+        "launch_installer",
+        lambda installer, **kwargs: launches.append((installer, kwargs)),
+    )
+
+    MainWindow._fallback_ready(
+        fake,
+        {
+            "release": release,
+            "installer": "C:/cache/ClipperSetup-99.0.0.exe",
+            "digest": "b" * 64,
+            "proof": proof.as_interlock(),
+            "generation": 0,
+        },
+        0,
+    )
+
+    assert launches and launches[0][1]["interlock"] == proof.as_interlock()
+    assert launches[0][1]["automatic"] is False
+    assert launches[0][1]["progress"] is True
+
+
+def test_fallback_ready_refuses_a_proof_for_another_consent(monkeypatch) -> None:
+    fake, calls, state = _window(monkeypatch)
+    consent = _consent()
+    fake._fallback_attempt = consent
+    release = _release("99.0.0")
+    proof = _base_proof(consent, envelope_digest="e" * 64)
+    launches: list[tuple] = []
+
+    monkeypatch.setattr(desktop, "save_pending_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        desktop,
+        "launch_installer",
+        lambda installer, **kwargs: launches.append((installer, kwargs)),
+    )
+    monkeypatch.setattr(desktop, "show_message", lambda *args, **kwargs: None)
+
+    MainWindow._fallback_ready(
+        fake,
+        {
+            "release": release,
+            "installer": "C:/cache/ClipperSetup-99.0.0.exe",
+            "digest": "b" * 64,
+            "proof": proof.as_interlock(),
+            "generation": 0,
+        },
+        0,
+    )
+
+    assert launches == []
+    assert fake._update_fallback_state == "failed"
+    assert "did not start" in state["label"]
 
 
 # --------------------------------------------------------------------------- #

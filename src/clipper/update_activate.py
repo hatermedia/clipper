@@ -45,6 +45,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from .update_manifest import (
     ManifestError,
@@ -69,6 +70,25 @@ REGISTRY_UNINSTALL_KEY = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\C
 # global ``os`` module (which would affect the test process itself).
 _replace = os.replace
 
+# Windows errors that mean "the folder is in use right now", not "this rename
+# can never succeed": access denied (5), sharing violation (32), lock violation
+# (33). Only the first, pre-mutation rename retries these.
+_TRANSIENT_RENAME_ERRORS = frozenset({5, 32, 33})
+_FIRST_RENAME_ATTEMPTS = 5
+_FIRST_RENAME_DELAYS = (0.15, 0.35, 0.7, 1.2)
+
+# Progress actions reported to an optional callback. They name the work that is
+# happening, never the user-facing copy: the updater window owns the wording.
+# ``done``/``total`` are bytes; ``total == 0`` means the caller has no measurable
+# size yet.
+PROGRESS_VERIFY_STAGED = "verify-staged"
+PROGRESS_VERIFY_BASE = "verify-base"
+PROGRESS_VERIFY_LIVE = "verify-live"
+PROGRESS_SWAP = "swap"
+PROGRESS_INSTALL = "install"
+
+ProgressCallback = Callable[[str, int, int], None]
+
 # Files the installer creates that a payload never ships. They are carried
 # forward from the old tree so an activated install still uninstalls cleanly.
 INSTALLER_GENERATED = frozenset({"Uninstall.exe"})
@@ -78,7 +98,27 @@ _SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
 
 
 class ActivationError(RuntimeError):
-    """Activation cannot proceed safely; the install is left as it was found."""
+    """Activation cannot proceed safely; the install is left as it was found.
+
+    Failures raised from :func:`activate` also carry machine-readable facts about
+    how far that exact attempt got, so a caller can classify the resulting
+    install without trusting a journal left on disk:
+
+    ``phase``
+        The last journal state this attempt had reached (one of the ``STATE_*``
+        values), or ``None`` when the install directory was never touched.
+    ``winerror``
+        The numeric Windows error from the first rename, when that failed.
+    ``rename_attempts``
+        How many times the first rename was attempted before giving up.
+
+    These are hints from the running operation only. They are never a substitute
+    for re-verifying the live tree against the signed base manifest.
+    """
+
+    phase: str | None = None
+    winerror: int | None = None
+    rename_attempts: int | None = None
 
 
 class ActivationBlocked(ActivationError):
@@ -219,18 +259,63 @@ class TransactionBusy(RuntimeError):
     """Another launcher/updater process owns the transaction."""
 
 
+class SetupInterlockBlocked(TransactionBusy):
+    """An automatic Setup was interrupted; the install is uncertain.
+
+    The durable marker at :func:`setup_interlock_path` is written by the
+    automatic full-installer helper before Setup starts and removed only after a
+    confirmed exact-Setup exit. Its presence means Setup may still have been
+    writing when its supervisor disappeared, so compact writes, recovery and the
+    normal shortcut must all fail closed until a support reconciliation proves
+    the outcome and removes the marker. The marker never expires.
+    """
+
+
+SETUP_INTERLOCK_NAME = "setup-interlock.json"
+
+
+def setup_interlock_path(state_root: Path) -> Path:
+    """The durable automatic-Setup marker, next to the transaction lock."""
+
+    return Path(state_root) / SETUP_INTERLOCK_NAME
+
+
+def setup_interlock_present(state_root: Path) -> bool:
+    """True for any file, partial file, directory or link at the marker path.
+
+    Presence is authoritative; contents are diagnostic only. An unexpected
+    ``OSError`` is treated as present so an unreadable marker can never make the
+    tree look safe.
+    """
+
+    try:
+        os.lstat(setup_interlock_path(state_root))
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
 def transaction_lock_path(state_root: Path) -> Path:
     return Path(state_root) / "transaction.lock"
 
 
 @contextmanager
-def transaction_lock(state_root: Path):
+def transaction_lock(state_root: Path, *, allow_setup_marker: bool = False):
     """Hold an OS-level exclusive lock for one update transaction.
 
     The lock is advisory and released by the OS if the owner exits, so a crashed
     stage/apply cannot wedge the launcher forever. If the lock cannot be opened
     or acquired, ownership is uncertain: callers must not mutate or replace
     anything. No PID probing is involved.
+
+    Once the lock is held, the durable automatic-Setup marker is checked. A
+    marker from an interrupted automatic Setup blocks all compact writes,
+    recovery and ordinary launch with :class:`SetupInterlockBlocked`, even when
+    the marker is empty or malformed. Only a future reconciliation that has
+    proved the install state may pass ``allow_setup_marker=True``; every normal
+    entrypoint keeps the default.
     """
 
     root = Path(state_root)
@@ -259,6 +344,14 @@ def transaction_lock(state_root: Path):
             locked = True
         except OSError as exc:
             raise TransactionBusy("another update transaction is active") from exc
+        if not allow_setup_marker and setup_interlock_present(root):
+            # Checked while holding the lock: the helper cannot write the marker
+            # between this check and the protected operation, because it needs
+            # the same byte lock first.
+            raise SetupInterlockBlocked(
+                "an automatic Setup was interrupted; updates and launch are "
+                "paused until support reconciles the install"
+            )
         yield
     finally:
         if locked:
@@ -397,11 +490,34 @@ def _write_registry_version(install_dir: Path, version: str) -> None:
 # --------------------------------------------------------------------------- #
 # Verification
 # --------------------------------------------------------------------------- #
-def _verify_tree(root: Path, manifest: dict) -> int:
+def _bind(
+    progress: ProgressCallback | None, action: str
+) -> Callable[[int, int], None] | None:
+    """Adapt a three-argument progress callback to one measured action."""
+
+    if progress is None:
+        return None
+
+    def report(done: int, total: int) -> None:
+        progress(action, done, total)
+
+    return report
+
+
+def _verify_tree(
+    root: Path,
+    manifest: dict,
+    progress: Callable[[int, int], None] | None = None,
+) -> int:
     """Prove every file in *root* matches *manifest*. Returns the file count."""
 
+    files = manifest["files"]
+    total = sum(int(entry["size"]) for entry in files)
+    if progress is not None:
+        progress(0, total)
     verified = 0
-    for entry in manifest["files"]:
+    done = 0
+    for entry in files:
         relative = validate_rel_path(entry["path"])
         path = Path(root) / relative
         if not path.is_file():
@@ -411,6 +527,9 @@ def _verify_tree(root: Path, manifest: dict) -> int:
         if sha256_file(path) != entry["sha256"]:
             raise ActivationError(f"Activated file has the wrong hash: {relative!r}.")
         verified += 1
+        done += int(entry["size"])
+        if progress is not None:
+            progress(done, total)
     return verified
 
 
@@ -428,6 +547,11 @@ def prepare_activation_root(install_dir: Path, version: str, *, state_root: Path
     safe_version = str(version).strip()
     if not _SAFE_VERSION.fullmatch(safe_version):
         raise ActivationError("Refusing an unsafe activation version label.")
+    if state_root is not None and setup_interlock_present(Path(state_root)):
+        raise ActivationBlocked(
+            "An automatic Setup was interrupted; staging is paused until support "
+            "reconciles the install."
+        )
     candidates = []
     if state_root is not None:
         candidates.append(Path(state_root) / "updates" / safe_version)
@@ -445,6 +569,49 @@ def prepare_activation_root(install_dir: Path, version: str, *, state_root: Path
 # --------------------------------------------------------------------------- #
 # Activation
 # --------------------------------------------------------------------------- #
+def _winerror(exc: BaseException) -> int | None:
+    """Return the numeric Windows error carried by *exc*, when there is one."""
+
+    value = getattr(exc, "winerror", None)
+    if isinstance(value, int) and value > 0:
+        return value
+    return None
+
+
+def _replace_with_retries(source: Path, destination: Path) -> int:
+    """Rename *source* aside, retrying only transient "folder is in use" errors.
+
+    This is used for the very first, pre-mutation rename only. Every attempt
+    either moves the whole directory or leaves both paths exactly as they were,
+    so a retry can never produce a partial swap. Non-transient failures (missing
+    path, permission, cross-volume) raise immediately and are never retried.
+
+    Returns the number of attempts used. A raised ``OSError`` carries
+    ``rename_attempts`` so the caller can record how hard it tried.
+    """
+
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            _replace(source, destination)
+        except OSError as exc:
+            try:
+                exc.rename_attempts = attempts  # type: ignore[attr-defined]
+            except (AttributeError, TypeError):  # pragma: no cover - exotic OSError
+                pass
+            if (
+                attempts >= _FIRST_RENAME_ATTEMPTS
+                or _winerror(exc) not in _TRANSIENT_RENAME_ERRORS
+            ):
+                raise
+            time.sleep(
+                _FIRST_RENAME_DELAYS[min(attempts - 1, len(_FIRST_RENAME_DELAYS) - 1)]
+            )
+            continue
+        return attempts
+
+
 def activate(
     install_dir: Path,
     staging_dir: Path,
@@ -455,6 +622,7 @@ def activate(
     state_root: Path,
     allow_carry_forward: bool = True,
     base_manifest: dict | None = None,
+    progress: ProgressCallback | None = None,
 ) -> ActivationJournal:
     """Swap a verified *staging_dir* into *install_dir*, transactionally.
 
@@ -470,6 +638,12 @@ def activate(
     On success the install contains the target payload plus carried-forward
     non-payload files, the registry version is updated, and the backup is removed.
     On failure the original install is restored and ``rolled_back`` recorded.
+
+    The first rename is retried a bounded number of times for transient Windows
+    sharing/lock errors only; it is the last point at which nothing has been
+    mutated, so a retry there cannot leave a partial swap. Every raised error
+    carries ``phase`` (how far this attempt got), and the first-rename error also
+    carries the numeric ``winerror`` and ``rename_attempts``.
     """
 
     _require_windows()
@@ -478,6 +652,11 @@ def activate(
     state_root = Path(state_root)
     version = str(version)
     base_version = str(base_version)
+    if setup_interlock_present(state_root):
+        raise ActivationBlocked(
+            "An automatic Setup was interrupted; activation is paused until "
+            "support reconciles the install."
+        )
     if not _SAFE_VERSION.fullmatch(version) or not _SAFE_VERSION.fullmatch(base_version):
         raise ActivationError("Refusing an unsafe activation version label.")
 
@@ -520,7 +699,7 @@ def activate(
             )
         # Re-prove the live tree against the signed base immediately before the
         # first rename; extras (Uninstall.exe, user files) are tolerated.
-        _verify_tree(install_dir, base_manifest)
+        _verify_tree(install_dir, base_manifest, _bind(progress, PROGRESS_VERIFY_BASE))
 
     existing = read_journal(state_root)
     if existing is not None and existing.state in {STATE_PREPARED, STATE_SWAPPED, STATE_VERIFIED}:
@@ -529,7 +708,7 @@ def activate(
         )
 
     target_digest = manifest_digest(target_manifest)
-    _verify_tree(staging_dir, target_manifest)
+    _verify_tree(staging_dir, target_manifest, _bind(progress, PROGRESS_VERIFY_STAGED))
 
     backup_dir = state_root / f"backup-{version}"
     if _is_reparse(backup_dir):
@@ -562,14 +741,27 @@ def activate(
     )
     _write_journal(journal)
 
+    # How far this exact attempt got. A caller classifying the install afterwards
+    # must be able to tell "nothing was moved" from "the swap happened and was
+    # rolled back"; the journal on disk cannot prove either on its own.
+    phase: str = STATE_PREPARED
+
     try:
-        # 1. Move the live install aside. This is the first mutation.
+        # 1. Move the live install aside. This is the first mutation, and the
+        # only rename that is retried: a failure leaves both paths untouched, so
+        # retrying a transient lock cannot produce a partial swap.
+        if progress is not None:
+            progress(PROGRESS_SWAP, 0, 0)
         try:
-            _replace(install_dir, backup_dir)
+            _replace_with_retries(install_dir, backup_dir)
         except OSError as exc:
-            raise ActivationError(
+            error = ActivationError(
                 "The install folder could not be moved aside; nothing was changed."
-            ) from exc
+            )
+            error.winerror = _winerror(exc)
+            error.rename_attempts = getattr(exc, "rename_attempts", None)
+            raise error from exc
+        phase = STATE_SWAPPED
         journal = _advance(journal, STATE_SWAPPED, "old install moved to backup")
 
         # 2. Move the verified stage into place.
@@ -587,7 +779,9 @@ def activate(
 
         # 3. Prove the live tree matches the target.
         try:
-            _verify_tree(install_dir, target_manifest)
+            _verify_tree(
+                install_dir, target_manifest, _bind(progress, PROGRESS_VERIFY_LIVE)
+            )
         except ActivationError:
             # The failed tree is not useful: discard it and restore the backup.
             # Moving it back into ``staging_dir`` can fail because that path was
@@ -598,17 +792,25 @@ def activate(
             except OSError:
                 pass
             raise
+        phase = STATE_VERIFIED
         journal = _advance(journal, STATE_VERIFIED, "activated tree verified")
 
         # 4. Carry forward installer-generated and user files.
         carried = 0
         if allow_carry_forward:
             carried = _carry_forward(
-                backup_dir, install_dir, target_manifest, base_manifest
+                backup_dir,
+                install_dir,
+                target_manifest,
+                base_manifest,
+                _bind(progress, PROGRESS_INSTALL),
             )
 
         _write_registry_version(install_dir, version)
         shutil.rmtree(backup_dir, ignore_errors=True)
+        # Past this point the old tree is gone: the verified target is what is
+        # live, so a later failure must not be reported as a rollback.
+        phase = STATE_COMMITTED
         journal = _advance(
             journal, STATE_COMMITTED, f"committed; carried forward {carried} files"
         )
@@ -616,6 +818,10 @@ def activate(
         return journal
     except BaseException as exc:
         _roll_back(journal, reason=type(exc).__name__)
+        try:
+            exc.phase = phase  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):  # pragma: no cover - exotic exception
+            pass
         raise
 
 
@@ -624,6 +830,7 @@ def _carry_forward(
     install_dir: Path,
     target_manifest: dict,
     base_manifest: dict | None = None,
+    progress: Callable[[int, int], None] | None = None,
 ) -> int:
     """Copy backup files that the target payload does not own.
 
@@ -644,20 +851,31 @@ def _carry_forward(
         else set()
     )
     removed = declared - owned
-    carried = 0
-    for relative, source, _size in iter_payload_tree(backup_dir):
+    pending: list[tuple[str, Path, int]] = []
+    for relative, source, size in iter_payload_tree(backup_dir):
         if relative in owned or relative in removed:
             continue
         if relative.startswith("_internal/"):
             # Stale bundle files are payload, not user data: drop them so a
             # removed module cannot linger next to the new bundle.
             continue
-        destination = install_dir / relative
-        if destination.exists():
+        if (install_dir / relative).exists():
             continue
+        pending.append((relative, source, size))
+
+    total = sum(size for _relative, _source, size in pending)
+    if progress is not None:
+        progress(0, total)
+    carried = 0
+    done = 0
+    for relative, source, size in pending:
+        destination = install_dir / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
         carried += 1
+        done += size
+        if progress is not None:
+            progress(done, total)
     return carried
 
 
@@ -834,6 +1052,11 @@ def recover_interrupted_activation(
     """
 
     state_root = Path(state_root)
+    if setup_interlock_present(state_root):
+        # An automatic Setup may have been writing when its supervisor vanished.
+        # The journal cannot be trusted enough to move anything until support
+        # reconciles the marker.
+        return "unresolved"
     journal = read_journal(state_root)
     if journal is None:
         return "none"

@@ -6,10 +6,11 @@ the product authority. Code and tests win over both when they disagree, and a
 doc change never authorizes a behavior change on its own.
 
 Applies to Clipper 0.9.6 and later until superseded. Scope is the native
-Windows desktop app (`src/clipper/desktop.py`). The CLI, the local web UI, the
+Windows desktop app (`src/clipper/desktop.py`) plus the updater card rendered by
+the stable launcher (`src/clipper/updater_ui.py`). The CLI, the local web UI, the
 installer, and `packaging/` are out of scope and keep their current contracts.
-Updater user-interface copy and states are in scope because they render in this
-window; updater implementation in `update.py` is out of scope and unchanged.
+Updater user-interface copy and states are in scope because they render on these
+surfaces; updater implementation in `update.py` is out of scope and unchanged.
 
 ## What Clipper is
 
@@ -106,6 +107,12 @@ selected), and a footer with selection count, export status, Open folder.
 Dialogs: Clip library, Watch folders and scan queue, app confirmations, the
 large clip preview dialog.
 
+Updater card (stable launcher, `src/clipper/updater_ui.py`): one small card with
+the product mark, the target version, the current phase, one bar, and — only when
+something stopped — a plain reason and the actions that are safe for the proven
+install state. It is not a wizard, has no settings, and never asks a question
+after the explicit **Restart and install** click.
+
 Every control above keeps its function. Redesign may re-group, re-order,
 re-style, and collapse, but may not remove a capability, a tooltip contract, a
 keyboard path, or a persisted setting.
@@ -150,6 +157,13 @@ keyboard path, or a persisted setting.
   A design change must keep these green, not rewrite them to fit.
 - **Accessibility baseline.** Keyboard reachability, visible focus, valid
   contrast, and screen-reader names are requirements, not polish.
+- **Update honesty.** Nothing installs without an explicit click; after that
+  click the user sees one window until it is done. A phase name is what is
+  actually happening, a percentage only where bytes are measured, and a failure
+  says what is true for the proven install state plus the next safe action.
+  Automatic fallback to the full installer is one attempt, and only from a
+  verified safe state. What the card says is also what Windows accessibility
+  exposes: the phase and status lines are native controls with real names.
 
 ## Evidence requirements
 

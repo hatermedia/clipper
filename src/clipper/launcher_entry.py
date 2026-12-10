@@ -26,6 +26,12 @@ Commands
     healthy, launch it; otherwise, if recovery is enabled and a journal exists,
     recover and then launch. This is the only place the two paths are combined.
 
+``capabilities``
+    Side-effect-free machine document naming the optional ``apply`` flags this
+    build understands. The app asks before it passes ``--attempt-id`` or
+    ``--progress``; an older launcher rejects the unknown command, which the app
+    reads as "no optional flags" and keeps the original handoff.
+
 Configuration
 -------------
 Expected paths and the trusted key come from a provisioned config file next to
@@ -50,7 +56,39 @@ CONFIG_NAME = "launcher.json"
 OUTCOME_SCHEMA = 1
 OUTCOME_KIND = "compact-apply-outcome"
 OUTCOME_DIR = "outcomes"
+# Durable anchor written under the transaction lock as soon as the signed chain
+# for an apply is authenticated, before anything is replaced. It is what lets the
+# app match its own consent record to an outcome even if this process dies before
+# writing one. It is not an outcome and never authorises anything by itself.
+ATTEMPT_FILE = "apply-attempt.json"
+ATTEMPT_SCHEMA = 1
+ATTEMPT_KIND = "compact-apply-attempt"
 _SAFE_VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*\Z")
+_ATTEMPT_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+
+# Machine-readable install states recorded with every apply outcome. They describe
+# the live install directory after the attempt, not the attempt's intent:
+#
+# ``installed``    the signed target is live and verified (success only)
+# ``unchanged``    proven untouched: the signed base manifest still matches the
+#                  live tree and the installed version is that base
+# ``rolled_back``  the swap started and the signed base is live again
+# ``unresolved``   the tree could not be proven either way; recovery or an
+#                  explicit full install is required, never an automatic retry
+#
+# Only ``unchanged`` and ``rolled_back`` may be treated as a known-good base by a
+# caller that offers an automatic full-installer fallback. ``unresolved`` must
+# block that path.
+INSTALL_STATE_INSTALLED = "installed"
+INSTALL_STATE_UNCHANGED = "unchanged"
+INSTALL_STATE_ROLLED_BACK = "rolled_back"
+INSTALL_STATE_UNRESOLVED = "unresolved"
+
+# Optional ``apply`` flags this launcher understands. The app negotiates these
+# through the side-effect-free ``capabilities`` command before it passes either
+# one; an older launcher answers nothing and keeps the original handoff.
+APPLY_CAPABILITIES: tuple[str, ...] = ("attempt-id", "progress")
+CAPABILITIES_SCHEMA = 1
 
 # Trusted release keys are pinned at build time into a generated module that ships
 # inside the launcher. The provisioned config may NOT supply or extend them: a
@@ -363,7 +401,21 @@ def _outcome_path(config: ProvisionedConfig, version: str) -> Path:
 
 
 def _write_apply_outcome(config: ProvisionedConfig, result: dict) -> Path:
-    """Write a plain-data, durable apply outcome keyed by release version."""
+    """Write a plain-data, durable apply outcome keyed by release version.
+
+    ``schema``, ``status``, ``applied``, ``relaunched`` and the file names keep
+    their existing meaning, so older readers stay correct. The result also states
+    what the install directory looks like afterwards (``install_state``), which is
+    what a caller needs before offering an automatic full-installer fallback:
+
+    ``install_state``           one of the ``INSTALL_STATE_*`` values
+    ``install_state_evidence``  how that was established: ``signed-base-verified``,
+                                ``signed-target-verified``, or a refusal reason
+    ``winerror``                numeric Windows error from the first rename, or 0
+    ``rename_attempts``         first-rename attempts, or 0 when not attempted
+    ``attempt_id``              app-supplied UUID for this explicit request, or ""
+    ``envelope_sha256``         digest of the signed envelope that was authenticated
+    """
 
     version = str(result.get("version") or "")
     target = _outcome_path(config, version)
@@ -378,6 +430,12 @@ def _write_apply_outcome(config: ProvisionedConfig, result: dict) -> Path:
         "relaunched": bool(result.get("relaunched")),
         "verified_files": int(result.get("verified_files") or 0),
         "base_verified_files": int(result.get("base_verified_files") or 0),
+        "install_state": str(result.get("install_state") or ""),
+        "install_state_evidence": str(result.get("install_state_evidence") or ""),
+        "winerror": int(result.get("winerror") or 0),
+        "rename_attempts": int(result.get("rename_attempts") or 0),
+        "attempt_id": str(result.get("attempt_id") or ""),
+        "envelope_sha256": str(result.get("envelope_sha256") or ""),
         "detail": str(result.get("detail") or "")[:500],
         "install_dir": str(config.install_dir),
         "transaction_root": str(config.transaction_root),
@@ -389,6 +447,197 @@ def _write_apply_outcome(config: ProvisionedConfig, result: dict) -> Path:
     )
     os.replace(partial, target)
     return target
+
+
+def _update_outcome_relaunched(
+    config: ProvisionedConfig, *, version: str, attempt_id: str, relaunched: bool
+) -> bool:
+    """Correct only ``relaunched`` on the terminal record this attempt wrote.
+
+    The record is made durable *before* the app is started, so a reopening app
+    can read the result during startup. Whether that start worked is only known
+    afterwards. Identity is re-checked first: a record carrying another attempt's
+    id belongs to someone else and is never touched.
+    """
+
+    path = _outcome_path(config, version)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    if str(data.get("attempt_id") or "") != str(attempt_id or ""):
+        return False
+    data["relaunched"] = bool(relaunched)
+    data["updated_at"] = time.time()
+    try:
+        partial = path.with_suffix(".json.part")
+        partial.write_text(
+            json.dumps(data, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(partial, path)
+    except OSError:
+        return False
+    return True
+
+
+def _copy_activation_facts(source: BaseException, target: BaseException) -> None:
+    """Carry the activation facts across a re-wrap (EntryError) unchanged.
+
+    ``_apply_staged_update`` turns an ``ActivationError`` into an ``EntryError``
+    so the public surface is one exception type. That must not lose the phase the
+    activation actually reached, or the numeric rename error.
+    """
+
+    for name in ("phase", "winerror", "rename_attempts"):
+        value = getattr(source, name, None)
+        if value is None:
+            continue
+        try:
+            setattr(target, name, value)
+        except (AttributeError, TypeError):  # pragma: no cover - exotic exception
+            pass
+
+
+def _record_install_state(exc: BaseException, state: str, evidence: str) -> None:
+    """Attach the classified install state to the raised error for CLI output."""
+
+    for name, value in (
+        ("install_state", state),
+        ("install_state_evidence", evidence),
+    ):
+        try:
+            setattr(exc, name, value)
+        except (AttributeError, TypeError):  # pragma: no cover - exotic exception
+            pass
+
+
+def _normalize_attempt_id(value: str | None) -> str:
+    """Validate an optional app-supplied attempt id, or refuse it.
+
+    The app generates a UUID per explicit install request and uses it to match
+    the durable outcome to the consent it issued. Anything else is refused before
+    any work: an identifier that cannot be matched is worse than none.
+    """
+
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    if not _ATTEMPT_ID.fullmatch(text):
+        raise EntryError("the attempt id must be a UUID string")
+    return text
+
+
+def _write_attempt_record(
+    config: ProvisionedConfig, *, attempt_id: str, authority
+) -> str:
+    """Persist the authenticated attempt anchor; return the envelope digest.
+
+    Called only after :func:`_signed_authority` succeeds and only for a real
+    apply, while the caller holds the transaction lock. ``envelope_sha256`` binds
+    the record to the exact signed set this attempt authenticated, so the app can
+    tell "the attempt I authorised" from an older or foreign one.
+
+    A write failure is not fatal: the outcome still carries the same identifiers,
+    and a missing anchor makes the app's automatic fallback silently not fire,
+    which is the safe direction.
+    """
+
+    digest = ""
+    try:
+        from clipper.update_manifest import manifest_digest, sha256_file
+
+        digest = sha256_file(authority.envelope_path)
+        target_digest = manifest_digest(authority.target_manifest)
+    except Exception:  # noqa: BLE001 - the anchor is best effort, never trust here
+        try:
+            from clipper.update_manifest import manifest_digest
+
+            target_digest = manifest_digest(authority.target_manifest)
+        except Exception:
+            target_digest = ""
+    payload = {
+        "schema": ATTEMPT_SCHEMA,
+        "kind": ATTEMPT_KIND,
+        "attempt_id": attempt_id,
+        "version": str(getattr(authority, "version", "") or ""),
+        "base_version": str(getattr(authority, "base_version", "") or ""),
+        "envelope_sha256": digest,
+        "target_manifest_sha256": target_digest,
+        "install_dir": str(config.install_dir),
+        "transaction_root": str(config.transaction_root),
+        "created_at": time.time(),
+    }
+    try:
+        path = Path(config.transaction_root) / ATTEMPT_FILE
+        partial = path.with_suffix(".json.part")
+        partial.write_text(
+            json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(partial, path)
+    except OSError:
+        pass
+    return digest
+
+
+def _classify_install_state(
+    config: ProvisionedConfig, exc: BaseException
+) -> tuple[str, str]:
+    """State what the install directory is after a failed apply, or refuse to.
+
+    The proof is the signed base manifest this exact transaction authenticated,
+    re-verified against the live tree now. A journal left on disk is never used as
+    evidence; it can only make the answer more conservative:
+
+      * an in-flight journal (or one that cannot be read) always yields
+        ``unresolved``, because recovery has not finished;
+      * every unexpected failure to prove the base yields ``unresolved``;
+      * ``unchanged`` additionally requires that the activation never reached a
+        mutation, and that the installed version is still the signed base.
+
+    Returns ``(state, evidence)``.
+    """
+
+    from clipper import update_activate
+
+    try:
+        if update_activate.recovery_needed(config.transaction_root):
+            return INSTALL_STATE_UNRESOLVED, "in-flight-journal"
+    except Exception:  # noqa: BLE001 - an unreadable journal is uncertainty
+        return INSTALL_STATE_UNRESOLVED, "journal-unreadable"
+
+    try:
+        authority = _signed_authority(config)
+    except Exception:  # noqa: BLE001 - no authenticated base to compare against
+        return INSTALL_STATE_UNRESOLVED, "no-signed-base"
+
+    base_version = str(getattr(authority, "base_version", "") or "")
+    base_manifest = getattr(authority, "base_manifest", None)
+    if not base_version or not isinstance(base_manifest, dict):
+        return INSTALL_STATE_UNRESOLVED, "no-signed-base"
+
+    from clipper.update_recovery import verify_backup_matches_manifest
+
+    try:
+        verify_backup_matches_manifest(
+            config.install_dir, base_manifest, allow_extra=True
+        )
+    except Exception:  # noqa: BLE001 - any mismatch means "not the signed base"
+        return INSTALL_STATE_UNRESOLVED, "signed-base-mismatch"
+
+    if _installed_version(config.install_dir) != base_version:
+        return INSTALL_STATE_UNRESOLVED, "version-mismatch"
+
+    phase = getattr(exc, "phase", None)
+    if phase in (None, update_activate.STATE_PREPARED):
+        # The activation never moved the install aside.
+        return INSTALL_STATE_UNCHANGED, "signed-base-verified"
+    if phase == update_activate.STATE_COMMITTED:
+        # The signed base is live but the attempt claimed to be past the commit
+        # point: contradictory, so do not vouch for either tree.
+        return INSTALL_STATE_UNRESOLVED, "committed-with-base-live"
+    return INSTALL_STATE_ROLLED_BACK, "signed-base-verified"
 
 
 def _rescue_version(config: ProvisionedConfig) -> str:
@@ -560,15 +809,22 @@ def apply_staged_update(
     wait_timeout: float = 120.0,
     apply: bool = True,
     relaunch: bool = False,
+    attempt_id: str = "",
+    progress=None,
 ) -> dict:
     """Apply a staged update while holding the transaction lock.
 
     A concurrent stage/apply/reconciliation owns the transaction: no files are
     replaced and no outcome is written when the lock cannot be acquired.
+
+    *attempt_id* is the app's UUID for its explicit install request; it is
+    validated here and recorded with the attempt and the outcome. *progress* is
+    an optional ``update_activate.ProgressCallback`` used by the updater window.
     """
 
     from clipper.update_activate import TransactionBusy, transaction_lock
 
+    attempt_id = _normalize_attempt_id(attempt_id)
     try:
         with transaction_lock(config.transaction_root):
             return _apply_staged_update_with_outcome(
@@ -577,6 +833,8 @@ def apply_staged_update(
                 wait_timeout=wait_timeout,
                 apply=apply,
                 relaunch=relaunch,
+                attempt_id=attempt_id,
+                progress=progress,
             )
     except TransactionBusy as exc:
         raise EntryError(
@@ -591,6 +849,8 @@ def _apply_staged_update_with_outcome(
     wait_timeout: float = 120.0,
     apply: bool = True,
     relaunch: bool = False,
+    attempt_id: str = "",
+    progress=None,
 ) -> dict:
     """Swap a verified staged tree into place, then restart the verified app.
 
@@ -613,15 +873,33 @@ def _apply_staged_update_with_outcome(
     * it never deletes: the previous tree becomes the journaled backup, and an
       interrupted swap is recovered by the independent `recover` path.
 
-    With ``relaunch=True`` it starts the newly installed app exactly once, but
-    only after activation committed and the live tree verifies against the signed
-    target manifest. A swap that fails simply leaves the old app in place, so the
-    user can launch it again; a commit whose relaunch cannot start is reported so
-    the caller can tell the user to open Clipper themselves.
+    With ``relaunch=True`` it starts the newly installed app exactly once, only
+    after activation committed and the live tree verifies against the signed
+    target manifest; a commit whose relaunch cannot start is reported so the
+    caller can tell the user to open Clipper themselves. A swap that fails leaves
+    the old app in place.
 
     With ``apply=False`` it performs all validation and returns the plan, which is
     what the desktop uses to decide whether to show the button. Only a real apply
     writes a durable ``outcomes/apply-<version>.json`` record.
+
+    With ``relaunch=True`` a safe refusal (proven ``unchanged`` or ``rolled_back``)
+    reopens the *installed* app once, so the user is left with a running Clipper
+    that can explain the result; an ``unresolved`` tree is never reopened
+    automatically, because the app that would start is not known to be sound.
+
+    Record ordering is deliberately asymmetric, and only this holds:
+
+    * on a safe failure the terminal record is written *first* and the reopen is
+      attempted afterwards, because the reopened app reads that record during
+      startup to decide whether the consented full-installer fallback may run. If
+      the write fails, the safe reopen may still happen, but a missing record
+      correlates with nothing, so this attempt's automatic fallback stays
+      disabled. ``relaunched`` is then corrected in place, only on the record this
+      attempt wrote.
+    * on success the app is started *first* and the single record is written
+      afterwards with the true ``relaunched`` value; the new app's own startup
+      read drives no decision, so finding an older record is safe.
     """
 
     if not apply:
@@ -630,31 +908,101 @@ def _apply_staged_update_with_outcome(
             wait_pid=wait_pid,
             wait_timeout=wait_timeout,
             apply=False,
-            relaunch=relaunch,
         )
+    facts: dict = {}
     try:
         result = _apply_staged_update(
             config,
             wait_pid=wait_pid,
             wait_timeout=wait_timeout,
             apply=True,
-            relaunch=relaunch,
+            attempt_id=attempt_id,
+            progress=progress,
+            facts=facts,
         )
     except BaseException as exc:
         # Record the refusal/failure as plain data, then preserve the exception.
+        # The install state is established from the signed base manifest, never
+        # from the journal this attempt may have left behind. Interrupts
+        # (KeyboardInterrupt/SystemExit) are not classified: hashing the tree
+        # would delay the interrupt, and the honest answer is "unresolved".
+        if isinstance(exc, Exception):
+            try:
+                install_state, evidence = _classify_install_state(config, exc)
+            except Exception:  # noqa: BLE001 - classification must never mask the cause
+                install_state, evidence = INSTALL_STATE_UNRESOLVED, "classifier-error"
+        else:
+            install_state, evidence = INSTALL_STATE_UNRESOLVED, "interrupted"
+        version = _rescue_version(config)
+        written = False
         try:
             _write_apply_outcome(
                 config,
                 {
-                    "version": _rescue_version(config),
+                    "version": version,
                     "status": "refused" if isinstance(exc, EntryError) else "failed",
                     "applied": False,
+                    "install_state": install_state,
+                    "install_state_evidence": evidence,
+                    "winerror": getattr(exc, "winerror", None),
+                    "rename_attempts": getattr(exc, "rename_attempts", None),
+                    "attempt_id": attempt_id or str(facts.get("attempt_id") or ""),
+                    "envelope_sha256": str(facts.get("envelope_sha256") or ""),
+                    "base_version": str(facts.get("base_version") or ""),
                     "detail": f"{type(exc).__name__}: {exc}",
                 },
             )
+            written = True
         except OSError:
             pass
+        # A verified safe refusal reopens the installed app, so the user is left
+        # with a running Clipper that can show the result and offer the full
+        # installer. Unresolved is never reopened: the tree is not known sound.
+        #
+        # The record is written first because the reopened app reads it during
+        # startup to decide the consented fallback. A failed write still allows
+        # the best-effort reopen, but with no record nothing correlates, so this
+        # attempt's automatic fallback stays disabled.
+        previous_relaunched = False
+        if (
+            relaunch
+            and install_state in (INSTALL_STATE_UNCHANGED, INSTALL_STATE_ROLLED_BACK)
+            and _install_healthy(config)
+            and not (wait_pid > 0 and _pid_alive(wait_pid))
+        ):
+            try:
+                previous_relaunched = _spawn_app(config)
+            except Exception:  # noqa: BLE001 - reopening is best effort
+                previous_relaunched = False
+        if previous_relaunched and written:
+            # Truthful afterwards, and only over the record this attempt wrote.
+            _update_outcome_relaunched(
+                config,
+                version=version,
+                attempt_id=attempt_id or str(facts.get("attempt_id") or ""),
+                relaunched=True,
+            )
+        try:
+            exc.previous_relaunched = previous_relaunched  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):  # pragma: no cover - exotic exception
+            pass
+        _record_install_state(exc, install_state, evidence)
         raise
+    # A committed, verified install starts the new app first, so the single record
+    # can state truthfully whether it was relaunched. That app's own startup read
+    # does not drive any decision; finding an older record is safe for it. (On a
+    # safe failure the order is the opposite: the record must exist before the
+    # reopened app runs, because that app reads it to decide the consented
+    # fallback.)
+    if relaunch and result.get("install_state") == INSTALL_STATE_INSTALLED:
+        if progress is not None:
+            progress("starting-clipper", 0, 0)
+        launched = _spawn_app(config)
+        result["relaunched"] = launched
+        if not launched:
+            result["relaunch_error"] = "the updated app could not be started"
+    # Written even when the start failed, so the record never claims a relaunch
+    # that did not happen.
     try:
         result["outcome_path"] = str(_write_apply_outcome(config, result))
     except OSError as exc:
@@ -668,8 +1016,15 @@ def _apply_staged_update(
     wait_pid: int,
     wait_timeout: float,
     apply: bool,
-    relaunch: bool,
+    attempt_id: str = "",
+    progress=None,
+    facts: dict | None = None,
 ) -> dict:
+    """Plan, verify, and apply the staged tree. Never starts a process.
+
+    Starting the app is the caller's job, after the outcome record is durable: a
+    started app reads that record immediately, so it must already exist.
+    """
     from clipper.update_activate import (
         STATE_COMMITTED,
         ActivationBlocked,
@@ -705,6 +1060,21 @@ def _apply_staged_update(
             f"Clipper {version} is not newer than the installed {installed}; refusing"
         )
 
+    # The signed chain is authenticated: anchor this attempt before any waiting or
+    # replacement. Still inside the caller's transaction lock, so nothing can
+    # stage, reconcile, or rewrite the chain while this record is written.
+    envelope_sha256 = ""
+    if apply:
+        if progress is not None:
+            progress("preparing", 0, 0)
+        envelope_sha256 = _write_attempt_record(
+            config, attempt_id=attempt_id, authority=authority
+        )
+        if facts is not None:
+            facts["attempt_id"] = attempt_id
+            facts["envelope_sha256"] = envelope_sha256
+            facts["base_version"] = str(authority.base_version or "")
+
     try:
         verified = verify_backup_matches_manifest(
             staging_root, target_manifest, allow_extra=True
@@ -722,15 +1092,21 @@ def _apply_staged_update(
         "applied": False,
         "relaunched": False,
         "status": "validated",
+        "attempt_id": attempt_id,
+        "envelope_sha256": envelope_sha256,
     }
     if not apply:
         return plan
 
     # Wait for the app to exit, then re-verify: the stage or the signed chain
     # could have changed in the window between planning and the swap.
+    if progress is not None:
+        progress("waiting-for-clipper", 0, 0)
     if not _wait_for_exit(wait_pid, wait_timeout):
         raise EntryError("Clipper did not exit; refusing to replace the install")
 
+    if progress is not None:
+        progress("rechecking-update", 0, 0)
     try:
         after = _signed_authority(config)
         if (
@@ -758,6 +1134,8 @@ def _apply_staged_update(
     installed = _installed_version(config.install_dir)
     if installed is None or not _version_is_newer(version, installed):
         raise EntryError("the current install is not older than the signed target")
+    if progress is not None:
+        progress("checking-install", 0, 0)
     try:
         base_verified = verify_backup_matches_manifest(
             config.install_dir, base_manifest, allow_extra=True
@@ -767,6 +1145,8 @@ def _apply_staged_update(
             f"the current install does not match its signed manifest: {exc}"
         ) from exc
 
+    if progress is not None:
+        progress("starting-install", 0, 0)
     try:
         result = activate(
             config.install_dir,
@@ -776,34 +1156,45 @@ def _apply_staged_update(
             base_version=str(base_manifest.get("version") or ""),
             state_root=config.transaction_root,
             base_manifest=base_manifest,
+            progress=progress,
         )
     except (ActivationError, ActivationBlocked) as exc:
         # Activation restores the old tree before raising, so the previous app is
-        # intact and can simply be launched again: no relaunch here.
-        raise EntryError(str(exc)) from exc
+        # intact and can simply be launched again: no relaunch here. The facts the
+        # activation attached (phase, numeric rename error) are carried over so the
+        # outcome can classify the install without guessing.
+        error = EntryError(str(exc))
+        _copy_activation_facts(exc, error)
+        raise error from exc
 
     plan["applied"] = result.state == STATE_COMMITTED
     plan["state"] = result.state
     plan["status"] = "applied" if plan["applied"] else str(result.state)
     plan["base_verified_files"] = base_verified
     if not plan["applied"]:
+        # Defensive: activation only returns a non-committed journal if a future
+        # change stops at an intermediate state. Nothing may vouch for that tree.
+        plan["install_state"] = INSTALL_STATE_UNRESOLVED
+        plan["install_state_evidence"] = "not-committed"
         return plan
 
     # Prove the live tree is the signed target before starting anything. This is
     # the last gate between "committed" and "run it".
+    if progress is not None:
+        progress("verifying-install", 0, 0)
     try:
         verify_backup_matches_manifest(
             config.install_dir, target_manifest, allow_extra=True
         )
     except Exception as exc:  # noqa: BLE001
         plan["status"] = "applied"
+        plan["install_state"] = INSTALL_STATE_UNRESOLVED
+        plan["install_state_evidence"] = "signed-target-mismatch"
         plan["relaunch_error"] = f"committed tree failed verification: {exc}"
         return plan
 
-    if relaunch:
-        plan["relaunched"] = _spawn_app(config)
-        if not plan["relaunched"]:
-            plan["relaunch_error"] = "the updated app could not be started"
+    plan["install_state"] = INSTALL_STATE_INSTALLED
+    plan["install_state_evidence"] = "signed-target-verified"
     return plan
 
 
@@ -898,6 +1289,30 @@ def route(config: ProvisionedConfig, *, argv: list[str] | None = None) -> dict:
     }
 
 
+def _staged_version(config: ProvisionedConfig) -> str:
+    """Best-effort target version for the updater window's title and copy."""
+
+    try:
+        for candidate in sorted(Path(config.transaction_root).glob("ClipperPayload-*.json")):
+            name = candidate.name
+            value = name[len("ClipperPayload-") : -len(".json")]
+            if _SAFE_VERSION.fullmatch(value):
+                return value
+    except OSError:
+        pass
+    return ""
+
+
+def _verified_reopen(config: ProvisionedConfig) -> bool:
+    """Open the installed app only when its tree is structurally complete.
+
+    Used by the window's failure action; the install state behind it was already
+    proven against the signed base manifest before this is offered.
+    """
+
+    return _install_healthy(config) and _spawn_app(config)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ClipperLauncher")
     parser.add_argument("--config", default=None)
@@ -917,18 +1332,47 @@ def main(argv: list[str] | None = None) -> int:
                      help="start the updated app once after a verified commit")
     app.add_argument("--plan-only", action="store_true",
                      help="validate and report; do not replace anything")
+    app.add_argument("--progress", action="store_true",
+                     help="show the compact Clipper progress window")
+    app.add_argument("--attempt-id", default="",
+                     help="app-supplied UUID for this install request")
+
+    sub.add_parser("capabilities")
 
     args = parser.parse_args(argv)
 
     def emit(payload: dict, code: int) -> int:
-        if args.json:
-            print(json.dumps(payload))
-        else:
-            for key, value in payload.items():
-                print(f"{key}: {value}")
+        # ``apply --progress`` is spawned by the GUI app with no console; stdout
+        # may be absent or invalid there. Printing must never turn a finished
+        # install into a crash.
+        try:
+            if args.json:
+                print(json.dumps(payload))
+            else:
+                for key, value in payload.items():
+                    print(f"{key}: {value}")
+        except Exception:  # noqa: BLE001 - no usable stdout is not a failure
+            pass
         return code
 
+    # A shortcut launch gets a console created for it and nothing reads it; hide
+    # it only when this process is the console's sole owner, so a real terminal
+    # (and its output) is never touched.
     try:
+        from clipper import updater_ui
+
+        updater_ui.hide_own_console()
+    except Exception:  # noqa: BLE001 - a missing UI module must not block launching
+        pass
+
+    try:
+        if args.command == "capabilities":
+            # Deliberately before any config read: the answer must not depend on
+            # a valid launcher.json, and the command never touches the install.
+            return emit(
+                {"schema": CAPABILITIES_SCHEMA, "capabilities": list(APPLY_CAPABILITIES)},
+                0,
+            )
         config = load_config(Path(args.config) if args.config else None)
         if args.command == "recover":
             result = recover(config, apply=bool(args.apply))
@@ -936,12 +1380,32 @@ def main(argv: list[str] | None = None) -> int:
                 k: result.get(k) for k in ("action", "applied", "verified_files", "manifest_version")
             }}, 0)
         if args.command == "apply":
-            result = apply_staged_update(
-                config,
-                wait_pid=int(args.wait_pid),
-                apply=not bool(args.plan_only),
-                relaunch=bool(args.relaunch) and not bool(args.plan_only),
-            )
+            attempt_id = _normalize_attempt_id(getattr(args, "attempt_id", ""))
+            plan_only = bool(args.plan_only)
+            show_progress = bool(getattr(args, "progress", False)) and not plan_only
+            if show_progress:
+                from clipper import updater_ui
+
+                result = updater_ui.run_apply_session(
+                    lambda progress: apply_staged_update(
+                        config,
+                        wait_pid=int(args.wait_pid),
+                        apply=True,
+                        relaunch=bool(args.relaunch),
+                        attempt_id=attempt_id,
+                        progress=progress,
+                    ),
+                    version=_staged_version(config),
+                    reopen=lambda: _verified_reopen(config),
+                )
+            else:
+                result = apply_staged_update(
+                    config,
+                    wait_pid=int(args.wait_pid),
+                    apply=not plan_only,
+                    relaunch=bool(args.relaunch) and not plan_only,
+                    attempt_id=attempt_id,
+                )
             # A committed swap that could not relaunch is still an installed
             # update, but the user must be told to open Clipper themselves, so
             # that case exits non-zero with a clear reason instead of looking
@@ -950,6 +1414,8 @@ def main(argv: list[str] | None = None) -> int:
             payload = {"applied": bool(result.get("applied")), **{
                 k: result.get(k) for k in (
                     "version", "verified_files", "state", "status", "relaunched",
+                    "install_state", "install_state_evidence",
+                    "attempt_id", "envelope_sha256",
                     "outcome_path", "outcome_error",
                 )
             }}
@@ -963,7 +1429,15 @@ def main(argv: list[str] | None = None) -> int:
             result = route(config, argv=list(getattr(args, "app_args", []) or []))
             return emit(result, int(result.get("exit", 0)))
     except EntryError as exc:
-        return emit({"error": str(exc)}, 2)
+        # A refusal still reports what the install directory looks like, so a
+        # caller does not have to guess (or trust the journal) before deciding
+        # whether a full installer is safe.
+        payload = {"error": str(exc)}
+        for name in ("install_state", "install_state_evidence", "winerror", "rename_attempts"):
+            value = getattr(exc, name, None)
+            if value is not None:
+                payload[name] = value
+        return emit(payload, 2)
     except Exception as exc:  # recovery errors and anything unexpected
         return emit({"error": f"{type(exc).__name__}: {exc}"}, 2)
     return 0
