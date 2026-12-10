@@ -1,8 +1,8 @@
 """Source contract for Setup's opt-in automatic-update transaction interlock.
 
-These tests pin the NSIS side only. They never run an installer: one test does a
-disposable makensis compile, like the existing launcher contract test. The lock
-semantics themselves are hosted QA, not a unit test.
+These tests pin the NSIS side and its Python/PowerShell producer. They never run
+an installer except one disposable makensis compile, like the existing launcher
+contract test. The lock semantics themselves are hosted QA, not a unit test.
 """
 
 from __future__ import annotations
@@ -21,6 +21,14 @@ BUILD = PACKAGING / "build_installer.ps1"
 
 def _nsi() -> str:
     return NSI.read_text(encoding="utf-8")
+
+
+def _block(source: str, opener: str, closer: str) -> str:
+    """Return one macro/function body, including its opener and closer."""
+
+    start = source.index(opener)
+    end = source.index(closer, start) + len(closer)
+    return source[start:end]
 
 
 def test_interlock_is_an_explicit_build_opt_in() -> None:
@@ -68,6 +76,64 @@ def test_claim_encoding_is_detected_not_guessed() -> None:
     # UTF-16LE is recognised from the first wide "c" (0x63 0x00).
     assert "UTF-16LE without a BOM" in nsi
     assert "0x63 0x00" in nsi
+
+
+def test_claim_reader_strips_the_line_terminator_only() -> None:
+    """FileRead keeps the newline; every field must still be compared bare.
+
+    NSIS ``FileRead``/``FileReadUTF16LE`` return the terminator: a lone LF or
+    the CRLF pair (exec.c EW_FGETS/EW_FGETWS). The helper writes CRLF after
+    every field, including the last, so a reader that compares the raw line can
+    never match the magic or any value.
+    """
+
+    nsi = _nsi()
+    macro = _block(nsi, "!macro ClaimLine", "!macroend")
+    # Both encodings converge on the trim block; the wide read must not fall
+    # through into the ANSI branch.
+    assert "Goto ${PREFIX}_trim" in macro
+    assert macro.index("FileReadUTF16LE ${HANDLE} ${OUT}") < macro.index(
+        "${PREFIX}_trim:"
+    )
+    assert macro.index("FileRead ${HANDLE} ${OUT}") < macro.index("${PREFIX}_trim:")
+    # LF is stripped first, then CR, which handles CRLF and LF without touching
+    # any other character.
+    assert 'StrCmp $2 "$\\n" 0 ${PREFIX}_cr' in macro
+    assert 'StrCmp $2 "$\\r" 0 ${PREFIX}_done' in macro
+    # The output is only ever shortened by one character at a time; no trimming
+    # helper or whitespace rewrite is applied to the field itself.
+    assert macro.count("StrCpy ${OUT}") == 2
+    assert macro.count("StrCpy ${OUT} ${OUT} -1") == 2
+    # $3 holds the normalised install root across all eight reads.
+    assert "$3" not in macro
+    # The field order and count are the exact eight-line contract, and no read
+    # path bypasses the trimming macro.
+    claim = _block(nsi, "Function AssertTransactionClaim", "FunctionEnd")
+    assert "FileRead" not in claim
+    assert (
+        claim.count("!insertmacro ClaimLine $0 $1") == 8
+    ), "claim reader must consume exactly eight fields"
+
+
+def test_helper_writes_the_crlf_the_reader_strips() -> None:
+    """Producer and consumer agree on CRLF, including after the last field."""
+
+    producer = (ROOT / "src" / "clipper" / "update.py").read_text(encoding="utf-8")
+    assert '($lines -join \\"`r`n\\") + \\"`r`n\\"' in producer
+    assert "$encoding = New-Object -TypeName System.Text.UnicodeEncoding" in producer
+    assert "-ArgumentList $false, $false" in producer
+    # No BOM, and the eight field names remain in the documented order.
+    for field in (
+        "'clipper-setup-claim/1',",
+        "$OwnClaimId,",
+        "$expectedBaseVersion,",
+        "$expectedTargetVersion,",
+        "$expectedSha256,",
+        "$expectedEnvelopeSha256,",
+        "$installDir,",
+        "$markerRoot",
+    ):
+        assert field in producer, field
 
 
 def test_lock_matches_the_python_owner_byte_for_byte() -> None:

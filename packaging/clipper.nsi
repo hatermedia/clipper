@@ -536,14 +536,28 @@ ${PREFIX}_done:
 
 ; Reads one claim line in the detected encoding. The helper may write UTF-16LE
 ; (preferred, supports every path) or ASCII (legacy, printable-ASCII paths
-; only); Setup never guesses per line. PREFIX must be unique per invocation
-; because these labels are global to the compiled script.
+; only); Setup never guesses per line. FileRead and FileReadUTF16LE keep the
+; line terminator (a lone LF or the CRLF pair; see NSIS exec.c EW_FGETS /
+; EW_FGETWS), so the terminator is removed here before any field comparison.
+; Only the terminator is removed: leading/trailing field whitespace is part of
+; the value and is preserved. PREFIX must be unique per invocation because
+; these labels are global to the compiled script.
 !macro ClaimLine HANDLE OUT PREFIX
   StrCmp $TxClaimEncoding "utf16" 0 ${PREFIX}_ansi
   FileReadUTF16LE ${HANDLE} ${OUT}
-  Goto ${PREFIX}_done
+  Goto ${PREFIX}_trim
 ${PREFIX}_ansi:
   FileRead ${HANDLE} ${OUT}
+${PREFIX}_trim:
+  ; Strip one LF first, then one CR, so both LF and CRLF are handled. $2 is
+  ; scratch here; the caller's normalised install root is left untouched.
+  StrCpy $2 ${OUT} 1 -1
+  StrCmp $2 "$\n" 0 ${PREFIX}_cr
+  StrCpy ${OUT} ${OUT} -1
+  StrCpy $2 ${OUT} 1 -1
+${PREFIX}_cr:
+  StrCmp $2 "$\r" 0 ${PREFIX}_done
+  StrCpy ${OUT} ${OUT} -1
 ${PREFIX}_done:
 !macroend
 
