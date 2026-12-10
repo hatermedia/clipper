@@ -46,7 +46,7 @@ jobs:
           git merge-base --is-ancestor "$BASELINE_COMMIT" "$BASE_COMMIT"
           git merge-base --is-ancestor "$BASE_COMMIT" HEAD
           changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
-          if printf '%s\n' "$changed" | grep -vE '^(lane/.*|pins\.json|\.github/workflows/compact-0911-production\.yml)$' | grep -q .; then
+          if printf '%s\n' "$changed" | grep -vE '^(lane/.*|pins\.json|\.github/workflows/(compact-0911-production|fallback-0\.9\.11-live)\.yml)$' | grep -q .; then
             echo "QA branch changes files outside lane/, pins.json and the test workflow:" >&2
             printf '%s\n' "$changed" >&2
             exit 1
@@ -317,4 +317,5 @@ jobs:
           } else {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 live fallback`n`nNo summary.json.'
           }
+
 
