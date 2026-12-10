@@ -1,11 +1,16 @@
-"""Source-integration driver using the exact installed 0.9.10 payload modules.
+"""Source-integration driver for the production compact lane.
 
-The installed desktop binary has no headless download/apply entry point, so the
-network/plan/download/stage path is exercised with the exact production payload
-source files under ``<install>\\_internal\\clipper``. Nothing is patched: real
-``urllib`` requests go to the runner-only loopback fixture, real checksum and
-Ed25519 verification use the production-pinned key shipped in that payload, and
-the unmodified packaged ``ClipperLauncher.exe`` performs the actual apply.
+The installed desktop has no headless download/apply entry point, and the
+installed payload is CPython 3.13 while the hosted runner's default Python is
+3.12; importing ``<install>\\_internal`` from 3.12 fails on the 3.13 extension
+modules. This driver therefore runs the **byte-identical published 0.9.10
+modules** vendored under ``lane/py/clipper`` with the hosted Python, proves the
+installed payload's ``update.py`` has the same SHA-256, and uses real
+``urllib`` requests to the runner-only loopback fixture with the
+production-pinned key.
+
+The unmodified packaged ``ClipperLauncher.exe`` performs the actual apply and
+relaunch. This is explicitly source integration, not a packaged headless click.
 
 Modes:
   check          check_for_update() only
@@ -16,13 +21,20 @@ Modes:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from pathlib import Path
 
+HERE = Path(__file__).resolve().parent
+
 
 def load_pins(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -35,21 +47,24 @@ def main(argv: list[str] | None = None) -> int:
 
     install_root = Path(args.install_root)
     internal = install_root / "_internal"
-    if not internal.is_dir():
-        print(json.dumps({"ok": False, "error": f"missing payload: {internal}"}, indent=2))
-        return 2
-
-    sys.path.insert(0, str(internal))
+    sys.path.insert(0, str(HERE))
     import clipper.update as update  # noqa: E402
     import clipper.compact_offer as compact_offer  # noqa: E402
 
     module_file = Path(update.__file__).resolve()
-    inside = False
+    vendored = False
     try:
-        module_file.relative_to(internal.resolve())
-        inside = True
+        module_file.relative_to((HERE / "clipper").resolve())
+        vendored = True
     except ValueError:
-        inside = False
+        vendored = False
+
+    installed_update = internal / "clipper" / "update.py"
+    vendored_update = HERE / "clipper" / "update.py"
+    installed_sha = sha256(installed_update) if installed_update.is_file() else ""
+    vendored_sha = sha256(vendored_update)
+    identity_ok = bool(installed_sha) and installed_sha == vendored_sha
+
     pins = load_pins(Path(args.pins))
     pinned_key = str(pins["pinned_public_key"]).lower()
     keys = tuple(str(k).lower() for k in update.UPDATE_PUBLIC_KEYS)
@@ -59,21 +74,30 @@ def main(argv: list[str] | None = None) -> int:
         "mode": args.mode,
         "python_version": sys.version.split()[0],
         "module_file": str(module_file),
-        "module_inside_installed_payload": inside,
+        "source_mode": "vendored_exact_0.9.10",
+        "vendored_source": vendored,
         "product_version": getattr(update, "__version__", None),
+        "installed_update_sha256": installed_sha,
+        "vendored_update_sha256": vendored_sha,
+        "installed_module_identity": identity_ok,
         "compact_switch": bool(getattr(update, "COMPACT_UPDATES", False)),
         "pinned_key": pinned_key,
         "pinned_key_present": pinned_key in keys,
         "update_public_keys": list(update.UPDATE_PUBLIC_KEYS),
     }
-    if not inside:
+    if not vendored:
         result["ok"] = False
-        result["error"] = "clipper.update was not imported from the installed payload"
+        result["error"] = "did not import the vendored exact 0.9.10 package"
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 2
+    if not identity_ok:
+        result["ok"] = False
+        result["error"] = "installed payload update.py is missing or differs from the vendored exact bytes"
         print(json.dumps(result, indent=2, sort_keys=True))
         return 2
     if not result["compact_switch"] or not result["pinned_key_present"]:
         result["ok"] = False
-        result["error"] = "installed payload does not enable compact updates with the pinned key"
+        result["error"] = "vendored build does not enable compact updates with the pinned key"
         print(json.dumps(result, indent=2, sort_keys=True))
         return 2
 

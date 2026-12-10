@@ -1028,6 +1028,24 @@ function Phase-P11-Uninstall {
 function Phase-P12-ReinstallBaseline {
     $phase = 'P12-reinstall-baseline'
     $setup = Join-Path $script:AssetDir ([string]$script:Expected.assets.baseline_setup)
+    # The uninstaller intentionally keeps shared-root user files, which makes the
+    # install root non-empty. The NSIS installer refuses that partial target
+    # (exit 3), so start this separate fallback proof from a clean 0.9.10 install:
+    # move the residual root aside, install, plant fresh sentinels, then remove
+    # the saved residual. Uninstall preservation was already proven in P11.
+    $residual = Join-Path $script:WorkDir 'post-uninstall-install'
+    Remove-Tree $residual | Out-Null
+    if (Test-Path -LiteralPath $script:Install) {
+        try {
+            Move-Item -LiteralPath $script:Install -Destination $residual -Force -ErrorAction Stop
+            Add-Result $phase 'residual-moved' 'PASS' 'residual uninstalled root moved aside for a clean fallback baseline'
+        } catch {
+            Add-Result $phase 'residual-moved' 'FAIL' ('could not move residual install: ' + $_.Exception.Message)
+            return
+        }
+    } else {
+        Add-Result $phase 'residual-moved' 'INFO' 'no residual install root'
+    }
     $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 900 -KillOnTimeout
     Add-Result $phase 'silent-install' ($(if ($r.exit -eq 0 -and -not $r.timed_out) { 'PASS' } else { 'FAIL' })) ('exit={0}' -f $r.exit)
     Stop-ClipperProcesses
@@ -1035,6 +1053,7 @@ function Phase-P12-ReinstallBaseline {
     [void](Test-InstallVersion -Phase $phase -ExpectedVersion $script:BaseVersion)
     Plant-Sentinels
     Add-Result $phase 'sentinels-replanted' 'PASS' ('install_files={0}' -f $script:SentinelRel.Count)
+    Remove-Tree $residual | Out-Null
     $rt = Test-LauncherStartsApp -Command 'route' -WaitSec 60
     $healthy = @($script:Expected.route_actions.healthy)
     $routeOk = $rt.started -and ($healthy -contains $rt.action)

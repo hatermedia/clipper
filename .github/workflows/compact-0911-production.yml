@@ -13,7 +13,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: clipper-0.9.11-production-compact-${{ github.sha }}
+  group: clipper-0.9.11-production-compact
   cancel-in-progress: false
 
 env:
@@ -161,6 +161,11 @@ jobs:
           if ($actual -ne [string]$id.pins_sha256) { throw 'pins.json changed after fetch' }
           if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
 
+      - name: Select Python 3.13 for source integration
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
       - name: Run hosted production compact acceptance
         shell: pwsh
         run: |
@@ -220,6 +225,7 @@ jobs:
           } else {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
           }
+
 
 
 

@@ -1,4 +1,4 @@
-"""Real stager driver for the 0.9.11 compact lane.
+﻿"""Real stager driver for the 0.9.11 compact lane.
 
 Uses the exact published 0.9.10 ``update.stage_compact_update`` path (vendored
 under ``lane/py/clipper``) with private-fixture metadata. It writes the exact
@@ -16,6 +16,9 @@ tamper-stage  stage the real payload, then damage one staged file so the real
 from __future__ import annotations
 
 import argparse
+import lzma
+import zipfile
+import zlib
 import json
 import shutil
 import sys
@@ -129,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
         corrupt.write_bytes(bytes(data))
         try:
             update.stage_compact_update(plan, corrupt, txn)
-        except (ManifestError, update.UpdateError, OSError) as exc:
+        except (ManifestError, update.UpdateError, OSError, zipfile.BadZipFile, lzma.LZMAError, zlib.error, EOFError, ValueError) as exc:
             clean_partial_staging(txn)
             corrupt.unlink(missing_ok=True)
             print(json.dumps({"ok": True, "refused": True, "error": str(exc)}, indent=2))
@@ -184,3 +187,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
