@@ -4,6 +4,60 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.12] - 2026-12-11
+
+The full-installer bridge for the next compact successor. 0.9.12 is published as
+a normal full installer for every install; no compact payload archive or
+envelope is offered for 0.9.12. It carries the compact client, the provisioned
+stable launcher, opt-in recovery and the same-build base manifest, and it adds
+the Setup half of the signed automatic-update claim protocol so a later compact
+successor can hand off to Setup safely.
+
+### Automatic Setup handoff
+
+- Setup now takes the same exclusive transaction lock as the updater before it
+  checks or writes anything. When the helper launches it automatically, Setup
+  validates the signed claim (`clipper-setup-claim/1`) under that lock: the
+  attempt id, target version, install root and transaction root must all match.
+- The automatic route is used only when the signed update metadata declares
+  `setup_interlock_protocol: 1`. Without that proof the existing manual
+  full-installer flow is unchanged and no claim is sent.
+- A refused claim writes nothing. Distinct exit codes separate a lock that
+  could not be taken (6), a claim or precondition refusal (7), and an install
+  that completed but could not quarantine a stale record (8).
+- After a verified complete install, Setup quarantines an orphan marker,
+  journal or claim instead of deleting it. The helper leaves the marker to
+  Setup after handoff so a fast successful install is never re-marked.
+
+### Updater card and outcomes
+
+- Replace the updater's console-only feedback with a native Windows progress
+  card: one changing phase, measured byte progress only for phases that can be
+  measured, and an indeterminate block where they cannot.
+- The card exposes its phase and status text to Narrator, throttles progress
+  announcements to phase changes and quarter steps, and keeps the swap window
+  non-cancellable.
+- Safe failure, restored backup and unresolved repair are reported as distinct
+  outcomes, and the durable outcome is attempt-correlated so a successful
+  update is never reported as a restart failure.
+
+### Packaging
+
+- The installer is compiled with the Setup interlock and the build fails if the
+  produced installer lacks the compile-time marker.
+- The build emits `ClipperManifest-0.9.12.json` from the exact tree NSIS
+  packages. That manifest is the base for the next compact successor; 0.9.12
+  itself publishes no compact payload archive or envelope.
+
+### Upgrade notes
+
+- Every 0.9.11 and earlier install, portable or wheel install, and install
+  without the launcher updates to 0.9.12 with the full installer.
+- Keep the provisioned stable launcher and recovery switch to be eligible for
+  the next compact successor, which targets the exact 0.9.12 tree.
+
+Release notes: `docs/RELEASE_NOTES_v0.9.12.md`.
+
 ## [0.9.11] - 2026-12-10
 
 The first compact successor release. 0.9.11 is published as a signed compact
