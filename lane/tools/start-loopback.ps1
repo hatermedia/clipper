@@ -72,8 +72,9 @@ $certText = $cert.ExportCertificatePem() + "`n"
 [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 
 Step 'cert-trust'
-$add = & certutil.exe -addstore -user Root $cerPath 2>&1
-if ($LASTEXITCODE -ne 0) { throw ('certutil addstore failed: ' + (($add | Out-String).Trim())) }
+$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
+$rootStore.Open('ReadWrite')
+try { $rootStore.Add($cert) } finally { $rootStore.Close() }
 
 $initial = [ordered]@{
     pid = 0

@@ -185,7 +185,15 @@ jobs:
             ${{ runner.temp }}\clipper-0911\detail\transcript.txt
             ${{ runner.temp }}\clipper-0911\detail\asset-verify.json
             ${{ runner.temp }}\clipper-0911\detail\logs\**
-            ${{ runner.temp }}\clipper-0911\detail\loopback\**
+            ${{ runner.temp }}\clipper-0911\detail\loopback\loopback-access.jsonl
+            ${{ runner.temp }}\clipper-0911\detail\loopback\cleanup.json
+            ${{ runner.temp }}\clipper-0911\detail\loopback\start-steps.log
+            ${{ runner.temp }}\clipper-0911\detail\loopback\loopback.out.txt
+            ${{ runner.temp }}\clipper-0911\detail\loopback\loopback.err.txt
+            ${{ runner.temp }}\clipper-0911\detail\loopback\loopback-state.json
+            ${{ runner.temp }}\clipper-0911\detail\HUNG.json
+            ${{ runner.temp }}\clipper-0911\detail\progress.json
+            ${{ runner.temp }}\clipper-0911\detail\watchdog.log
             ${{ runner.temp }}\clipper-0911\detail\REFUSED.json
           if-no-files-found: warn
           retention-days: 14
@@ -212,4 +220,5 @@ jobs:
           } else {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
           }
+
 

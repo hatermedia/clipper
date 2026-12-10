@@ -132,7 +132,7 @@ function Invoke-Bounded {
     $p = Start-Process @sp
     $exited = $p.WaitForExit($TimeoutSec * 1000)
     if (-not $exited -and $KillOnTimeout) {
-        try { $p.Kill() } catch { }
+        try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { try { $p.Kill() } catch { } }
         $exited = $p.WaitForExit(5000)
     }
     $code = $null

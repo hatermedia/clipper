@@ -176,7 +176,7 @@ foreach ($name in @('pwsh', 'powershell')) {
 }
 if (-not $shell) { $shell = (Get-Process -Id $PID).Path }
 $varg = '-NoLogo -NoProfile -NonInteractive -File "{0}" -AssetsDir "{1}" -PinsPath "{2}" -ReportPath "{3}"' -f (Join-Path $PSScriptRoot 'verify-assets.ps1'), $assets, $script:PinsPath, $report
-$vr = Invoke-Bounded -File $shell -ArgStr $varg -TimeoutSec 1200
+$vr = Invoke-Bounded -File $shell -ArgStr $varg -TimeoutSec 1200 -KillOnTimeout
 $script:AssetPreflight = Read-Json $report
 if (-not $script:AssetPreflight) {
     $script:AssetPreflight = [pscustomobject]@{ ok = $false; failures = @('asset preflight produced no report: ' + $vr.stdout + ' ' + $vr.stderr) }
@@ -209,16 +209,30 @@ $phaseList = @(
     @{ id = 'P14-uninstall-after-fallback'; fn = { Phase-P14-Uninstall2 } }
 )
 
-foreach ($item in $phaseList) {
-    $sw = [Diagnostics.Stopwatch]::StartNew()
-    Write-Log ('--- ' + $item.id + ' ---')
-    try { & $item.fn | Out-Null } catch { Add-Result $item.id 'phase' 'FAIL' ('unhandled: ' + $_.Exception.Message) }
-    $sw.Stop()
-    Add-Result $item.id '_duration' 'INFO' ([math]::Round($sw.Elapsed.TotalSeconds, 1))
+$watchdog = $null
+$watchdogLog = Join-Path $detail 'watchdog.log'
+try {
+    $watchdogScript = Join-Path $PSScriptRoot 'tools\watchdog.ps1'
+    $watchdogArg = '-NoLogo -NoProfile -NonInteractive -File "{0}" -ParentPid {1} -Minutes 40 -Marker "{2}"' -f $watchdogScript, $PID, (Join-Path $detail 'HUNG.json')
+    $watchdog = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList $watchdogArg -PassThru -NoNewWindow -RedirectStandardOutput $watchdogLog -RedirectStandardError ($watchdogLog + '.err')
+    Write-Log 'watchdog started (40 min bounded run)'
+} catch {
+    Write-Log ('watchdog start failed: ' + $_.Exception.Message)
 }
 
-# Always revert the runner-only hosts/cert trust, even after a failed phase.
-try { Stop-LoopbackFixture } catch { }
+try {
+    foreach ($item in $phaseList) {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Write-Log ('--- ' + $item.id + ' ---')
+        try { & $item.fn | Out-Null } catch { Add-Result $item.id 'phase' 'FAIL' ('unhandled: ' + $_.Exception.Message) }
+        $sw.Stop()
+        Add-Result $item.id '_duration' 'INFO' ([math]::Round($sw.Elapsed.TotalSeconds, 1))
+    }
+} finally {
+    # Always revert the runner-only hosts/cert trust, even after a failed phase.
+    try { Stop-LoopbackFixture } catch { }
+    if ($watchdog -and -not $watchdog.HasExited) { try { Stop-Process -Id $watchdog.Id -Force } catch { } }
+}
 
 function Get-PhaseStatus {
     param([string]$Phase)
@@ -321,5 +335,6 @@ if ($env:GITHUB_STEP_SUMMARY) {
 Write-Log ('=== done: outcome=' + $outcome + ' ok=' + $ok + ' failures=' + $script:Failures.Count + ' blocked=' + $script:Blocked.Count + ' ===')
 try { Stop-Transcript | Out-Null } catch { }
 if ($ok) { exit 0 } else { exit 1 }
+
 
 

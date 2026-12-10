@@ -23,7 +23,16 @@ if ($state.pid) {
 
 foreach ($thumb in @([string]$state.ca_thumbprint, [string]$state.leaf_thumbprint)) {
     if (-not $thumb) { continue }
-    foreach ($storeName in @('Root', 'My')) { & certutil.exe -delstore -user $storeName $thumb | Out-Null }
+    foreach ($storeName in @('Root', 'My')) {
+        try {
+            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'CurrentUser')
+            $store.Open('ReadWrite')
+            try {
+                $found = @($store.Certificates | Where-Object { $_.Thumbprint -eq $thumb })
+                foreach ($c in $found) { $store.Remove($c) }
+            } finally { $store.Close() }
+        } catch { }
+    }
 }
 
 if ($state.hosts -and $state.hosts_backup -and (Test-Path -LiteralPath $state.hosts_backup)) {

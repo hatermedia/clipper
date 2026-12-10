@@ -1,4 +1,4 @@
-# phases.ps1 - 0.9.11 production compact prepublication acceptance (schema 2).
+﻿# phases.ps1 - 0.9.11 production compact prepublication acceptance (schema 2).
 #
 # Uses the exact published 0.9.10 updater code vendored under lane/py/clipper
 # for plan/stage/signature verification. The stable launcher and the signed
@@ -78,7 +78,7 @@ function Invoke-Launcher {
     $exe = Get-LauncherExe
     $cfg = Get-LauncherConfig
     $arg = '--config "{0}" --json {1}' -f $cfg, $Rest
-    return Invoke-Bounded -File $exe -ArgStr $arg -TimeoutSec $TimeoutSec
+    return Invoke-Bounded -File $exe -ArgStr $arg -TimeoutSec $TimeoutSec -KillOnTimeout
 }
 
 function Invoke-LauncherApplyObserved {
@@ -104,7 +104,7 @@ function Invoke-LauncherApplyObserved {
         Start-Sleep -Milliseconds 25
     }
     $exited = $p.HasExited
-    if (-not $exited) { try { $p.Kill() } catch { } }
+    if (-not $exited) { try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { try { $p.Kill() } catch { } } }
     try { [void]$p.WaitForExit(120000) } catch { }
     $stdout = ''
     if (Test-Path -LiteralPath $o) { try { $stdout = Get-Content -LiteralPath $o -Raw } catch { } }
@@ -221,7 +221,7 @@ function Invoke-LaneFixture {
     param([string]$Mode, [int]$TimeoutSec = 180)
     $scriptPath = Join-Path $script:LanePy 'lane_fixture.py'
     $arg = '"{0}" --pins "{1}" --asset-dir "{2}" --install-root "{3}" --mode {4}' -f $scriptPath, $script:PinsPath, $script:AssetDir, $script:Install, $Mode
-    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec
+    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec -KillOnTimeout
     return [pscustomobject]@{
         exit = $r.exit
         stdout = $r.stdout
@@ -234,7 +234,7 @@ function Invoke-LaneStage {
     param([string]$Mode, [int]$TimeoutSec = 900)
     $scriptPath = Join-Path $script:LanePy 'lane_stage.py'
     $arg = '"{0}" --pins "{1}" --asset-dir "{2}" --install-root "{3}" --transaction-root "{4}" --mode {5}' -f $scriptPath, $script:PinsPath, $script:AssetDir, $script:Install, $script:Txn, $Mode
-    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec
+    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec -KillOnTimeout
     return [pscustomobject]@{
         exit = $r.exit
         stdout = $r.stdout
@@ -247,7 +247,7 @@ function Invoke-LaneLive {
     param([string]$Mode, [int]$TimeoutSec = 1800)
     $scriptPath = Join-Path $script:LanePy 'lane_live.py'
     $arg = '"{0}" --pins "{1}" --install-root "{2}" --transaction-root "{3}" --mode {4}' -f $scriptPath, $script:PinsPath, $script:Install, $script:Txn, $Mode
-    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec
+    $r = Invoke-Bounded -File $script:Python -ArgStr $arg -TimeoutSec $TimeoutSec -KillOnTimeout
     return [pscustomobject]@{ exit = $r.exit; stdout = $r.stdout; stderr = $r.stderr; obj = (Convert-OutputJson $r.stdout) }
 }
 
@@ -486,7 +486,7 @@ function Phase-P1-BaselineInstall {
         Add-Result $phase 'clean-baseline' 'FAIL' 'a Clipper install or registry key already exists before the baseline install'
         return
     }
-    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 900
+    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 900 -KillOnTimeout
     Add-Result $phase 'silent-install' ($(if ($r.exit -eq 0 -and -not $r.timed_out) { 'PASS' } else { 'FAIL' })) ('exit={0} timed_out={1}' -f $r.exit, $r.timed_out)
     Stop-ClipperProcesses
     Update-InstalledPaths
@@ -498,7 +498,7 @@ function Phase-P1-BaselineInstall {
 
     $app = Get-AppExe
     if (Test-Path -LiteralPath $app) {
-        $s = Invoke-Bounded -File $app -ArgStr '--smoke-test' -TimeoutSec 240
+        $s = Invoke-Bounded -File $app -ArgStr '--smoke-test' -TimeoutSec 240 -KillOnTimeout
         Add-Result $phase 'smoke-test' ($(if ($s.exit -eq 0) { 'PASS' } else { 'FAIL' })) ('exit={0} timed_out={1}' -f $s.exit, $s.timed_out)
     } else {
         Add-Result $phase 'smoke-test' 'FAIL' ('app exe missing at ' + $app)
@@ -541,7 +541,7 @@ function Phase-P2-Provisioned {
     $keyOk = $false
     $keyDetail = 'n/a'
     if ($raw) {
-        $configured = @($raw.public_keys)
+        $configured = @($raw.public_keys | Where-Object { $_ })
         if ($configured.Count -eq 0) {
             $keyOk = $true
             $keyDetail = 'config has no key list; compiled launcher pin is authoritative'
@@ -942,7 +942,7 @@ function Phase-P10-RealApply {
     Start-Sleep -Milliseconds 2000
     $app = Get-AppExe
     if (Test-Path -LiteralPath $app) {
-        $s = Invoke-Bounded -File $app -ArgStr '--smoke-test' -TimeoutSec 240
+        $s = Invoke-Bounded -File $app -ArgStr '--smoke-test' -TimeoutSec 240 -KillOnTimeout
         Add-Result $phase 'app-smoke' ($(if ($s.exit -eq 0) { 'PASS' } else { 'FAIL' })) ('exit={0}' -f $s.exit)
     }
     Stop-ClipperProcesses
@@ -1028,7 +1028,7 @@ function Phase-P11-Uninstall {
 function Phase-P12-ReinstallBaseline {
     $phase = 'P12-reinstall-baseline'
     $setup = Join-Path $script:AssetDir ([string]$script:Expected.assets.baseline_setup)
-    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 900
+    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 900 -KillOnTimeout
     Add-Result $phase 'silent-install' ($(if ($r.exit -eq 0 -and -not $r.timed_out) { 'PASS' } else { 'FAIL' })) ('exit={0}' -f $r.exit)
     Stop-ClipperProcesses
     Update-InstalledPaths
@@ -1065,7 +1065,7 @@ function Phase-P13-Fallback {
     }
     $fbHash = Get-Sha256 $setup
     Add-Result $phase 'signed-fallback-pin' ($(if ($fbHash -eq ([string]$script:Pins.candidate.installer.sha256).ToLowerInvariant()) { 'PASS' } else { 'FAIL' })) ('sha256=' + $fbHash)
-    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 1200
+    $r = Invoke-Bounded -File $setup -ArgStr '/S' -TimeoutSec 1200 -KillOnTimeout
     Add-Result $phase 'signed-fallback-installer' ($(if ($r.exit -eq 0 -and -not $r.timed_out) { 'PASS' } else { 'FAIL' })) ('exit={0} timed_out={1}' -f $r.exit, $r.timed_out)
     Stop-ClipperProcesses
     Update-InstalledPaths
@@ -1109,3 +1109,5 @@ function Phase-P14-Uninstall2 {
     Add-Result $phase 'txn-user-state-preserved' ($(if ($txnCmp.ok) { 'PASS' } else { 'FAIL' })) ('missing={0} changed={1}' -f $txnCmp.missing.Count, $txnCmp.changed.Count)
     Add-Result $phase 'launcher-removed' ($(if (-not (Test-Path -LiteralPath $script:StableDir)) { 'PASS' } else { 'FAIL' })) 'launcher directory removed'
 }
+
+
