@@ -940,7 +940,12 @@ def _apply_staged_update_with_outcome(
                 config,
                 {
                     "version": version,
-                    "status": "refused" if isinstance(exc, EntryError) else "failed",
+                    "status": (
+                        "refused"
+                        if isinstance(exc, EntryError)
+                        and not getattr(exc, "unexpected", False)
+                        else "failed"
+                    ),
                     "applied": False,
                     "install_state": install_state,
                     "install_state_evidence": evidence,
@@ -1165,6 +1170,17 @@ def _apply_staged_update(
         # outcome can classify the install without guessing.
         error = EntryError(str(exc))
         _copy_activation_facts(exc, error)
+        raise error from exc
+    except Exception as exc:
+        # Any other activation failure is a real fault, not a refusal, but it still
+        # leaves through this module's one stable error surface: by the time
+        # ``activate`` re-raises, it has already rolled the old tree back, and the
+        # CLI must still report the classified install state. Keep the original
+        # exception as the cause and the activation facts unchanged, and mark it
+        # so the durable outcome is recorded as "failed" rather than "refused".
+        error = EntryError(f"activation failed unexpectedly: {exc}")
+        _copy_activation_facts(exc, error)
+        error.unexpected = True  # type: ignore[attr-defined]
         raise error from exc
 
     plan["applied"] = result.state == STATE_COMMITTED

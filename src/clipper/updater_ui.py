@@ -436,6 +436,7 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     WS_CHILD = 0x40000000
     WS_CLIPCHILDREN = 0x02000000
     WS_TABSTOP = 0x00010000
+    WS_VISIBLE = 0x10000000
     WS_EX_APPWINDOW = 0x00040000
     WS_EX_CONTROLPARENT = 0x00010000
     BS_OWNERDRAW = 0x0000000B
@@ -476,6 +477,7 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     DT_NOPREFIX = 0x00000800
     TRANSPARENT = 1
     NULL_BRUSH = 5
+    NULL_PEN = 8
     DIB_RGB_COLORS = 0
     IMAGE_ICON = 1
     LR_DEFAULTCOLOR = 0
@@ -713,23 +715,38 @@ class _Fonts:
 # --------------------------------------------------------------------------- #
 def _fill_round(hdc, rect: Rect, color: int, radius: int) -> None:
     brush = gdi32.CreateSolidBrush(_rgb(color))
+    if not brush:
+        return
     old_brush = gdi32.SelectObject(hdc, brush)
-    old_pen = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_BRUSH))
-    gdi32.RoundRect(hdc, rect.x, rect.y, rect.right, rect.bottom, radius, radius)
-    gdi32.SelectObject(hdc, old_brush)
-    gdi32.SelectObject(hdc, old_pen)
-    gdi32.DeleteObject(brush)
+    # A NULL_PEN clears the outline: RoundRect then paints only the fill. The
+    # brush must stay selected here; clearing it would leave the shape unpainted.
+    old_pen = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_PEN))
+    try:
+        gdi32.RoundRect(hdc, rect.x, rect.y, rect.right, rect.bottom, radius, radius)
+    finally:
+        # Deselect in reverse order, then free the only owned object.
+        if old_pen:
+            gdi32.SelectObject(hdc, old_pen)
+        if old_brush:
+            gdi32.SelectObject(hdc, old_brush)
+        gdi32.DeleteObject(brush)
 
 
 def _stroke_round(hdc, rect: Rect, color: int, radius: int) -> None:
     pen = gdi32.CreatePen(PS_SOLID, 1, _rgb(color))
+    if not pen:
+        return
     old_pen = gdi32.SelectObject(hdc, pen)
     old_brush = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_BRUSH))
-    gdi32.RoundRect(hdc, rect.x, rect.y, rect.right - 1, rect.bottom - 1,
-                    radius, radius)
-    gdi32.SelectObject(hdc, old_pen)
-    gdi32.SelectObject(hdc, old_brush)
-    gdi32.DeleteObject(pen)
+    try:
+        gdi32.RoundRect(hdc, rect.x, rect.y, rect.right - 1, rect.bottom - 1,
+                        radius, radius)
+    finally:
+        if old_brush:
+            gdi32.SelectObject(hdc, old_brush)
+        if old_pen:
+            gdi32.SelectObject(hdc, old_pen)
+        gdi32.DeleteObject(pen)
 
 
 def _text(

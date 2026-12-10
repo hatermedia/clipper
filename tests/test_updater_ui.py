@@ -417,6 +417,10 @@ def test_terminal_status_is_announced_with_its_reason(monkeypatch) -> None:
 @requires_windows
 def test_progress_announcements_are_quarter_stepped(monkeypatch) -> None:
     window, _written, events = _fake_window(monkeypatch)
+    # The announce key is derived from the model, so the fixture needs a starting
+    # view. It is a different phase, so the first sync counts as the one phase
+    # change rather than as progress.
+    window.view = ui.ViewState(phase_id="preparing", done=0, total=100)
     window._announced = window._announce_key()
     for done in (1, 5, 24, 26, 49, 51, 99, 100):
         window.view = ui.ViewState(phase_id="verify-staged", done=done, total=100)
@@ -488,3 +492,101 @@ def test_draw_button_paints_the_pairs_these_tests_measure() -> None:
         "C_FOCUS_ON_SURFACE",
     ):
         assert token in source, token
+
+
+# --------------------------------------------------------------------------- #
+# Hosted regressions: hosted run 48470777473 (undefined style, empty fills)
+# --------------------------------------------------------------------------- #
+@requires_windows
+def test_fill_round_paints_with_a_null_pen_not_a_null_brush(monkeypatch) -> None:
+    """A fill must clear the *pen*; clearing the brush paints nothing at all."""
+
+    brush, null_pen, old_brush, old_pen = 501, ui.NULL_PEN, 601, 602
+    calls: list[tuple] = []
+    requested: list[int] = []
+
+    def stock_object(index):
+        requested.append(index)
+        return null_pen if index == ui.NULL_PEN else 0
+
+    def select(_hdc, obj):
+        calls.append(("select", obj))
+        return old_brush if obj == brush else old_pen
+
+    monkeypatch.setattr(ui.gdi32, "CreateSolidBrush", lambda _color: brush)
+    monkeypatch.setattr(ui.gdi32, "GetStockObject", stock_object)
+    monkeypatch.setattr(ui.gdi32, "SelectObject", select)
+    monkeypatch.setattr(
+        ui.gdi32, "RoundRect", lambda *args: calls.append(("round",)) or 1
+    )
+    monkeypatch.setattr(
+        ui.gdi32, "DeleteObject", lambda obj: calls.append(("delete", obj)) or 1
+    )
+
+    ui._fill_round(1, ui.Rect(0, 0, 10, 10), ui.C_ACCENT, 4)
+
+    # Only a NULL_PEN is asked for; the brush slot keeps the solid fill.
+    assert requested == [ui.NULL_PEN]
+    selected = [call[1] for call in calls if call[0] == "select"]
+    assert selected == [brush, null_pen, old_pen, old_brush]
+    # The shape is drawn between selecting the brush and releasing it.
+    assert calls.index(("round",)) > calls.index(("select", brush))
+    assert calls.index(("delete", brush)) > calls.index(("select", old_brush))
+
+
+@requires_windows
+def test_static_controls_are_created_visible(monkeypatch) -> None:
+    """Regression: ``CardWindow.create`` raised NameError on ``WS_VISIBLE``."""
+
+    created: list[tuple[str, int, int]] = []
+    stubs = {
+        "SetWindowLongPtrW": lambda *args: 0,
+        "SendMessageW": lambda *args: 0,
+        "SetWindowPos": lambda *args: 1,
+        "SetWindowTextW": lambda *args: 1,
+        "ShowWindow": lambda *args: 1,
+        "SetFocus": lambda *args: 0,
+        "NotifyWinEvent": lambda *args: None,
+    }
+    for name, stub in stubs.items():
+        monkeypatch.setattr(ui.user32, name, stub)
+
+    def create_window(*args):
+        _ex, cls, _text, style, _x, _y, _w, _h, _parent, ident, _inst, _param = args
+        created.append((cls, style, int(ident)))
+        return 900 + len(created)
+
+    monkeypatch.setattr(ui.user32, "CreateWindowExW", create_window)
+    monkeypatch.setattr(
+        ui._Fonts,
+        "for_scale",
+        classmethod(lambda cls, scale: type("Fonts", (), {"strong": 0, "caption": 0})()),
+    )
+
+    window = ui.CardWindow(version="0.9.13")
+    window.hwnd = 1
+    window.scale = 1.0
+    window.view = ui.ViewState(
+        phase_id="start", version="0.9.13", done=40, total=100
+    )
+    try:
+        window._create_controls()
+    finally:
+        for handle in window._buttons.values():
+            ui._BUTTON_STATE.pop(int(handle), None)
+
+    statics = [entry for entry in created if entry[0] == "STATIC"]
+    assert [ident for _cls, _style, ident in statics] == [ui.ID_PHASE, ui.ID_STATUS]
+    for _cls, style, _ident in statics:
+        assert style & ui.WS_CHILD
+        assert style & ui.WS_VISIBLE
+    phase_style, status_style = statics[0][1], statics[1][1]
+    assert phase_style & ui.SS_CENTERIMAGE
+    assert not status_style & ui.SS_CENTERIMAGE
+    buttons = [entry for entry in created if entry[0] == "BUTTON"]
+    assert len(buttons) == 2
+    for _cls, style, _ident in buttons:
+        assert style & ui.WS_CHILD
+        assert style & ui.WS_TABSTOP
+        assert style & ui.BS_OWNERDRAW
+

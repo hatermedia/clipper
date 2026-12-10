@@ -248,13 +248,13 @@ def test_compact_status_shows_staging_and_ignores_a_superseded_release(
     fake, calls, state = _window(
         monkeypatch, release=_release("9.9.10"), generation=2
     )
-    MainWindow._compact_status(fake, "Preparing the smaller updateâ€¦", 2, "9.9.10")
+    MainWindow._compact_status(fake, "Preparing the smaller update…", 2, "9.9.10")
     assert "Preparing" in state["label"]
-    assert state["action"] == "Preparingâ€¦"
+    assert state["action"] == "Preparing…"
 
     state["label"] = ""
     state["action"] = ""
-    MainWindow._compact_status(fake, "Preparing the smaller updateâ€¦", 2, "9.9.9")
+    MainWindow._compact_status(fake, "Preparing the smaller update…", 2, "9.9.9")
     assert state["label"] == ""
     assert state["action"] == ""
 

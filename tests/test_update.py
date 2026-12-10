@@ -447,7 +447,10 @@ def test_helper_script_enforces_exit_codes_and_unique_dirs() -> None:
         wait_pid=1234,
     )
     script = "\n".join(helper)
-    assert "$proc.ExitCode -ne 0" in script
+    # The exit code is read under a guard: a failed Refresh/ExitCode read is an
+    # uncertain setup, never an assumed success.
+    assert "try { $proc.Refresh(); $exitCode = $proc.ExitCode } catch {" in script
+    assert "$exitCode -ne 0" in script
     assert "Fail-Update 'installer-failed'" in script
     assert " 91" in script
     assert "Fail-Update 'aborted'" in script
@@ -2104,8 +2107,8 @@ def test_helper_script_relaunches_only_after_a_pre_write_failure() -> None:
     assert "if (Test-ClipperRunning) { return }" in script
     # Only known pre-write exits reopen the app:
     assert "$launcherExitSplit = $true" in script
-    assert "if ($proc.ExitCode -eq 3) { $preWrite = $true }" in script
-    assert "if ($proc.ExitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }" in script
+    assert "if ($exitCode -eq 3) { $preWrite = $true }" in script
+    assert "if ($exitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }" in script
     assert "$preWrite = $false" in script
     # Cancel, timeout and a still-running copy never relaunch.
     assert "92 $false" in script

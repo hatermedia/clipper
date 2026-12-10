@@ -297,11 +297,11 @@ def test_activate_rolls_back_when_verification_fails_after_swap(layout, monkeypa
     original_verify = update_activate._verify_tree
     calls = {"n": 0}
 
-    def failing_verify(root, manifest):
+    def failing_verify(root, manifest, progress=None):
         calls["n"] += 1
         if calls["n"] == 2:  # the post-swap verification
             raise update_activate.ActivationError("simulated post-swap corruption")
-        return original_verify(root, manifest)
+        return original_verify(root, manifest, progress)
 
     monkeypatch.setattr(update_activate, "_verify_tree", failing_verify)
     with pytest.raises(update_activate.ActivationError):
@@ -607,7 +607,9 @@ def test_first_rename_retries_a_transient_lock(layout, monkeypatch) -> None:
         version="9.9.9", base_version="9.9.8", state_root=layout["state"],
     )
     assert journal.state == update_activate.STATE_COMMITTED
-    assert calls["n"] == 3
+    # Three attempts at the first rename (install -> backup), then the single
+    # unretried move of the verified stage into place.
+    assert calls["n"] == 4
     assert (layout["install"] / "Clipper.exe").read_bytes() == b"NEW-EXE" * 120
 
 

@@ -20,6 +20,7 @@ def _marker(state: Path) -> Path:
 
 def test_transaction_lock_blocks_empty_or_partial_marker(tmp_path: Path) -> None:
     state = tmp_path / "state"
+    state.mkdir()
     for content in (b"", b"{not json", b"\x00\x01"):
         _marker(state).write_bytes(content)
         with pytest.raises(update_activate.SetupInterlockBlocked):

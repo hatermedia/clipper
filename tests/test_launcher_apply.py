@@ -562,13 +562,18 @@ def test_failed_swap_that_rolls_back_records_a_verified_rollback(
         raise RuntimeError("simulated post-swap failure")
 
     monkeypatch.setattr(update_activate, "_carry_forward", boom)
-    with pytest.raises(launcher_entry.EntryError):
+    with pytest.raises(launcher_entry.EntryError) as info:
         launcher_entry.apply_staged_update(at["cfg"], wait_pid=0, apply=True)
 
     outcome = _outcome(at["txn"])
     assert outcome["install_state"] == "rolled_back"
     assert outcome["install_state_evidence"] == "signed-base-verified"
     assert outcome["applied"] is False
+    # The unexpected failure is re-wrapped as the launcher's stable error, but it
+    # is recorded as a failure (not a refusal) and its cause is preserved.
+    assert outcome["status"] == "failed"
+    assert isinstance(info.value.__cause__, RuntimeError)
+    assert "simulated post-swap failure" in str(info.value)
     assert (at["install"] / "Clipper.exe").read_bytes() == b"old-EXE" * 20
 
 
