@@ -1,0 +1,198 @@
+name: clipper-0.9.11-fallback-live
+
+# Narrow, dispatch-only scenario: same signed v0.9.11 draft with compact trio,
+# damaged exact public 0.9.10 base, normal trusted download_installer path,
+# zero compact payload GET, exact installer GET, then execute the download.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: clipper-0.9.11-fallback-live-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPO: hatermedia/clipper
+  EXPECTED_REF: refs/heads/qa/0.9.11-production-compact-20261210
+  BASE_COMMIT: 562ec69b71faf1b2470004a7b611169d122cef71
+  BASELINE_COMMIT: 309de5d655b2f286d57aca9c5f71a85a5069f78b
+
+jobs:
+  fetch-assets:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    timeout-minutes: 40
+    steps:
+      - name: Checkout QA branch (no persisted credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify immutable checkout and candidate base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = "$EXPECTED_REPO"
+          test "$GITHUB_REF" = "$EXPECTED_REF"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git merge-base --is-ancestor "$BASELINE_COMMIT" "$BASE_COMMIT"
+          git merge-base --is-ancestor "$BASE_COMMIT" HEAD
+          changed="$(git diff --name-only "$BASE_COMMIT"..HEAD)"
+          if printf '%s\n' "$changed" | grep -vE '^(lane/.*|pins\.json|\.github/workflows/(compact-0911-production|fallback-0\.9\.11-live)\.yml)$' | grep -q .; then
+            echo "fallback branch changes files outside lane/pins/test workflows:" >&2
+            printf '%s\n' "$changed" >&2
+            exit 1
+          fi
+
+      - name: Fetch public baseline + signed draft subset (no execution)
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./lane/tools/fetch-assets.ps1 `
+            -PinsPath ./pins.json `
+            -OutDir "$env:RUNNER_TEMP/clipper-fallback/assets"
+
+      - name: Verify exact pins/signature/envelope (no execution)
+        shell: pwsh
+        run: |
+          ./lane/verify-assets.ps1 `
+            -AssetsDir "$env:RUNNER_TEMP/clipper-fallback/assets" `
+            -PinsPath ./pins.json `
+            -ReportPath "$env:RUNNER_TEMP/clipper-fallback/asset-verify.json"
+
+      - name: Stage identity and bundle lane
+        shell: pwsh
+        run: |
+          $identity = [ordered]@{
+            repository = $env:GITHUB_REPOSITORY
+            ref = $env:GITHUB_REF
+            sha = $env:GITHUB_SHA
+            base_commit = $env:BASELINE_COMMIT
+            branch_base_commit = $env:BASE_COMMIT
+            candidate_commit = '562ec69b71faf1b2470004a7b611169d122cef71'
+          }
+          $identity | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath ./lane/identity.json -Encoding utf8
+          tar -czf "$env:RUNNER_TEMP/clipper-fallback/lane.tgz" lane pins.json
+
+      - name: Upload lane + assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-fallback-lane
+          path: ${{ runner.temp }}/clipper-fallback/lane.tgz
+          retention-days: 1
+
+      - name: Upload verified assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-fallback-assets
+          path: ${{ runner.temp }}/clipper-fallback/assets/*
+          retention-days: 1
+
+      - name: Upload fetch evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-fallback-fetch-evidence
+          path: |
+            ${{ runner.temp }}/clipper-fallback/asset-verify.json
+            ${{ runner.temp }}/clipper-fallback/input-assets.json
+            ${{ runner.temp }}/clipper-fallback/fetch.log
+          if-no-files-found: warn
+          retention-days: 7
+
+  fallback-live:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/qa/0.9.11-production-compact-20261210'
+    needs: fetch-assets
+    runs-on: windows-latest
+    permissions: {}
+    timeout-minutes: 45
+    steps:
+      - name: Download lane (no checkout, no token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-fallback-lane
+          path: ${{ runner.temp }}\clipper-fallback
+
+      - name: Extract lane
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          tar -xzf "$env:RUNNER_TEMP\clipper-fallback\lane.tgz" -C "$env:RUNNER_TEMP\clipper-fallback"
+
+      - name: Download verified assets (no token)
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-fallback-assets
+          path: ${{ runner.temp }}\clipper-fallback\assets
+
+      - name: Verify identity without a token
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          $root = "$env:RUNNER_TEMP\clipper-fallback"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          if ($id.repository -ne $env:GITHUB_REPOSITORY) { throw 'repository mismatch' }
+          if ($id.ref -ne $env:GITHUB_REF) { throw 'ref mismatch' }
+          if ($id.sha -ne $env:GITHUB_SHA) { throw 'sha mismatch' }
+          if ($id.base_commit -ne '309de5d655b2f286d57aca9c5f71a85a5069f78b') { throw 'baseline mismatch' }
+          if ($id.branch_base_commit -ne '562ec69b71faf1b2470004a7b611169d122cef71') { throw 'branch base mismatch' }
+          if (-not $env:RUNNER_ENVIRONMENT -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'not github-hosted' }
+
+      - name: Select Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Live damaged-base full-installer fallback
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = "$env:RUNNER_TEMP\clipper-fallback"
+          $id = Get-Content -LiteralPath "$root\lane\identity.json" -Raw | ConvertFrom-Json
+          & "$root\lane\run-fallback-live.ps1" `
+            -Installer "$root\assets\ClipperSetup-0.9.10.exe" `
+            -LaneRoot $root `
+            -AssetsDir "$root\assets" `
+            -ExpectedSha $id.sha `
+            -ExpectedBase $id.base_commit `
+            -PinsPath "$root\pins.json"
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-fallback-live-evidence-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\summary.json
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\fallback.log
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\loopback\loopback-access.jsonl
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\loopback\cleanup.json
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\loopback\start-steps.log
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\loopback\loopback.out.txt
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\loopback\loopback.err.txt
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\live-driver.out.txt
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\live-driver.err.txt
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\*.out.txt
+            ${{ runner.temp }}\clipper-fallback\detail-fallback\*.err.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Publish summary
+        if: always()
+        shell: pwsh
+        run: |
+          $summary = "$env:RUNNER_TEMP\clipper-fallback\detail-fallback\summary.json"
+          if (Test-Path -LiteralPath $summary) {
+            $d = Get-Content -LiteralPath $summary -Raw | ConvertFrom-Json
+            $lines = @('### Clipper 0.9.11 live damaged-base fallback', '', ('- ok: **' + $d.ok + '**'), ('- installer GET bytes: ' + $d.installer_get_bytes), ('- payload GETs: ' + $d.payload_get_count), ('- failures: ' + @($d.failures).Count))
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          } else {
+            Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 live fallback`n`nNo summary.json.'
+          }

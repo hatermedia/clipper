@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pins", required=True)
     parser.add_argument("--install-root", required=True)
     parser.add_argument("--transaction-root", required=True)
-    parser.add_argument("--mode", choices=("check", "offer", "download-stage"), required=True)
+    parser.add_argument("--mode", choices=("check", "offer", "download-stage", "fallback-live"), required=True)
     args = parser.parse_args(argv)
 
     install_root = Path(args.install_root)
@@ -108,28 +108,52 @@ def main(argv: list[str] | None = None) -> int:
         result["has_installer"] = bool(release.has_installer)
         result["compact_updates_available"] = bool(update.compact_updates_available())
 
-        if args.mode in ("offer", "download-stage"):
+        if args.mode in ("offer", "download-stage", "fallback-live"):
             offer = compact_offer.build_offer(release, install_root=install_root)
             if offer is None:
                 result["offer"] = None
                 result["blockers"] = compact_offer.describe_blockers(release)
-                result["ok"] = False
-                result["error"] = "no compact offer"
-                print(json.dumps(result, indent=2, sort_keys=True))
-                return 2
-            result["offer"] = {
-                "version": offer.version,
-                "base_version": offer.base_version,
-                "download_bytes": offer.download_bytes,
-                "eligible": offer.eligible,
-                "reason": offer.reason,
-                "label": offer.label(),
+                if args.mode != "fallback-live":
+                    result["ok"] = False
+                    result["error"] = "no compact offer"
+                    print(json.dumps(result, indent=2, sort_keys=True))
+                    return 2
+            else:
+                result["offer"] = {
+                    "version": offer.version,
+                    "base_version": offer.base_version,
+                    "download_bytes": offer.download_bytes,
+                    "eligible": offer.eligible,
+                    "reason": offer.reason,
+                    "label": offer.label(),
+                }
+                if args.mode != "fallback-live" and not offer.eligible:
+                    result["ok"] = False
+                    result["error"] = f"compact offer is not eligible: {offer.reason}"
+                    print(json.dumps(result, indent=2, sort_keys=True))
+                    return 2
+
+        if args.mode == "fallback-live":
+            result["compact_decision"] = {
+                "offer_is_none": result.get("offer") is None,
+                "eligible": bool(result.get("offer", {}).get("eligible")) if result.get("offer") else False,
+                "reason": (result.get("offer", {}) or {}).get("reason", "no_offer"),
+                "release_has_compact_trio": bool(release.has_compact_payload),
+                "release_has_installer": bool(release.has_installer),
             }
-            if not offer.eligible:
-                result["ok"] = False
-                result["error"] = f"compact offer is not eligible: {offer.reason}"
-                print(json.dumps(result, indent=2, sort_keys=True))
-                return 2
+            destination = update.cached_installer_path(release)
+            installer = update.download_installer(release, destination=destination)
+            result["installer_path"] = str(installer)
+            result["installer_bytes"] = int(Path(installer).stat().st_size)
+            result["installer_sha256"] = update.sha256_file(installer)
+            pinned_installer = str(pins["candidate"]["installer"]["sha256"]).lower()
+            pinned_bytes = int(pins["candidate"]["installer"]["bytes"])
+            result["ok"] = (
+                result["installer_bytes"] == pinned_bytes
+                and result["installer_sha256"].lower() == pinned_installer
+            )
+            if not result["ok"]:
+                result["error"] = "downloaded installer does not match the pinned signed bytes"
 
         if args.mode == "download-stage":
             archive, summary = compact_offer.download_offer(release, install_root=install_root)
