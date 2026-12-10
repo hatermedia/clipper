@@ -214,7 +214,7 @@ def percent_text(done: int, total: int) -> str:
 # measured and never leaves the user without the next step.
 BUSY_HINT = "You don't need to do anything."
 KEEP_WORKING_HINT = "Open Clipper to keep working."
-RESTORED = "Your previous version was restored."
+RESTORED = "Your previous version was restored"
 # The unresolved state offers no in-card action, so the copy names the only real
 # route: the installed Start-menu shortcut runs the authenticated repair on launch.
 REPAIR_HINT = "Open Clipper from the Windows Start menu to try repair."
@@ -297,7 +297,11 @@ def layout(state: ViewState, scale: float = 1.0) -> CardLayout:
         # creation, drawing and command handling: a separate index would hide the
         # controls because ``_buttons`` is keyed by control id.
         for index, label in enumerate(state.buttons):
-            w = s(BUTTON_PRIMARY if index == 0 else BUTTON_SECONDARY)
+            # Only a real choice gets the primary width; a lone "Close" is a
+            # secondary action, so it keeps the secondary width and is not
+            # dressed up as the chosen one.
+            chosen = index == 0 and len(state.buttons) > 1
+            w = s(BUTTON_PRIMARY if chosen else BUTTON_SECONDARY)
             ident = ID_PRIMARY if index == 0 else ID_SECONDARY
             x -= w
             buttons.append((Rect(x, y, w, s(BUTTON_HEIGHT)), label, ident))
@@ -852,7 +856,11 @@ def _fill_round(hdc, rect: Rect, color: int, radius: int) -> None:
     # brush must stay selected here; clearing it would leave the shape unpainted.
     old_pen = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_PEN))
     try:
-        gdi32.RoundRect(hdc, rect.x, rect.y, rect.right, rect.bottom, radius, radius)
+        # RoundRect sizes its corner ellipse, it does not take a radius: passing
+        # ``radius`` would paint a corner that is half the specified one.
+        diameter = radius * 2
+        gdi32.RoundRect(hdc, rect.x, rect.y, rect.right, rect.bottom,
+                        diameter, diameter)
     finally:
         # Deselect in reverse order, then free the only owned object.
         if old_pen:
@@ -862,15 +870,20 @@ def _fill_round(hdc, rect: Rect, color: int, radius: int) -> None:
         gdi32.DeleteObject(brush)
 
 
-def _stroke_round(hdc, rect: Rect, color: int, radius: int) -> None:
-    pen = gdi32.CreatePen(PS_SOLID, 1, _rgb(color))
+def _stroke_round(
+    hdc, rect: Rect, color: int, radius: int, thickness: int = 1
+) -> None:
+    pen = gdi32.CreatePen(PS_SOLID, max(1, int(thickness)), _rgb(color))
     if not pen:
         return
     old_pen = gdi32.SelectObject(hdc, pen)
     old_brush = gdi32.SelectObject(hdc, gdi32.GetStockObject(NULL_BRUSH))
     try:
+        # The corner ellipse is sized in device pixels; the 14 DIP card radius
+        # only survives if the diameter is passed here.
+        diameter = radius * 2
         gdi32.RoundRect(hdc, rect.x, rect.y, rect.right - 1, rect.bottom - 1,
-                        radius, radius)
+                        diameter, diameter)
     finally:
         if old_brush:
             gdi32.SelectObject(hdc, old_brush)
@@ -928,9 +941,18 @@ def _draw_button(
         DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
     )
     if focused:
-        inset = Rect(rect.x + 2, rect.y + 2, rect.w - 4, rect.h - 4)
+        # DESIGN.md §13: focus is a 2 px inner ring. Both the inset and the ring
+        # thickness are DIP metrics, so they scale with the card instead of
+        # staying one device pixel wide at 150 percent.
+        inset = max(1, int(round(2 * scale)))
+        thickness = max(1, int(round(2 * scale)))
+        ring = Rect(
+            rect.x + inset, rect.y + inset,
+            rect.w - 2 * inset, rect.h - 2 * inset,
+        )
         _stroke_round(
-            hdc, inset, C_FOCUS_ON_ACCENT if primary else C_FOCUS_ON_SURFACE, radius
+            hdc, ring, C_FOCUS_ON_ACCENT if primary else C_FOCUS_ON_SURFACE,
+            max(1, radius - inset), thickness,
         )
 
 
@@ -1105,21 +1127,45 @@ def _mark_source() -> Path | None:
     return None
 
 
-def load_mark(size: int):
-    """The Clipper icon: the launcher's own resource, else a nearby .ico file."""
+def _is_frozen() -> bool:
+    """True inside the packaged launcher, where the module owns the product icon."""
 
-    if not _IS_WINDOWS:
-        return None
+    return bool(getattr(sys, "frozen", False) or getattr(sys, "_MEIPASS", None))
+
+
+def _module_icon(size: int):
+    """This process's own icon resource, or None.
+
+    Only the packaged launcher may be asked for it: started from a source
+    checkout the module is ``python.exe`` and this resource is the Python icon.
+    """
+
     try:
         module = kernel32.GetModuleHandleW(None)
-        icon = user32.LoadImageW(
+        return user32.LoadImageW(
             module, ctypes.cast(1, wintypes.LPCWSTR), IMAGE_ICON, size, size,
             LR_DEFAULTCOLOR,
         )
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def load_mark(size: int):
+    """The Clipper icon for this process, or None when no honest mark exists.
+
+    The packaged launcher embeds the product icon as its own resource and uses
+    it. A source checkout has no such resource -- the module there is the Python
+    interpreter -- so it loads the shipped ``packaging/icon.ico`` instead;
+    drawing the interpreter's icon would misbrand the card. When neither is
+    available the card shows no mark rather than someone else's icon.
+    """
+
+    if not _IS_WINDOWS:
+        return None
+    if _is_frozen():
+        icon = _module_icon(size)
         if icon:
             return icon
-    except Exception:  # noqa: BLE001
-        pass
     source = _mark_source()
     if source is None:
         return None
@@ -1369,8 +1415,11 @@ class CardWindow:
 
     def _apply_region(self) -> None:
         width, height = card_size(self.scale)
-        radius = int(round(CORNER_RADIUS * self.scale))
-        region = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius)
+        # Keep the clipped window region the same shape the card paints: the
+        # region API also wants the corner ellipse diameter, not the radius.
+        diameter = int(round(CORNER_RADIUS * self.scale)) * 2
+        region = gdi32.CreateRoundRectRgn(0, 0, width + 1, height + 1,
+                                          diameter, diameter)
         if region:
             user32.SetWindowRgn(self.hwnd, region, True)
 

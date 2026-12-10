@@ -12,6 +12,7 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
+import sys
 import zlib
 
 import pytest
@@ -936,4 +937,180 @@ def test_indeterminate_capture_paints_the_block() -> None:
             if tuple(rgba[index : index + 3]) == (0x2F, 0x9B, 0xFF):
                 accent += 1
     assert accent >= 200
+
+
+# --------------------------------------------------------------------------- #
+# Focused visual corrections (review of run 48480414422)
+# --------------------------------------------------------------------------- #
+def test_restored_headline_has_no_trailing_period() -> None:
+    """§13 prints the headline exactly as `Your previous version was restored`."""
+
+    assert ui.RESTORED == "Your previous version was restored"
+    assert not ui.RESTORED.endswith(".")
+    assert ui.headline_text(ui.ViewState(outcome=ui.OUTCOME_ROLLED_BACK)) == ui.RESTORED
+
+
+@requires_windows
+def test_source_mark_is_the_shipped_icon_not_the_interpreter(monkeypatch) -> None:
+    """Started from source the module is python.exe; its icon must never be used."""
+
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    shipped = object()  # a path that _mark_source found
+    monkeypatch.setattr(ui, "_mark_source", lambda: shipped)
+    module_handles: list = []
+    monkeypatch.setattr(
+        ui.kernel32, "GetModuleHandleW", lambda name: module_handles.append(name) or 1
+    )
+    loads: list[tuple] = []
+    monkeypatch.setattr(
+        ui.user32,
+        "LoadImageW",
+        lambda hinst, name, kind, w, h, flags: (
+            loads.append((hinst, name, w, h)) or 4242
+        ),
+    )
+
+    assert ui.load_mark(26) == 4242
+    # The mark came from the shipped file, never from the process image.
+    assert module_handles == []
+    assert loads == [(None, str(shipped), 26, 26)]
+
+
+@requires_windows
+def test_a_source_mark_never_falls_back_to_the_interpreter_icon(monkeypatch) -> None:
+    monkeypatch.delattr(sys, "frozen", raising=False)
+    monkeypatch.delattr(sys, "_MEIPASS", raising=False)
+    monkeypatch.setattr(ui, "_mark_source", lambda: None)
+    monkeypatch.setattr(
+        ui.kernel32, "GetModuleHandleW", lambda name: pytest.fail("must not ask")
+    )
+    monkeypatch.setattr(
+        ui.user32, "LoadImageW", lambda *args: pytest.fail("nothing to load")
+    )
+    assert ui.load_mark(26) is None
+
+
+@requires_windows
+def test_frozen_launcher_uses_its_own_icon_resource(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(ui, "_mark_source", lambda: pytest.fail("resource comes first"))
+    loads: list[tuple] = []
+    monkeypatch.setattr(
+        ui.user32, "LoadImageW",
+        lambda hinst, name, kind, w, h, flags: loads.append((hinst, w, h)) or 4242,
+    )
+    monkeypatch.setattr(ui.kernel32, "GetModuleHandleW", lambda name: 777)
+
+    assert ui.load_mark(26) == 4242
+    # The packaged launcher's own resource is the product icon.
+    assert loads == [(777, 26, 26)]
+
+
+@requires_windows
+def test_a_stripped_bundle_shows_no_mark_instead_of_a_wrong_one(monkeypatch) -> None:
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(ui, "_mark_source", lambda: None)
+    monkeypatch.setattr(ui.user32, "LoadImageW", lambda *args: 0)
+    monkeypatch.setattr(ui.kernel32, "GetModuleHandleW", lambda name: 777)
+    assert ui.load_mark(26) is None
+
+
+@requires_windows
+def test_round_rect_gets_the_corner_diameter_not_the_radius(monkeypatch) -> None:
+    """RoundRect sizes its corner ellipse; passing the radius halves the corner."""
+
+    rounds: list[tuple] = []
+    monkeypatch.setattr(ui.gdi32, "CreateSolidBrush", lambda color: 501)
+    monkeypatch.setattr(ui.gdi32, "SelectObject", lambda hdc, obj: 601)
+    monkeypatch.setattr(ui.gdi32, "GetStockObject", lambda index: 602)
+    monkeypatch.setattr(ui.gdi32, "DeleteObject", lambda obj: 1)
+    monkeypatch.setattr(
+        ui.gdi32, "RoundRect", lambda *args: rounds.append(args) or 1
+    )
+
+    ui._fill_round(1, ui.Rect(0, 0, 20, 20), ui.C_ACCENT, ui.CORNER_RADIUS)
+    assert rounds[-1][5:] == (ui.CORNER_RADIUS * 2, ui.CORNER_RADIUS * 2)
+
+    pens: list[tuple] = []
+    monkeypatch.setattr(
+        ui.gdi32, "CreatePen",
+        lambda style, width, color: pens.append((style, width, color)) or 701,
+    )
+    ui._stroke_round(1, ui.Rect(0, 0, 20, 20), ui.C_LINE, ui.CORNER_RADIUS, 2)
+    assert pens == [(ui.PS_SOLID, 2, ui._rgb(ui.C_LINE))]
+    assert rounds[-1][5:] == (ui.CORNER_RADIUS * 2, ui.CORNER_RADIUS * 2)
+
+
+@requires_windows
+def test_window_region_uses_the_same_diameter_as_the_paint(monkeypatch) -> None:
+    regions: list[tuple] = []
+    monkeypatch.setattr(
+        ui.gdi32, "CreateRoundRectRgn", lambda *args: regions.append(args) or 1
+    )
+    monkeypatch.setattr(ui.user32, "SetWindowRgn", lambda *args: 1)
+    window = object.__new__(ui.CardWindow)
+    window.hwnd = 5
+    window.scale = 1.5
+
+    window._apply_region()
+
+    width, height = ui.card_size(1.5)
+    diameter = int(round(ui.CORNER_RADIUS * 1.5)) * 2
+    assert regions == [(0, 0, width + 1, height + 1, diameter, diameter)]
+
+
+@requires_windows
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_focus_ring_is_a_scaled_two_pixel_inset(monkeypatch, scale: float) -> None:
+    """§13 asks for a 2 px inner ring; at 150 percent it must still be 2 DIP."""
+
+    from types import SimpleNamespace
+
+    strokes: list[tuple] = []
+    monkeypatch.setattr(ui, "_fill_round", lambda *args: None)
+    monkeypatch.setattr(ui, "_text", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        ui, "_stroke_round",
+        lambda hdc, rect, color, radius, thickness=1: strokes.append(
+            (rect, color, radius, thickness)
+        ),
+    )
+    rect = ui.Rect(10, 10, int(round(ui.BUTTON_PRIMARY * scale)),
+                   int(round(ui.BUTTON_HEIGHT * scale)))
+    inset = max(1, int(round(2 * scale)))
+
+    ui._draw_button(
+        1, rect, "Open Clipper", SimpleNamespace(button=1), scale,
+        primary=True, focused=True,
+    )
+
+    ring, color, radius, thickness = strokes[-1]
+    assert color == ui.C_FOCUS_ON_ACCENT
+    assert thickness == inset
+    assert (ring.x, ring.y) == (rect.x + inset, rect.y + inset)
+    assert (ring.w, ring.h) == (rect.w - 2 * inset, rect.h - 2 * inset)
+    assert radius == max(1, int(round(6 * scale)) - inset)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.5])
+def test_a_lone_close_keeps_the_secondary_width(scale: float) -> None:
+    """A lone Close is a secondary action, not the wide chosen one."""
+
+    lone = ui.layout(
+        ui.ViewState(outcome=ui.OUTCOME_UNRESOLVED, buttons=("Close",)), scale
+    )
+    (rect, label, ident), = lone.buttons
+    assert (label, ident) == ("Close", ui.ID_PRIMARY)
+    assert rect.w == int(round(ui.BUTTON_SECONDARY * scale))
+    assert rect.right == lone.width - lone.pad
+
+    two = ui.layout(
+        ui.ViewState(outcome=ui.OUTCOME_UNCHANGED, buttons=("Open Clipper", "Close")),
+        scale,
+    )
+    assert [r.w for r, _label, _ident in two.buttons] == [
+        int(round(ui.BUTTON_PRIMARY * scale)),
+        int(round(ui.BUTTON_SECONDARY * scale)),
+    ]
 
