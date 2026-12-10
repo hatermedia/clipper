@@ -1,0 +1,844 @@
+name: updater-ui-qa
+
+# Disposable, read-only verification for the Clipper updater card, fallback,
+# compact and automatic-Setup interlock work.
+#
+# This workflow is deliberately NOT a release job:
+#   - it never builds an installer, never signs, never downloads a release and
+#     never uses a secret;
+#   - push and dispatch only run on an isolated `qa/**` branch; there are no
+#     default-branch changes;
+#   - the reviewed candidate is the exact parent (`HEAD^`) of the QA harness
+#     commit, so the QA commit can only add harness files, never product code;
+#   - a workflow_dispatch candidate_sha pin is accepted only when it equals that
+#     parent; a mismatch fails before any product checkout.
+#
+# It runs only on GitHub-hosted runners. The first step fails closed when
+# RUNNER_ENVIRONMENT is anything else, so a self-hosted runner cannot produce
+# "hosted" evidence by accident.
+
+on:
+  # Preferred route: pushing the disposable QA branch runs the actual jobs. The
+  # QA commit must be exactly one harness commit on top of the candidate.
+  push:
+    branches:
+      - 'qa/**'
+  # Alternative route once the workflow has run once: dispatch against the QA
+  # branch with an exact candidate pin. The pin is rejected if it is not HEAD^.
+  workflow_dispatch:
+    inputs:
+      candidate_sha:
+        description: 'Optional exact 40-char candidate SHA; must equal the QA branch HEAD^ or the run fails'
+        required: false
+        type: string
+      display_version:
+        description: 'Version string shown by the card captures'
+        required: false
+        default: '0.9.13'
+        type: string
+      run_full_suite:
+        description: 'Run the full pytest suite after the targeted lane'
+        required: false
+        default: true
+        type: boolean
+      require_live_window:
+        description: 'Fail if a real hosted Win32 window / UIA tree cannot be created'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: updater-ui-qa-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  QT_QPA_PLATFORM: offscreen
+  PYTHONUNBUFFERED: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  source-qa:
+    name: source QA (tests + native card captures)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Hosted-runner gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw "This QA workflow only accepts GitHub-hosted runners (RUNNER_ENVIRONMENT='$env:RUNNER_ENVIRONMENT')."
+          }
+          if ($env:GITHUB_ACTIONS -ne 'true') {
+            throw 'GITHUB_ACTIONS is not true; refusing to run.'
+          }
+          Write-Host "Hosted runner confirmed: $env:RUNNER_ENVIRONMENT / $env:RUNNER_OS / $env:RUNNER_ARCH"
+
+      - name: Disable CRLF conversion before checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout QA harness commit (exact push SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: qa
+          fetch-depth: 2
+          persist-credentials: false
+          clean: true
+
+      - name: Resolve immutable candidate pin from the QA commit parent
+        id: pin
+        shell: pwsh
+        env:
+          CANDIDATE_SHA_INPUT: ${{ inputs.candidate_sha }}
+          DISPLAY_VERSION_INPUT: ${{ inputs.display_version }}
+          RUN_FULL_SUITE_INPUT: ${{ inputs.run_full_suite }}
+          REQUIRE_LIVE_WINDOW_INPUT: ${{ inputs.require_live_window }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'qa')
+          try {
+            $qaHead = (& git rev-parse HEAD).Trim().ToLowerInvariant()
+            $candidate = (& git rev-parse 'HEAD^').Trim().ToLowerInvariant()
+            if ($qaHead -cnotmatch '^[0-9a-f]{40}$') { throw "QA head is not a commit SHA: $qaHead" }
+            if ($candidate -cnotmatch '^[0-9a-f]{40}$') { throw "QA parent is not a commit SHA: $candidate" }
+
+            # The QA commit may only add/replace harness files. Anything else
+            # means the "candidate" parent is not a clean product base.
+            $changed = @(& git diff --name-only $candidate $qaHead)
+            $allowed = @(
+              '^\.github/workflows/updater-ui-qa\.yml$',
+              '^scripts/qa/[^/]+\.(py|ps1)$',
+              '^tests/test_updater_ui_qa\.py$',
+              '^tests/test_update_interlock_qa\.py$'
+            )
+            foreach ($path in $changed) {
+              $ok = $false
+              foreach ($pattern in $allowed) {
+                if ($path -cmatch $pattern) { $ok = $true; break }
+              }
+              if (-not $ok) { throw "QA commit changes a non-harness path: $path" }
+            }
+
+            # A second harness commit would make HEAD^ another harness commit.
+            # Reject that instead of silently testing the wrong tree.
+            foreach ($probe in @(
+              '.github/workflows/updater-ui-qa.yml',
+              'scripts/qa',
+              'tests/test_updater_ui_qa.py',
+              'tests/test_update_interlock_qa.py'
+            )) {
+              & git cat-file -e "${candidate}:$probe" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                throw "QA parent already contains harness path '$probe'; create the QA branch as exactly one harness commit on the candidate."
+              }
+            }
+            # The negative cat-file probes above are intentional. Do not let
+            # their exit status become the step's exit status.
+            $LASTEXITCODE = 0
+
+            $requested = ([string]$env:CANDIDATE_SHA_INPUT).Trim().ToLowerInvariant()
+            if ($requested) {
+              if ($requested -cnotmatch '^[0-9a-f]{40}$') {
+                throw "candidate_sha must be a full 40-character hex commit SHA; got '$requested'."
+              }
+              if ($requested -ne $candidate) {
+                throw "candidate_sha '$requested' does not match QA parent '$candidate'; refusing mismatch."
+              }
+            }
+
+            $version = ([string]$env:DISPLAY_VERSION_INPUT).Trim()
+            if ([string]::IsNullOrWhiteSpace($version)) { $version = '0.9.13' }
+            if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "display_version must look like 0.9.13; got '$version'."
+            }
+
+            $runFull = ([string]$env:RUN_FULL_SUITE_INPUT).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($runFull)) { $runFull = 'true' }
+            if ($runFull -notin @('true', 'false')) { throw "run_full_suite must be true or false; got '$runFull'." }
+
+            $requireLive = ([string]$env:REQUIRE_LIVE_WINDOW_INPUT).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($requireLive)) { $requireLive = 'true' }
+            if ($requireLive -notin @('true', 'false')) { throw "require_live_window must be true or false; got '$requireLive'." }
+
+            $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+            New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+            $pin = [ordered]@{
+              status = 'pinned'
+              candidate_sha = $candidate
+              qa_head = $qaHead
+              qa_ref = $env:GITHUB_REF_NAME
+              event_name = $env:GITHUB_EVENT_NAME
+              requested_candidate = $requested
+              changed_paths = $changed
+              display_version = $version
+              run_full_suite = $runFull
+              require_live_window = $requireLive
+              generated_at = (Get-Date).ToUniversalTime().ToString('o')
+            }
+            $pin | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $evidence 'pin.json') -Encoding utf8
+
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "candidate_sha=$candidate"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_head=$qaHead"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_ref=$($env:GITHUB_REF_NAME)"
+            Add-Content -Path $env:GITHUB_ENV -Value "CANDIDATE_SHA=$candidate"
+            Add-Content -Path $env:GITHUB_ENV -Value "QA_HEAD=$qaHead"
+            Add-Content -Path $env:GITHUB_ENV -Value "QA_REF=$($env:GITHUB_REF_NAME)"
+            Add-Content -Path $env:GITHUB_ENV -Value "DISPLAY_VERSION=$version"
+            Add-Content -Path $env:GITHUB_ENV -Value "RUN_FULL_SUITE=$runFull"
+            Add-Content -Path $env:GITHUB_ENV -Value "REQUIRE_LIVE_WINDOW=$requireLive"
+            Write-Host "candidate=$candidate qa_head=$qaHead qa_ref=$($env:GITHUB_REF_NAME)"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Checkout exact candidate SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pin.outputs.candidate_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify QA harness is present
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $required = @(
+            'scripts/qa/updater_ui_live_probe.py',
+            'scripts/qa/updater_ui_uia_probe.ps1',
+            'scripts/qa/verify_card_captures.py',
+            'scripts/qa/verify_live_evidence.py',
+            'tests/test_updater_ui_qa.py',
+            'tests/test_update_interlock_qa.py'
+          )
+          foreach ($relative in $required) {
+            $path = Join-Path $env:GITHUB_WORKSPACE "qa/$relative"
+            if (-not (Test-Path $path)) { throw "QA harness file is missing on the QA ref: $relative" }
+          }
+
+      - name: Prove the candidate checkout is exact and clean
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'source'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+
+          Push-Location $source
+          try {
+            $head = (& git rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $env:CANDIDATE_SHA) {
+              throw "Checked-out HEAD '$head' is not the requested candidate '$env:CANDIDATE_SHA'."
+            }
+            $dirty = @(& git status --porcelain=v1 --untracked-files=all)
+            if ($dirty.Count -gt 0) {
+              throw "Candidate checkout is not clean:`n$($dirty -join "`n")"
+            }
+            & git diff --check
+            if ($LASTEXITCODE -ne 0) { throw 'git diff --check failed on the candidate.' }
+
+            $candidate = [ordered]@{
+              status = 'exact-clean-checkout'
+              candidate_sha = $head
+              candidate_tree = (& git show -s --format=%T HEAD).Trim()
+              candidate_subject = (& git show -s --format=%s HEAD).Trim()
+              candidate_author = (& git show -s '--format=%an <%ae>' HEAD).Trim()
+              candidate_date = (& git show -s --format=%aI HEAD).Trim()
+              qa_ref = $env:QA_REF
+              qa_commit = $env:QA_HEAD
+              dispatch_ref = $env:GITHUB_REF
+              dispatch_commit = $env:GITHUB_SHA
+              repository = $env:GITHUB_REPOSITORY
+              workflow_run_id = $env:GITHUB_RUN_ID
+              workflow_run_attempt = $env:GITHUB_RUN_ATTEMPT
+              runner_environment = $env:RUNNER_ENVIRONMENT
+              runner_os = $env:RUNNER_OS
+              runner_arch = $env:RUNNER_ARCH
+              runner_image = $env:ImageOS
+              runner_image_version = $env:ImageVersion
+              python = (& python --version 2>&1 | Out-String).Trim()
+            }
+            $candidate | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $evidence 'candidate.json') -Encoding utf8
+          } finally {
+            Pop-Location
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install FFmpeg for the full suite
+        if: env.RUN_FULL_SUITE == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ffmpeg -y --no-progress
+          & ffmpeg -version | Select-Object -First 1
+
+      - name: Install the candidate package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'source')
+          try {
+            & python -m pip install --upgrade pip
+            if ($LASTEXITCODE -ne 0) { throw 'pip upgrade failed.' }
+            & python -m pip install -e '.[dev,desktop]'
+            if ($LASTEXITCODE -ne 0) { throw 'editable install failed.' }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Byte-compile the touched modules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $files = @(
+            'src/clipper/updater_ui.py',
+            'src/clipper/launcher_entry.py',
+            'src/clipper/update_activate.py',
+            'src/clipper/update.py',
+            'src/clipper/desktop.py',
+            'src/clipper/compact_offer.py',
+            'tests/test_updater_ui.py',
+            'tests/test_launcher_apply.py',
+            'tests/test_update_activate.py',
+            'tests/test_setup_interlock.py'
+          )
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'source')
+          try {
+            foreach ($file in $files) {
+              if (-not (Test-Path $file)) { throw "Expected candidate file is missing: $file" }
+            }
+            & python -m py_compile $files
+            if ($LASTEXITCODE -ne 0) { throw 'py_compile failed.' }
+            Write-Host "py_compile clean: $($files -join ', ')"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Render every card state at 100 and 150 percent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          $captures = Join-Path $evidence 'captures'
+          New-Item -ItemType Directory -Force -Path $captures | Out-Null
+          $log = Join-Path $evidence 'capture.log'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'source')
+          try {
+            & python -m clipper.updater_ui --capture $captures --scales '1.0,1.5' --version $env:DISPLAY_VERSION 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "Card capture failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Verify capture pixels, alpha, dimensions and contrast
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          $captures = Join-Path $evidence 'captures'
+          $report = Join-Path $evidence 'capture-verification.json'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'qa')
+          try {
+            & python scripts/qa/verify_card_captures.py `
+              --dir $captures `
+              --scales '1.0,1.5' `
+              --version $env:DISPLAY_VERSION `
+              --out $report
+            if ($LASTEXITCODE -ne 0) { throw "Capture verification failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+          $verification = Get-Content -Raw $report | ConvertFrom-Json
+          if ($verification.contrast.below_floor.Count -gt 0) {
+            foreach ($item in $verification.contrast.below_floor) {
+              Write-Host "::warning title=Contrast $($item.role)::$($item.fg) on $($item.bg) is $($item.ratio):1 (floor $($item.floor):1)."
+            }
+          } else {
+            Write-Host 'All recorded contrast pairs meet their stated floor.'
+          }
+
+      - name: Capability contract is side-effect free and exact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          $path = Join-Path $evidence 'capabilities.json'
+          $json = & python -c "from clipper import launcher_entry; raise SystemExit(launcher_entry.main(['--json','capabilities']))"
+          if ($LASTEXITCODE -ne 0) { throw "capabilities exited $LASTEXITCODE." }
+          $json | Set-Content -Path $path -Encoding utf8
+          $payload = ($json | Out-String) | ConvertFrom-Json
+          if ($payload.schema -ne 1) { throw "Unexpected capabilities schema: $($payload.schema)" }
+          $caps = @($payload.capabilities)
+          foreach ($required in @('attempt-id', 'progress')) {
+            if ($caps -notcontains $required) { throw "capabilities is missing '$required'." }
+          }
+          Write-Host "capabilities: $($caps -join ', ')"
+
+      - name: QA terminal / fallback regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          $log = Join-Path $evidence 'qa-regression.log'
+          $xml = Join-Path $evidence 'qa-regression.junit.xml'
+          # Run the QA file outside the QA checkout: qa/tests/conftest.py inserts
+          # qa/src on sys.path, which would shadow the installed candidate. The
+          # copy has no conftest, so clipper resolves through the candidate
+          # editable install.
+          $qaTests = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/qa-tests'
+          New-Item -ItemType Directory -Force -Path $qaTests | Out-Null
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'qa/tests/test_updater_ui_qa.py') (Join-Path $qaTests 'test_updater_ui_qa.py') -Force
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'qa/tests/test_update_interlock_qa.py') (Join-Path $qaTests 'test_update_interlock_qa.py') -Force
+          Push-Location $qaTests
+          try {
+            & python -m pytest -q test_updater_ui_qa.py test_update_interlock_qa.py "--junitxml=$xml" 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "QA regression pytest failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Fallback app/update/compact + interlock pytest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          New-Item -ItemType Directory -Force -Path $evidence | Out-Null
+          $log = Join-Path $evidence 'targeted.log'
+          $xml = Join-Path $evidence 'targeted.junit.xml'
+          $targeted = @(
+            'tests/test_updater_ui.py',
+            'tests/test_launcher_apply.py',
+            'tests/test_update_activate.py',
+            'tests/test_setup_interlock.py',
+            'tests/test_desktop_compact_update.py',
+            'tests/test_desktop_contract.py',
+            'tests/test_update.py',
+            'tests/test_update_compact.py',
+            'tests/test_update_manifest.py',
+            'tests/test_update_recovery_verified.py',
+            'tests/test_update_recovery_routing.py',
+            'tests/test_compact_core.py',
+            'tests/test_compact_integration.py',
+            'tests/test_compact_offer.py'
+          )
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'source')
+          try {
+            & python -m pytest -q @targeted "--junitxml=$xml" 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "Targeted pytest failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Full pytest suite
+        if: env.RUN_FULL_SUITE == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          $log = Join-Path $evidence 'full.log'
+          $xml = Join-Path $evidence 'full.junit.xml'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'source')
+          try {
+            & python -m pytest -q "--junitxml=$xml" 2>&1 | Tee-Object -FilePath $log
+            if ($LASTEXITCODE -ne 0) { throw "Full pytest failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Write source QA summary
+        if: always()
+        shell: pwsh
+        env:
+          JOB_STATUS: ${{ job.status }}
+          RUN_FULL_SUITE: ${{ env.RUN_FULL_SUITE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          if (-not (Test-Path $evidence)) { New-Item -ItemType Directory -Force -Path $evidence | Out-Null }
+
+          $captureCount = 0
+          if (Test-Path (Join-Path $evidence 'captures')) {
+            $captureCount = @(Get-ChildItem -File (Join-Path $evidence 'captures') -Filter '*.png').Count
+          }
+          $below = @()
+          $contrastStatus = 'not-generated'
+          $expectedCaptureCount = 0
+          $contrastPath = Join-Path $evidence 'capture-verification.json'
+          if (Test-Path $contrastPath) {
+            $verification = Get-Content -Raw $contrastPath | ConvertFrom-Json
+            $contrastStatus = $verification.contrast.status
+            $below = @($verification.contrast.below_floor)
+            $expectedCaptureCount = [int]$verification.expected_count
+          }
+
+          $summary = [ordered]@{
+            status = $env:JOB_STATUS
+            candidate_sha = $env:CANDIDATE_SHA
+            qa_ref = $env:QA_REF
+            display_version = $env:DISPLAY_VERSION
+            targeted_exit = if (Test-Path (Join-Path $evidence 'targeted.junit.xml')) { 'recorded' } else { 'missing' }
+            qa_regression_exit = if (Test-Path (Join-Path $evidence 'qa-regression.junit.xml')) { 'recorded' } else { 'missing' }
+            full_suite = if ($env:RUN_FULL_SUITE -eq 'true') { if (Test-Path (Join-Path $evidence 'full.junit.xml')) { 'recorded' } else { 'missing' } } else { 'skipped' }
+            capture_count = $captureCount
+            expected_capture_count = $expectedCaptureCount
+            contrast_status = $contrastStatus
+            contrast_below_floor = $below
+            generated_at = (Get-Date).ToUniversalTime().ToString('o')
+          }
+          $summary | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $evidence 'source-summary.json') -Encoding utf8
+
+          $md = @"
+          ## Updater UI QA — source
+          - candidate: ``$env:CANDIDATE_SHA``
+          - QA ref: ``$env:QA_REF``
+          - job status: **$env:JOB_STATUS**
+          - card captures: $captureCount (expected $expectedCaptureCount)
+          - contrast: $contrastStatus
+          - full suite: $($summary.full_suite)
+          "@
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md
+
+      - name: Checksums
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/source'
+          if (-not (Test-Path $evidence)) { return }
+          $lines = foreach ($file in Get-ChildItem -File -Recurse $evidence) {
+            if ($file.Name -eq 'SHA256SUMS.txt') { continue }
+            $relative = [IO.Path]::GetRelativePath($evidence, $file.FullName).Replace('\', '/')
+            "$((Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower())  $relative"
+          }
+          $lines | Set-Content -Path (Join-Path $evidence 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload source QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-ui-qa-source-${{ steps.pin.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/updater-ui-qa/source
+          if-no-files-found: warn
+          retention-days: 14
+
+  live-ui:
+    name: live Win32 capture + accessibility
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Hosted-runner gate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
+            throw "This QA workflow only accepts GitHub-hosted runners (RUNNER_ENVIRONMENT='$env:RUNNER_ENVIRONMENT')."
+          }
+          Write-Host "Hosted runner confirmed: $env:RUNNER_ENVIRONMENT / $env:RUNNER_OS / $env:RUNNER_ARCH"
+
+      - name: Disable CRLF conversion before checkout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout QA harness commit (exact push SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: qa
+          fetch-depth: 2
+          persist-credentials: false
+          clean: true
+
+      - name: Resolve immutable candidate pin from the QA commit parent
+        id: pin
+        shell: pwsh
+        env:
+          CANDIDATE_SHA_INPUT: ${{ inputs.candidate_sha }}
+          DISPLAY_VERSION_INPUT: ${{ inputs.display_version }}
+          RUN_FULL_SUITE_INPUT: ${{ inputs.run_full_suite }}
+          REQUIRE_LIVE_WINDOW_INPUT: ${{ inputs.require_live_window }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'qa')
+          try {
+            $qaHead = (& git rev-parse HEAD).Trim().ToLowerInvariant()
+            $candidate = (& git rev-parse 'HEAD^').Trim().ToLowerInvariant()
+            if ($qaHead -cnotmatch '^[0-9a-f]{40}$') { throw "QA head is not a commit SHA: $qaHead" }
+            if ($candidate -cnotmatch '^[0-9a-f]{40}$') { throw "QA parent is not a commit SHA: $candidate" }
+
+            $changed = @(& git diff --name-only $candidate $qaHead)
+            $allowed = @(
+              '^\.github/workflows/updater-ui-qa\.yml$',
+              '^scripts/qa/[^/]+\.(py|ps1)$',
+              '^tests/test_updater_ui_qa\.py$',
+              '^tests/test_update_interlock_qa\.py$'
+            )
+            foreach ($path in $changed) {
+              $ok = $false
+              foreach ($pattern in $allowed) {
+                if ($path -cmatch $pattern) { $ok = $true; break }
+              }
+              if (-not $ok) { throw "QA commit changes a non-harness path: $path" }
+            }
+            foreach ($probe in @(
+              '.github/workflows/updater-ui-qa.yml',
+              'scripts/qa',
+              'tests/test_updater_ui_qa.py',
+              'tests/test_update_interlock_qa.py'
+            )) {
+              & git cat-file -e "${candidate}:$probe" 2>$null
+              if ($LASTEXITCODE -eq 0) {
+                throw "QA parent already contains harness path '$probe'; create the QA branch as exactly one harness commit on the candidate."
+              }
+            }
+            # The negative cat-file probes above are intentional. Do not let
+            # their exit status become the step's exit status.
+            $LASTEXITCODE = 0
+
+            $requested = ([string]$env:CANDIDATE_SHA_INPUT).Trim().ToLowerInvariant()
+            if ($requested) {
+              if ($requested -cnotmatch '^[0-9a-f]{40}$') {
+                throw "candidate_sha must be a full 40-character hex commit SHA; got '$requested'."
+              }
+              if ($requested -ne $candidate) {
+                throw "candidate_sha '$requested' does not match QA parent '$candidate'; refusing mismatch."
+              }
+            }
+
+            $version = ([string]$env:DISPLAY_VERSION_INPUT).Trim()
+            if ([string]::IsNullOrWhiteSpace($version)) { $version = '0.9.13' }
+            if ($version -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+              throw "display_version must look like 0.9.13; got '$version'."
+            }
+            $runFull = ([string]$env:RUN_FULL_SUITE_INPUT).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($runFull)) { $runFull = 'true' }
+            if ($runFull -notin @('true', 'false')) { throw "run_full_suite must be true or false; got '$runFull'." }
+            $requireLive = ([string]$env:REQUIRE_LIVE_WINDOW_INPUT).Trim().ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($requireLive)) { $requireLive = 'true' }
+            if ($requireLive -notin @('true', 'false')) { throw "require_live_window must be true or false; got '$requireLive'." }
+
+            $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+            New-Item -ItemType Directory -Force -Path $live | Out-Null
+            $pin = [ordered]@{
+              status = 'pinned'
+              candidate_sha = $candidate
+              qa_head = $qaHead
+              qa_ref = $env:GITHUB_REF_NAME
+              event_name = $env:GITHUB_EVENT_NAME
+              requested_candidate = $requested
+              changed_paths = $changed
+              display_version = $version
+              run_full_suite = $runFull
+              require_live_window = $requireLive
+              generated_at = (Get-Date).ToUniversalTime().ToString('o')
+            }
+            $pin | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $live 'pin.json') -Encoding utf8
+
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "candidate_sha=$candidate"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_head=$qaHead"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_ref=$($env:GITHUB_REF_NAME)"
+            Add-Content -Path $env:GITHUB_ENV -Value "CANDIDATE_SHA=$candidate"
+            Add-Content -Path $env:GITHUB_ENV -Value "QA_HEAD=$qaHead"
+            Add-Content -Path $env:GITHUB_ENV -Value "QA_REF=$($env:GITHUB_REF_NAME)"
+            Add-Content -Path $env:GITHUB_ENV -Value "DISPLAY_VERSION=$version"
+            Add-Content -Path $env:GITHUB_ENV -Value "RUN_FULL_SUITE=$runFull"
+            Add-Content -Path $env:GITHUB_ENV -Value "REQUIRE_LIVE_WINDOW=$requireLive"
+            Write-Host "candidate=$candidate qa_head=$qaHead qa_ref=$($env:GITHUB_REF_NAME)"
+          } finally {
+            Pop-Location
+          }
+
+      - name: Checkout exact candidate SHA
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.pin.outputs.candidate_sha }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify QA harness and exact source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($relative in @(
+            'scripts/qa/updater_ui_live_probe.py',
+            'scripts/qa/updater_ui_uia_probe.ps1',
+            'scripts/qa/verify_live_evidence.py',
+            'scripts/qa/verify_card_captures.py'
+          )) {
+            if (-not (Test-Path (Join-Path $env:GITHUB_WORKSPACE "qa/$relative"))) {
+              throw "QA harness file is missing on the QA ref: $relative"
+            }
+          }
+          $source = Join-Path $env:GITHUB_WORKSPACE 'source'
+          Push-Location $source
+          try {
+            $head = (& git rev-parse HEAD).Trim().ToLowerInvariant()
+            if ($head -ne $env:CANDIDATE_SHA) { throw "HEAD '$head' != candidate '$env:CANDIDATE_SHA'." }
+            $dirty = @(& git status --porcelain=v1 --untracked-files=all)
+            if ($dirty.Count -gt 0) { throw "Candidate checkout is not clean:`n$($dirty -join "`n")" }
+            $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+            New-Item -ItemType Directory -Force -Path $live | Out-Null
+            $environment = [ordered]@{
+              status = 'exact-clean-checkout'
+              candidate_sha = $head
+              candidate_subject = (& git show -s --format=%s HEAD).Trim()
+              qa_ref = $env:QA_REF
+              qa_commit = $env:QA_HEAD
+              dispatch_ref = $env:GITHUB_REF
+              dispatch_commit = $env:GITHUB_SHA
+              repository = $env:GITHUB_REPOSITORY
+              workflow_run_id = $env:GITHUB_RUN_ID
+              runner_environment = $env:RUNNER_ENVIRONMENT
+              runner_os = $env:RUNNER_OS
+              runner_arch = $env:RUNNER_ARCH
+              runner_image = $env:ImageOS
+              runner_image_version = $env:ImageVersion
+              display_version = $env:DISPLAY_VERSION
+            }
+            $environment | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $live 'environment.json') -Encoding utf8
+          } finally {
+            Pop-Location
+          }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Point Python at the exact candidate source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = Join-Path $env:GITHUB_WORKSPACE 'source/src'
+          # GITHUB_ENV only affects later steps; this step must also resolve the
+          # candidate package for its own import check.
+          $env:PYTHONPATH = $src
+          Add-Content -Path $env:GITHUB_ENV -Value "PYTHONPATH=$src"
+          $infoJson = & python -c "import json, clipper, clipper.updater_ui as ui; print(json.dumps({'version': clipper.__version__, 'module': ui.__file__}))"
+          if ($LASTEXITCODE -ne 0) { throw "Importing clipper.updater_ui failed (exit $LASTEXITCODE)." }
+          $info = ($infoJson | Out-String) | ConvertFrom-Json
+          $module = [IO.Path]::GetFullPath([string]$info.module)
+          $root = [IO.Path]::GetFullPath($src)
+          if (-not $module.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "clipper.updater_ui resolved outside the candidate source: $module"
+          }
+          Write-Host "clipper $($info.version) from $module"
+
+      - name: Live Win32 capture, focus/hover, close guard and UI Automation
+        shell: powershell
+        env:
+          REQUIRE_LIVE_WINDOW: ${{ env.REQUIRE_LIVE_WINDOW }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+          New-Item -ItemType Directory -Force -Path $live | Out-Null
+          $require = $env:REQUIRE_LIVE_WINDOW -eq 'true'
+          & (Join-Path $env:GITHUB_WORKSPACE 'qa/scripts/qa/updater_ui_uia_probe.ps1') `
+            -EvidenceDir $live `
+            -Scales '1.0,1.5' `
+            -Version $env:DISPLAY_VERSION `
+            -HoldSeconds 180 `
+            -RequireLiveWindow:$require
+          if ($LASTEXITCODE -ne 0) { throw "Live capture / UIA probe failed (exit $LASTEXITCODE)." }
+
+      - name: Cross-check live evidence
+        if: always()
+        shell: pwsh
+        env:
+          REQUIRE_LIVE_WINDOW: ${{ env.REQUIRE_LIVE_WINDOW }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+          $capture = Join-Path $live 'capture-report.json'
+          $uia = Join-Path $live 'uia-report.json'
+          if (-not (Test-Path $capture)) {
+            Write-Host 'capture-report.json is missing; the live probe did not reach its first report.'
+            return
+          }
+          $arguments = @(
+            'scripts/qa/verify_live_evidence.py',
+            '--dir', $live,
+            '--capture-report', $capture,
+            '--uia-report', $uia,
+            '--out', (Join-Path $live 'live-summary.json')
+          )
+          if ($env:REQUIRE_LIVE_WINDOW -ne 'true') { $arguments += '--allow-unavailable' }
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'qa')
+          try {
+            & python @arguments
+            if ($LASTEXITCODE -ne 0) { throw "Live evidence cross-check failed (exit $LASTEXITCODE)." }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Write live QA summary
+        if: always()
+        shell: pwsh
+        env:
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+          if (-not (Test-Path $live)) { New-Item -ItemType Directory -Force -Path $live | Out-Null }
+          $summary = [ordered]@{
+            status = $env:JOB_STATUS
+            candidate_sha = $env:CANDIDATE_SHA
+            qa_ref = $env:QA_REF
+            generated_at = (Get-Date).ToUniversalTime().ToString('o')
+            files = @(Get-ChildItem -File $live | Select-Object -ExpandProperty Name)
+          }
+          $summary | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $live 'live-summary-files.json') -Encoding utf8
+
+          $md = @"
+          ## Updater UI QA — live Win32
+          - candidate: ``$env:CANDIDATE_SHA``
+          - QA ref: ``$env:QA_REF``
+          - job status: **$env:JOB_STATUS**
+          - see ``capture-report.json`` and ``uia-report.json``; the UIA text gap is documented, not a pass
+          "@
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value $md
+
+      - name: Checksums
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $live = Join-Path $env:RUNNER_TEMP 'updater-ui-qa/live'
+          if (-not (Test-Path $live)) { return }
+          $lines = foreach ($file in Get-ChildItem -File -Recurse $live) {
+            if ($file.Name -eq 'SHA256SUMS.txt') { continue }
+            $relative = [IO.Path]::GetRelativePath($live, $file.FullName).Replace('\', '/')
+            "$((Get-FileHash $file.FullName -Algorithm SHA256).Hash.ToLower())  $relative"
+          }
+          $lines | Set-Content -Path (Join-Path $live 'SHA256SUMS.txt') -Encoding ascii
+
+      - name: Upload live QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: updater-ui-qa-live-${{ steps.pin.outputs.candidate_sha }}
+          path: ${{ runner.temp }}/updater-ui-qa/live
+          if-no-files-found: warn
+          retention-days: 14
