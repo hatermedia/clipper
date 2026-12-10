@@ -694,7 +694,10 @@ function Phase-P4b-LiveOffer {
         Add-Result $phase 'product-size-field' ($(if ($same) { 'PASS' } else { 'FAIL' })) ('offer.download_bytes={0} payload_zip={1} (product shows payload only)' -f $offer.download_bytes, $script:ByteMeasurement.payload_only)
     }
     if ($r.obj) {
-        Add-Result $phase 'installed-payload-module' ($(if ([bool]$r.obj.module_inside_installed_payload) { 'PASS' } else { 'FAIL' })) ('module=' + [string]$r.obj.module_file + ' product_version=' + [string]$r.obj.product_version + ' pinned_key_present=' + [string]$r.obj.pinned_key_present)
+        $identity = [bool]$r.obj.installed_module_identity
+        $vendored = [bool]$r.obj.vendored_source
+        $moduleOk = $identity -and $vendored
+        Add-Result $phase 'installed-payload-module' ($(if ($moduleOk) { 'PASS' } else { 'FAIL' })) ('source_mode=' + [string]$r.obj.source_mode + ' module=' + [string]$r.obj.module_file + ' product_version=' + [string]$r.obj.product_version + ' installed_sha256=' + [string]$r.obj.installed_update_sha256 + ' vendored_sha256=' + [string]$r.obj.vendored_update_sha256 + ' pinned_key_present=' + [string]$r.obj.pinned_key_present)
     }
     Add-Result $phase 'actual-transfer' 'INFO' ('api={0} asset={1} total={2} asset_responses={3}' -f $xfer.api_bytes, $xfer.asset_bytes, $xfer.total_bytes, $xfer.asset_count)
     $metaNames = @($script:Expected.assets.envelope, $script:Expected.assets.base_manifest, $script:Expected.assets.target_sums, $script:Expected.assets.target_sig)
