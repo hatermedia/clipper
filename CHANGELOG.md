@@ -4,6 +4,41 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.13] - 2026-12-11
+
+The compact successor for the exact 0.9.12 base. An install of exactly 0.9.12
+with the provisioned stable launcher is offered the signed compact payload;
+every other install keeps using the full installer. The pinned trust anchor and
+the compact eligibility rules are unchanged.
+
+### Compact updates
+
+- Ship the complete signed compact set for a successor (payload archive,
+  envelope and the distinct 0.9.12 base manifest), so an exact 0.9.12 install
+  with the provisioned launcher can update without the full-installer download.
+- Stage the compact metadata against the exact `ClipperManifest-0.9.12.json`
+  emitted by the 0.9.12 build. The envelope carries
+  `setup_interlock_protocol: 1` only when the 0.9.13 installer carries the
+  compile-time marker and the signed checksums list its real SHA-256.
+- Keep every other path on the full installer: 0.9.11 and earlier, portable and
+  wheel installs, a modified 0.9.12 tree, or an install without the launcher.
+
+### Installer and updater
+
+- The full-installer fallback keeps the signed claim handshake introduced in
+  0.9.12: Setup takes the updater transaction lock and validates the claim
+  before writing, and refuses a missing or mismatched claim.
+- The updater card, measured progress, accessible status text and
+  attempt-correlated outcomes are unchanged from 0.9.12.
+
+### Upgrade notes
+
+- 0.9.12 to 0.9.13 is the compact hop. It requires the exact 0.9.12 payload
+  tree and the provisioned launcher; otherwise 0.9.13 installs normally.
+- 0.9.11 and earlier receive 0.9.13 as a full-installer update.
+
+Release notes: `docs/RELEASE_NOTES_v0.9.13.md`.
+
 ## [0.9.12] - 2026-12-11
 
 The full-installer bridge for the next compact successor. 0.9.12 is published as
