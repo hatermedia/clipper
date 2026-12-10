@@ -1,4 +1,4 @@
-"""Source-integration driver for the production compact lane.
+﻿"""Source-integration driver for the production compact lane.
 
 The installed desktop has no headless download/apply entry point, and the
 installed payload is CPython 3.13 while the hosted runner's default Python is
@@ -33,8 +33,8 @@ def load_pins(path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def canonical_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,8 +61,8 @@ def main(argv: list[str] | None = None) -> int:
 
     installed_update = internal / "clipper" / "update.py"
     vendored_update = HERE / "clipper" / "update.py"
-    installed_sha = sha256(installed_update) if installed_update.is_file() else ""
-    vendored_sha = sha256(vendored_update)
+    installed_sha = canonical_sha256(installed_update) if installed_update.is_file() else ""
+    vendored_sha = canonical_sha256(vendored_update)
     identity_ok = bool(installed_sha) and installed_sha == vendored_sha
 
     pins = load_pins(Path(args.pins))
@@ -156,3 +156,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
