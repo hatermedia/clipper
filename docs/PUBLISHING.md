@@ -177,6 +177,45 @@ The supported route:
   `CLIPPER_SIGNING_KEY` secret does not change this: the compact guard stops the
   run before the signing step, so a tag push still cannot publish these bits.
 
+## Setup interlock capability (optional, build-proven)
+
+Automatic full-installer fallback can hand a signed update to Setup without a
+second confirmation, but only when Setup itself participates in the update
+transaction lock. That support is a compile-time choice, not a version claim:
+
+```powershell
+.\packaging\build_installer.ps1 `
+  -SigningKey <offline>\clipper-release.key `
+  -StableLauncherSource $launcher.BundleDir `
+  -EnableRecovery `
+  -SetupInterlock
+```
+
+- `-SetupInterlock` adds `/DCLIPPER_SETUP_INTERLOCK` to NSIS. It does **not**
+  require `-EmitCompactManifest`, so a full-only bridge release can ship the
+  interlock installer with no payload or envelope assets.
+- NSIS 3 or newer is required (`FileReadUTF16LE`); the build probes the
+  toolchain and refuses an older one.
+- The produced installer carries a UTF-16LE version-resource marker. The build
+  scans the exact output bytes and fails if the marker is missing, so a define
+  that silently did not apply can never be published.
+- `prepare_compact_release.py stage` reads that marker from the exact
+  `ClipperSetup-<version>.exe` and also requires the versioned checksums to
+  list that same file with its real SHA-256. Only then does the signed envelope
+  carry `"setup_interlock_protocol": 1`. An unmarked installer, a missing
+  checksum entry, or a digest mismatch produces no capability (or refuses an
+  inconsistent directory); `verify-staged` and `publish-check` repeat the check
+  after signing. There is no filename, version or downloaded-metadata fallback.
+- Absence of the field means legacy/manual behaviour: the app must keep using
+  the ordinary full-installer flow and must never send an automatic claim.
+- The helper's claim file (`<transaction_root>\setup-claim.txt`) is read by a
+  Unicode installer. Setup detects the encoding from the first two bytes: a
+  UTF-16LE claim without a BOM is preferred and round-trips non-ASCII
+  install/state paths; an ASCII claim is accepted only for printable-ASCII
+  values (the current helper refuses anything else before writing). A BOM,
+  UTF-8 or unknown encoding fails the magic-line check and Setup refuses
+  (exit 7); the user can always run Setup manually.
+
 ## Compact update assets (0.9.10+)
 
 Compact updates ship a small payload instead of the full installer, and are only

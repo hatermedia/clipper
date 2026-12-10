@@ -59,6 +59,16 @@ from typing import Iterable, Iterator, Sequence
 
 SCHEMA = 1
 PRODUCT = "Clipper"
+# The only Setup interlock capability this schema defines. A compact envelope
+# may carry it as an optional integer; absence means "legacy/manual Setup only".
+# The value is a protocol version, not a feature guess: a build that has not
+# compiled the matching Setup code must never advertise it.
+SETUP_INTERLOCK_PROTOCOL = 1
+# Compile-time marker emitted by packaging/clipper.nsi *only* under
+# /DCLIPPER_SETUP_INTERLOCK. It is stored as a UTF-16LE PE version-resource key,
+# so release tooling can prove an installer really was built with the interlock
+# before the signed envelope advertises it. Keep this in sync with the script.
+SETUP_INTERLOCK_MARKER = "ClipperSetupInterlockProtocol1"
 INCOMPLETE_NOTICE = (
     "This compact update payload is an internal, incomplete mechanism. It cannot "
     "install anything on its own and must not be presented to users as a release."
@@ -724,6 +734,31 @@ def base_tree_fingerprint(root: Path) -> str:
 # --------------------------------------------------------------------------- #
 # Prototype envelope
 # --------------------------------------------------------------------------- #
+def validate_setup_interlock_protocol(value: object) -> int | None:
+    """Return the Setup interlock protocol, or ``None`` when absent.
+
+    The field is optional so every envelope written before it existed keeps
+    working. When present it must be exactly :data:`SETUP_INTERLOCK_PROTOCOL`:
+    a string ``"1"``, a boolean, a float or any other integer is a malformed
+    capability and is refused rather than silently coerced. A future protocol
+    gets a new constant; this client must not guess.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ManifestError(
+            "setup_interlock_protocol must be the integer "
+            f"{SETUP_INTERLOCK_PROTOCOL}, not {value!r}"
+        )
+    if value != SETUP_INTERLOCK_PROTOCOL:
+        raise ManifestError(
+            "setup_interlock_protocol names an unsupported protocol: "
+            f"{value!r} (this build understands {SETUP_INTERLOCK_PROTOCOL})"
+        )
+    return value
+
+
 def payload_envelope(
     base_manifest: dict,
     target_manifest: dict,
@@ -732,15 +767,21 @@ def payload_envelope(
     base_version: str,
     target_version: str,
     archive_bytes: int,
+    setup_interlock_protocol: int | None = None,
 ) -> dict:
     """Self-describing sidecar describing one compact payload.
 
     This envelope is unsigned by itself. It is only meaningful when its digest is
     taken from signed release metadata (see ``clipper.update``), which is what
     binds it to a release.
+
+    *setup_interlock_protocol* is emitted only when the caller proved that the
+    exact target installer was compiled with the Setup interlock. Build tooling
+    must derive it from the installer bytes, never from a version or filename.
     """
 
-    return {
+    protocol = validate_setup_interlock_protocol(setup_interlock_protocol)
+    envelope = {
         "schema": SCHEMA,
         "kind": "clipper-update-payload",
         "product": PRODUCT,
@@ -753,6 +794,9 @@ def payload_envelope(
         "archive_bytes": archive_bytes,
         "target_manifest": target_manifest,
     }
+    if protocol is not None:
+        envelope["setup_interlock_protocol"] = protocol
+    return envelope
 
 
 # --------------------------------------------------------------------------- #

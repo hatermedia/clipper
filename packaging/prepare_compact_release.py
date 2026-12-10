@@ -25,6 +25,9 @@ unless:
   marked non-releasable);
 * the target manifest was generated from the exact payload tree NSIS packages
   (same build, no rebuild is assumed);
+* the optional Setup interlock capability is derived only from the exact
+  `ClipperSetup-<target>.exe`: its bytes must carry the NSIS compile-time
+  marker and its SHA-256 must be the one listed in the versioned checksums;
 * the compact archive contains exactly the plan's deliverables, at the sizes and
   hashes the target manifest records;
 * the staged assets are listed in both checksum files, with no stale signature;
@@ -69,6 +72,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from clipper import signing, update  # noqa: E402
 from clipper.update_manifest import (  # noqa: E402
+    SETUP_INTERLOCK_MARKER,
     ManifestError,
     build_payload,
     canonical_manifest_bytes,
@@ -77,6 +81,7 @@ from clipper.update_manifest import (  # noqa: E402
     manifest_digest,
     payload_envelope,
     read_payload_entries,
+    validate_setup_interlock_protocol,
     verify_base,
 )
 from check_payload_parity import (  # noqa: E402
@@ -102,7 +107,82 @@ class CompactReleaseError(RuntimeError):
 
 
 def _sha256(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest().lower()
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest().lower()
+
+
+def _installer_declares_setup_interlock(path: Path) -> bool:
+    """True when the installer carries the compile-time interlock marker.
+
+    ``packaging/clipper.nsi`` writes :data:`SETUP_INTERLOCK_MARKER` as a PE
+    version-resource key only under ``/DCLIPPER_SETUP_INTERLOCK``. The marker
+    lives in the exact installer bytes that the signed checksums will list, so
+    it proves this artifact was compiled with the interlock instead of relying
+    on a filename, a version number or an unsigned remote claim. The scan is
+    streamed (a full installer is hundreds of megabytes) with a one-byte
+    overlap so a marker split across chunks is still found.
+    """
+
+    needle = SETUP_INTERLOCK_MARKER.encode("utf-16-le")
+    overlap = len(needle) - 1
+    tail = b""
+    try:
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                window = tail + block
+                if needle in window:
+                    return True
+                tail = window[-overlap:] if overlap else b""
+    except OSError as exc:
+        raise CompactReleaseError(f"could not read installer {path}: {exc}") from exc
+    return False
+
+
+def _setup_interlock_protocol(
+    release_dir: Path,
+    version: str,
+    checksums: dict[str, str],
+) -> int | None:
+    """Return 1 only for a checksum-bound installer built with the interlock.
+
+    The target full installer is the artifact that may later run as Setup. A
+    capability may be advertised only when *all* of these hold for this exact
+    version's release directory:
+
+    * ``ClipperSetup-<version>.exe`` exists;
+    * its bytes carry the compile-time NSIS marker;
+    * the versioned checksums (the file the release signature covers) list that
+      exact basename with its exact SHA-256.
+
+    Anything else yields ``None`` (legacy/manual only). A marker without a
+    matching checksum entry, or a listed digest that does not match the file, is
+    refused instead of silently downgraded, because the release directory is
+    then internally inconsistent and cannot be published safely.
+    """
+
+    installer = release_dir / INSTALLER.format(version=version)
+    if not installer.is_file() or installer.is_symlink():
+        return None
+    declared = _installer_declares_setup_interlock(installer)
+    listed = checksums.get(installer.name.lower())
+    actual = _sha256(installer)
+    if listed is None:
+        if declared:
+            raise CompactReleaseError(
+                f"{installer.name} was built with the Setup interlock but is not "
+                "listed in the versioned checksums; rebuild with "
+                "build_installer.ps1 so the signed checksums bind the installer"
+            )
+        return None
+    if listed != actual:
+        raise CompactReleaseError(
+            f"{installer.name} does not match the versioned checksums "
+            f"({listed} != {actual}); rebuild before staging compact assets"
+        )
+    return 1 if declared else None
 
 
 def _read_key(path: Path) -> bytes:
@@ -149,6 +229,15 @@ def _parse_checksum_lines(raw: bytes, source: Path) -> list[tuple[str, str]]:
 
 def _checksum_map(entries: list[tuple[str, str]]) -> dict[str, str]:
     return {name.lower(): digest for digest, name in entries}
+
+
+def _release_checksums(release_dir: Path, version: str) -> dict[str, str]:
+    versioned = release_dir / VERSIONED_SUMS.format(version=version)
+    _require(
+        versioned.is_file(),
+        f"{versioned.name} is missing; build the installer before staging assets",
+    )
+    return _checksum_map(_parse_checksum_lines(versioned.read_bytes(), versioned))
 
 
 def _write_checksums(path: Path, entries: list[tuple[str, str]]) -> None:
@@ -312,6 +401,7 @@ def _build_assets(
     version: str,
     base_version: str,
     work: Path,
+    setup_interlock_protocol: int | None = None,
 ) -> tuple[Path, Path, dict, dict]:
     plan = diff_manifests(base_manifest, target_manifest)
     _validate_plan(plan)
@@ -324,6 +414,7 @@ def _build_assets(
         base_version=base_version,
         target_version=version,
         archive_bytes=packed["archive_bytes"],
+        setup_interlock_protocol=setup_interlock_protocol,
     )
     envelope_path = work / PAYLOAD_ENVELOPE.format(version=version)
     envelope_path.write_bytes(canonical_manifest_bytes(envelope))
@@ -662,6 +753,31 @@ def verify_publish_ready(
             f"{target_manifest}",
         )
 
+    # A staged envelope that advertises the Setup interlock must be backed by
+    # the exact installer whose digest the same signed checksums list, and that
+    # installer must carry the compile-time marker. This is the last gate before
+    # a human publishes; no version or filename is allowed to stand in for it.
+    interlock_protocol: int | None = None
+    envelope_path = release_dir / payload_names[1]
+    if envelope_path.is_file():
+        try:
+            envelope = json.loads(envelope_path.read_bytes().decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CompactReleaseError(
+                f"{envelope_path.name} is not valid JSON: {exc}"
+            ) from exc
+        _require(isinstance(envelope, dict), "the payload envelope is not a JSON object")
+        declared = validate_setup_interlock_protocol(
+            envelope.get("setup_interlock_protocol")
+        )
+        bound = _setup_interlock_protocol(release_dir, version, versioned_map)
+        _require(
+            declared is None or declared == bound,
+            "the signed envelope advertises a Setup interlock that the signed "
+            "installer does not provide; do not publish this set",
+        )
+        interlock_protocol = declared
+
     return {
         "ok": True,
         "version": version,
@@ -671,6 +787,7 @@ def verify_publish_ready(
         "compact_assets_present": compact_present,
         "own_manifest_present": own_present,
         "base_manifest": base_name,
+        "setup_interlock_protocol": interlock_protocol,
     }
 
 
@@ -750,6 +867,7 @@ def _check_existing_outputs(
     target_dist: Path,
     work: Path,
     base_manifest_path: Path,
+    setup_interlock_protocol: int | None = None,
 ) -> dict:
     """Recompute the assets from the trees and compare with what is staged."""
 
@@ -758,7 +876,13 @@ def _check_existing_outputs(
         _require((release_dir / name).is_file(), f"staged asset is missing: {name}")
 
     expected_archive, expected_envelope, envelope, packed = _build_assets(
-        target_dist, target_manifest, base_manifest, version, base_version, work
+        target_dist,
+        target_manifest,
+        base_manifest,
+        version,
+        base_version,
+        work,
+        setup_interlock_protocol,
     )
     plan = diff_manifests(base_manifest, target_manifest)
     _validate_archive(
@@ -810,6 +934,7 @@ def _check_existing_outputs(
     return {
         "plan": plan.summary(),
         "removed": list(plan.removed),
+        "setup_interlock_protocol": setup_interlock_protocol,
         "payload_bytes": staged_archive.stat().st_size,
         "envelope_bytes": staged_envelope.stat().st_size,
         "compact_bytes": compact_bytes,
@@ -878,6 +1003,18 @@ def verify_staged_assets(
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CompactReleaseError(f"{names[1]} is not valid JSON: {exc}") from exc
     _require(isinstance(envelope, dict), "the payload envelope is not a JSON object")
+    declared_protocol = validate_setup_interlock_protocol(
+        envelope.get("setup_interlock_protocol")
+    )
+    bound_protocol = _setup_interlock_protocol(
+        release_dir, version, _release_checksums(release_dir, version)
+    )
+    _require(
+        declared_protocol is None or declared_protocol == bound_protocol,
+        "the envelope advertises a Setup interlock that this release's signed "
+        "installer does not provide; rebuild the installer with "
+        "build_installer.ps1 -SetupInterlock and re-stage the envelope",
+    )
     target_manifest = envelope.get("target_manifest")
     _require(isinstance(target_manifest, dict), "the envelope has no embedded target manifest")
     _require(
@@ -948,6 +1085,7 @@ def verify_staged_assets(
         "base_version": base_version,
         "target_authenticated": authenticated,
         "releasable": authenticated,
+        "setup_interlock_protocol": declared_protocol,
         "assets": [
             {"name": canonical, "sha256": digest}
             for canonical, digest in replacements.values()
@@ -1046,6 +1184,11 @@ def _cmd_stage(args: argparse.Namespace) -> int:
     prepared, base_authenticated = _prepare(args)
     version = prepared["version"]
     base_version = prepared["base_version"]
+    protocol = _setup_interlock_protocol(
+        args.release_dir,
+        version,
+        _release_checksums(args.release_dir, version),
+    )
     work = Path(tempfile.mkdtemp(prefix="clipper-compact-stage-"))
     backup: Path | None = None
     try:
@@ -1056,6 +1199,7 @@ def _cmd_stage(args: argparse.Namespace) -> int:
             version,
             base_version,
             work,
+            protocol,
         )
         plan = diff_manifests(prepared["base_manifest"], prepared["target_manifest"])
         _validate_archive(
@@ -1089,6 +1233,7 @@ def _cmd_stage(args: argparse.Namespace) -> int:
             args.target_dist,
             work / "rebuild",
             args.base_manifest,
+            protocol,
         )
         target_authenticated = _target_authentication(
             scratch,
@@ -1121,6 +1266,11 @@ def _cmd_stage(args: argparse.Namespace) -> int:
 
 def _cmd_verify(args: argparse.Namespace) -> int:
     prepared, _base_authenticated = _prepare(args)
+    protocol = _setup_interlock_protocol(
+        args.release_dir,
+        prepared["version"],
+        _release_checksums(args.release_dir, prepared["version"]),
+    )
     work = Path(tempfile.mkdtemp(prefix="clipper-compact-verify-"))
     try:
         details = _check_existing_outputs(
@@ -1132,6 +1282,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
             args.target_dist,
             work,
             args.base_manifest,
+            protocol,
         )
         target_authenticated = _target_authentication(
             args.release_dir,

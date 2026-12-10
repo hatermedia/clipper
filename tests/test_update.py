@@ -488,7 +488,7 @@ def test_helper_script_records_durable_outcome_and_keeps_cache(
     assert "attempt = 2" in script.replace("    ", " ")
 
 
-def test_helper_script_interlock_is_opt_in_and_locks_across_setup(
+def test_helper_script_interlock_is_opt_in_and_transfers_the_lock(
     tmp_path: Path,
 ) -> None:
     installer = tmp_path / "cache" / "9.9.9" / "ClipperSetup-9.9.9.exe"
@@ -504,8 +504,9 @@ def test_helper_script_interlock_is_opt_in_and_locks_across_setup(
         )
     )
     # Manual callers keep the exact previous handoff: the lock code is present
-    # but disabled and never called.
+    # but disabled and never called, and no claim is written.
     assert "$interlockWanted = $false" in manual
+    assert "$OwnClaimId = ''" in manual
     assert "Acquire-UpdateInterlock" in manual
     assert "Fail-Update 'interlocked'" in manual
 
@@ -527,22 +528,66 @@ def test_helper_script_interlock_is_opt_in_and_locks_across_setup(
                 "target_version": "9.9.9",
                 "installer_sha256": "c" * 64,
                 "marker_path": str(txn / "setup-interlock.json"),
+                "claim_path": str(txn / "setup-claim.txt"),
+                "target_manifest_sha256": "d" * 64,
+                "setup_interlock_protocol": "1",
+                "journal_sha256": "e" * 64,
             },
         )
     )
     assert "$interlockWanted = $true" in auto
+    assert "$setupInterlockProtocol = '1'" in auto
     assert "$script:interlockStream.Lock(0, 1)" in auto
+    assert "$journalSha256 = " + "'" + "e" * 64 + "'" in auto
     assert "Test-InterlockIdentity" in auto
+    assert "Test-TerminalJournal" in auto
+    assert "$record.state -cne 'rolled_back'" in auto
+    assert "Archive-TerminalJournal" in auto
+    assert "Join-Path $markerRoot 'quarantine'" in auto
+    assert "$marker.claim_id -cne $OwnClaimId" in auto
+    assert "$claimLines[1] -cne $OwnClaimId" in auto
+    assert "Remove-Item -LiteralPath $journalPath" not in auto
     assert "Fail-Update 'interlock-failed'" in auto
-    # Durable marker ordering: written just before Start-Process, cleared only
-    # after the exact Setup process exits, before the lock is released.
+    assert "clipper-setup-claim/1" in auto
+    assert "setup-claim.txt" in auto
+    assert "$OwnClaimId = [guid]::NewGuid().ToString('N')" in auto
+    assert ("/CLIPPERCLAIM=") in auto
+    assert "New-Object -TypeName System.Text.UnicodeEncoding " in auto
+    assert "-ArgumentList $false, $false" in auto
+    assert "ASCII.GetBytes" not in auto
+    assert "ReadAllText($claimPath, [System.Text.Encoding]::Unicode)" in auto
+    assert "Clear-OwnSetupRecords" in auto
+    assert "Clear-SetupMarker" not in auto
+
+    # Lock transfer: identity, digest and journal archive happen under the lock;
+    # marker + claim are durable before the lock is released; Setup starts only
+    # after the release, so its own lock acquisition cannot deadlock.
+    identity = auto.index("if (-not (Test-InterlockIdentity))")
+    archive = auto.index("if (-not (Archive-TerminalJournal))")
     marker_write = auto.index("if (-not (Write-SetupMarker))")
+    claim_write = auto.index("if (-not (Write-SetupClaim))")
+    release = auto.index("  Release-UpdateInterlock", claim_write)
     start = auto.index("Start-Process -FilePath $installer")
-    marker_clear = auto.rindex("if ($interlockWanted) { Clear-SetupMarker }")
-    release = auto.rindex("Release-UpdateInterlock")
-    relaunch = auto.rindex("Start-ClipperIfWanted")
-    assert marker_write < start < marker_clear < release < relaunch
-    assert "$markerPath = '" in auto
+    assert identity < archive < marker_write < claim_write < release < start
+
+    # Exit split: only proven pre-write exits clear this attempt's own records;
+    # 5/8, timeout and unknown outcomes keep them and never relaunch.
+    assert "if ($exitCode -eq 2) { $preWrite = $true }" in auto
+    assert "if ($exitCode -eq 3) { $preWrite = $true }" in auto
+    assert "if ($exitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }" in auto
+    assert "if ($exitCode -eq 6 -or $exitCode -eq 7) { $preWrite = $true }" in auto
+    assert "if ($exitCode -eq 8)" in auto
+    timeout = auto.index("installer timed out; terminating it")
+    timeout_end = auto.index("Fail-Update 'installer-uncertain'", timeout)
+    assert "Clear-" not in auto[timeout:timeout_end]
+
+
+def test_setup_interlock_build_gate_substrings_match_the_helper_source() -> None:
+    source = Path(update.__file__).read_text(encoding="utf-8")
+    # packaging/build_installer.ps1 -SetupInterlock scans this exact source for
+    # these two substrings before it may define CLIPPER_SETUP_INTERLOCK.
+    assert "clipper-setup-claim/1" in source
+    assert "setup-claim" in source
 
 
 def test_interlock_validation_refuses_missing_or_mismatched_facts(
@@ -550,6 +595,7 @@ def test_interlock_validation_refuses_missing_or_mismatched_facts(
 ) -> None:
     install = tmp_path / "install"
     txn = tmp_path / "state"
+    txn.mkdir()
     good = {
         "transaction_root": str(txn),
         "install_root": str(install),
@@ -561,16 +607,35 @@ def test_interlock_validation_refuses_missing_or_mismatched_facts(
         "target_version": "9.9.9",
         "installer_sha256": "c" * 64,
         "marker_path": str(txn / "setup-interlock.json"),
+        "claim_path": str(txn / "setup-claim.txt"),
+        "target_manifest_sha256": "d" * 64,
+        "setup_interlock_protocol": "1",
+        "journal_sha256": "",
     }
     assert update._validated_interlock(None, install / "Clipper.exe") is None
     assert update._validated_interlock(good, install / "Clipper.exe") is not None
 
+    # Ordinary Unicode paths are supported by the UTF-16LE claim.
+    unicode_install = install / "Clïpper"
+    accepted = update._validated_interlock(
+        {**good, "install_root": str(unicode_install)},
+        unicode_install / "Clipper.exe",
+    )
+    assert accepted is not None
+    assert accepted["install_root"] == str(unicode_install.resolve())
+
     for key, value in (
         ("installer_sha256", ""),
         ("envelope_sha256", "not-a-digest"),
+        ("target_manifest_sha256", "not-a-digest"),
+        ("journal_sha256", "not-a-digest"),
+        ("setup_interlock_protocol", "2"),
         ("lock_path", str(tmp_path / "outside" / "transaction.lock")),
         ("marker_path", str(tmp_path / "outside" / "setup-interlock.json")),
+        ("claim_path", str(tmp_path / "outside" / "setup-claim.txt")),
         ("install_root", str(tmp_path / "other-install")),
+        ("install_root", str(install / "bad\r\npath")),
+        ("marker_path", str(txn / "other-marker.json")),
     ):
         bad = dict(good)
         bad[key] = value
@@ -664,6 +729,72 @@ def test_helper_script_is_valid_powershell(tmp_path: Path) -> None:
         )
         assert result.returncode == 0, result.stderr
         assert result.stdout.strip() == "0", result.stdout
+
+
+@pytest.mark.skipif(os.name != "nt", reason="PowerShell validation runs on Windows")
+def test_interlocked_helper_script_is_valid_powershell(tmp_path: Path) -> None:
+    import subprocess
+
+    txn = tmp_path / "state"
+    txn.mkdir()
+    install = tmp_path / "install"
+    interlock = {
+        "transaction_root": str(txn),
+        "install_root": str(install),
+        "lock_path": str(txn / "transaction.lock"),
+        "journal_path": str(txn / "activation.json"),
+        "envelope_path": str(txn / "ClipperPayload-9.9.9.json"),
+        "envelope_sha256": "b" * 64,
+        "base_version": "9.9.8",
+        "target_version": "9.9.9",
+        "installer_sha256": "c" * 64,
+        "marker_path": str(txn / "setup-interlock.json"),
+        "claim_path": str(txn / "setup-claim.txt"),
+        "target_manifest_sha256": "d" * 64,
+        "setup_interlock_protocol": "1",
+        "journal_sha256": "e" * 64,
+    }
+    script_path = tmp_path / "install-interlocked.ps1"
+    update._write_helper_script(
+        script_path,
+        update._helper_script(
+            Path(tempfile.gettempdir())
+            / "clipper-update-abc"
+            / "ClipperSetup-9.9.9.exe",
+            install / "Clipper.exe",
+            txn / "update.log",
+            relaunch=True,
+            wait_pid=1,
+            interlock=interlock,
+        ),
+    )
+    validator = tmp_path / "validate.ps1"
+    validator.write_text(
+        "param([string]$Path)\r\n"
+        "$tokens = $null\r\n"
+        "$errors = $null\r\n"
+        "[System.Management.Automation.Language.Parser]::ParseFile("
+        "$Path, [ref]$tokens, [ref]$errors) | Out-Null\r\n"
+        "Write-Output $errors.Count\r\n",
+        encoding="utf-8",
+    )
+    result = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(validator),
+            str(script_path),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "0", result.stdout
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows installer path behavior")
@@ -2197,6 +2328,15 @@ def test_install_failure_message_falls_back_without_a_resolved_folder(
     )
     assert "could not close" in update.install_failure_message(
         "installer-failed", "installer failed: 2"
+    )
+    assert "could not take the Clipper update lock" in update.install_failure_message(
+        "installer-failed", "installer failed: 6"
+    )
+    assert "could not verify the automatic update hand-off" in (
+        update.install_failure_message("installer-failed", "installer failed: 7")
+    )
+    assert "installed Clipper but could not clear" in update.install_failure_message(
+        "installer-failed", "installer failed: 8"
     )
     assert "closed before it finished" in update.install_failure_message(
         "installer-failed", "installer failed: 1"

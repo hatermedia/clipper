@@ -13,7 +13,16 @@ param(
     # Runtime install location for the launcher, relative to the install root.
     [string]$LauncherSubdir = "",
     [string]$TransactionRoot = "",
-    [switch]$EnableRecovery
+    [switch]$EnableRecovery,
+    # Compile Setup with the automatic-update transaction interlock
+    # (/DCLIPPER_SETUP_INTERLOCK). Off by default, so every existing build stays
+    # byte-for-byte as before. When on, the produced installer carries a
+    # compile-time version-resource marker and build_installer refuses to finish
+    # unless that marker is present; prepare_compact_release.py only then puts
+    # setup_interlock_protocol into a signed compact envelope. This switch does
+    # not stage or require any compact asset: the 0.9.11 full-only bridge builds
+    # with it alone.
+    [switch]$SetupInterlock
 )
 
 $ErrorActionPreference = "Stop"
@@ -160,11 +169,57 @@ if ($CompactClient -eq '1') {
 elseif ($EnableRecovery) {
     throw "-EnableRecovery requires -StableLauncherSource."
 }
+if ($SetupInterlock) {
+    # Enabling the define against a helper that still holds transaction.lock
+    # across Start-Process would make every automatic run refuse before any
+    # write. Require this checkout's helper to implement the claim handshake.
+    $HelperSource = Join-Path $Root "src\clipper\update.py"
+    if (-not (Test-Path -LiteralPath $HelperSource)) {
+        throw "Cannot verify the automatic Setup helper: $HelperSource is missing."
+    }
+    $HelperText = Get-Content -LiteralPath $HelperSource -Raw
+    if ($HelperText -notmatch 'clipper-setup-claim/1' -or $HelperText -notmatch 'setup-claim') {
+        throw "-SetupInterlock requires the automatic helper that writes the Setup claim (setup-claim.txt); this source still has the old lock-across-Setup helper."
+    }
+}
 if ($StableLauncherSource) {
     if ($PinnedKeys.Count -eq 0) {
         throw "Provisioning the stable launcher requires a pinned release key in UPDATE_PUBLIC_KEYS."
     }
     Assert-LauncherBundle -Source $StableLauncherSource -PinnedKeys $PinnedKeys
+}
+
+# Compile-time evidence that the Setup interlock really is in the produced
+# installer. The script emits a UTF-16LE PE version-resource key only under
+# /DCLIPPER_SETUP_INTERLOCK; this scans the exact installer bytes for it with a
+# streamed Latin-1 view (fast string search, no full-file byte loop) and never
+# runs the installer. prepare_compact_release.py repeats this check against the
+# signed artifact before a compact envelope may advertise the capability.
+function Test-SetupInterlockMarker {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][string]$Marker
+    )
+    $latin1 = [System.Text.Encoding]::GetEncoding(28591)
+    $needle = $latin1.GetString([System.Text.Encoding]::Unicode.GetBytes($Marker))
+    $overlap = $needle.Length - 1
+    $stream = [System.IO.File]::OpenRead($Path)
+    try {
+        $chunk = New-Object byte[] (1024 * 1024)
+        $carry = ""
+        while (($read = $stream.Read($chunk, 0, $chunk.Length)) -gt 0) {
+            $text = $carry + $latin1.GetString($chunk, 0, $read)
+            if ($text.IndexOf($needle, [System.StringComparison]::Ordinal) -ge 0) {
+                return $true
+            }
+            $keep = [Math]::Min($overlap, $text.Length)
+            $carry = if ($keep -gt 0) { $text.Substring($text.Length - $keep) } else { "" }
+        }
+        return $false
+    }
+    finally {
+        $stream.Dispose()
+    }
 }
 
 if (-not $SkipBuild) {
@@ -220,6 +275,24 @@ if ($ReadmeText.Contains("__CLIPPER_VERSION__")) {
 if (-not (Test-Path $Makensis)) {
     throw "NSIS not found at $Makensis"
 }
+$NsisVersionText = (& $Makensis /VERSION | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $NsisVersionText) {
+    throw "Could not read the NSIS version from $Makensis"
+}
+if ($NsisVersionText -notmatch '^v?(\d+)\.(\d+)') {
+    throw "Unrecognised NSIS version '$NsisVersionText' at $Makensis"
+}
+$NsisMajor = [int]$Matches[1]
+$NsisMinor = [int]$Matches[2]
+# FileReadUTF16LE and the Unicode version-resource behaviour used by the Setup
+# interlock are NSIS 3 features. Refuse an older toolchain instead of compiling
+# an installer that cannot read its claim correctly.
+if ($NsisMajor -lt 3) {
+    throw "The Setup interlock requires NSIS 3 or newer; $Makensis reports $NsisVersionText"
+}
+if ($SetupInterlock) {
+    Write-Host "Setup interlock enabled for this build (NSIS $NsisMajor.$NsisMinor)" -ForegroundColor Cyan
+}
 
 New-Item -ItemType Directory -Force $Release | Out-Null
 
@@ -240,6 +313,7 @@ if ($EmitCompactManifest) {
 Set-Location $PSScriptRoot
 Write-Host "Building ClipperSetup-$Version.exe ..." -ForegroundColor Cyan
 $MsiArgs = @("/V2", "/DVERSION=$Version", "/DVI_VERSION=$ViVersion")
+$TxRoot = if ($TransactionRoot) { $TransactionRoot } else { '$LOCALAPPDATA\Clipper' }
 if ($StableLauncherSource) {
     if (-not (Test-Path (Join-Path $StableLauncherSource "ClipperLauncher.exe"))) {
         throw "Stable launcher source does not contain ClipperLauncher.exe: $StableLauncherSource"
@@ -247,7 +321,6 @@ if ($StableLauncherSource) {
     # The transaction root and the launcher folder are RUNTIME locations supplied
     # as NSIS defines that expand inside the installer. Never compute them from a
     # build-machine path here, or the installer would bake this machine's layout.
-    $TxRoot = if ($TransactionRoot) { $TransactionRoot } else { '$LOCALAPPDATA\Clipper' }
     $RecoveryEnabled = if ($EnableRecovery) { 'true' } else { 'false' }
     $MsiArgs += "/DSTABLE_LAUNCHER_DIR_SRC=$StableLauncherSource"
     $MsiArgs += "/DTRANSACTION_ROOT=$TxRoot"
@@ -255,10 +328,29 @@ if ($StableLauncherSource) {
     if ($LauncherSubdir) { $MsiArgs += "/DSTABLE_LAUNCHER_SUBDIR=$LauncherSubdir" }
     Write-Host "Provisioning stable launcher from $StableLauncherSource" -ForegroundColor Cyan
 }
+if ($SetupInterlock) {
+    # The interlock compiles the transaction lock/claim code and refuses to
+    # compile without TRANSACTION_ROOT. A launcher build already passes it above;
+    # a full-only bridge build (no compact assets) still needs the same runtime
+    # state root the app uses.
+    if (-not $StableLauncherSource) {
+        $MsiArgs += "/DTRANSACTION_ROOT=$TxRoot"
+    }
+    $MsiArgs += "/DCLIPPER_SETUP_INTERLOCK"
+}
 & $Makensis @MsiArgs "clipper.nsi"
 if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
 $Setup = Join-Path $Release "ClipperSetup-$Version.exe"
 if (-not (Test-Path $Setup)) { throw "Installer not found: $Setup" }
+if ($SetupInterlock) {
+    # Make a silently ineffective define impossible to publish: the exact bytes
+    # makensis produced must carry the compile-time marker the release tooling
+    # checks before advertising the capability.
+    if (-not (Test-SetupInterlockMarker -Path $Setup -Marker "ClipperSetupInterlockProtocol1")) {
+        throw "The installer was requested with -SetupInterlock but does not contain the interlock marker. Check that clipper.nsi was built with /DCLIPPER_SETUP_INTERLOCK."
+    }
+    Write-Host "Verified Setup interlock marker in $Setup" -ForegroundColor DarkGray
+}
 
 # Keep SHA256SUMS.txt in sync so the in-app updater and portable users can
 # verify downloads.

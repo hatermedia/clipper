@@ -2663,6 +2663,21 @@ def install_failure_message(outcome: str, detail: str = "") -> str:
             "it is not a Clipper launcher folder. Nothing was written to that "
             "folder. Rename it as a backup, then retry."
         )
+    if code == 8:
+        return (
+            "Setup installed Clipper but could not clear its update record, so "
+            "Clipper stays paused. Contact support before opening Clipper again."
+        )
+    if code == 7:
+        return (
+            "Setup could not verify the automatic update hand-off, so nothing was "
+            "changed. Retry the update."
+        )
+    if code == 6:
+        return (
+            "Setup could not take the Clipper update lock, so nothing was changed. "
+            "Close Clipper, then retry the update."
+        )
     if code == 3:
         folder = _display_path(install_folder())
         where = f" {folder}" if folder else " the install folder"
@@ -2939,11 +2954,14 @@ def _helper_script(
         # Automatic full-installer interlock. It uses the same byte lock as
         # update_activate.transaction_lock (msvcrt.locking on transaction.lock):
         # FileStream.Lock(0, 1) is a Windows byte-range lock and conflicts with
-        # that msvcrt lock, so Setup cannot start while an activation is in
-        # flight and an activation cannot start while the helper holds it.
+        # that msvcrt lock, so an activation cannot start while identity is being
+        # checked. The helper releases the lock before spawning a compliant Setup;
+        # Setup re-takes it and asserts the durable claim.
         f"$interlockWanted = ${'true' if interlock_enabled else 'false'}",
+        f"$setupInterlockProtocol = {_ps_quote(str(interlock_values.get('setup_interlock_protocol') or ''))}",
         f"$lockPath = {_ps_quote(str(interlock_values.get('lock_path') or ''))}",
         f"$journalPath = {_ps_quote(str(interlock_values.get('journal_path') or ''))}",
+        f"$journalSha256 = {_ps_quote(str(interlock_values.get('journal_sha256') or '').lower())}",
         (
             "$envelopePath = "
             + _ps_quote(str(interlock_values.get("envelope_path") or ""))
@@ -2952,6 +2970,12 @@ def _helper_script(
             "$expectedEnvelopeSha256 = "
             + _ps_quote(
                 str(interlock_values.get("envelope_sha256") or "").lower()
+            )
+        ),
+        (
+            "$expectedTargetManifestSha256 = "
+            + _ps_quote(
+                str(interlock_values.get("target_manifest_sha256") or "").lower()
             )
         ),
         (
@@ -2970,6 +2994,11 @@ def _helper_script(
             "$markerPath = "
             + _ps_quote(str(interlock_values.get("marker_path") or ""))
         ),
+        (
+            "$claimPath = "
+            + _ps_quote(str(interlock_values.get("claim_path") or ""))
+        ),
+        "$OwnClaimId = ''",
         "$interlockStream = $null",
         "function Release-UpdateInterlock {",
         "  if ($null -ne $script:interlockStream) {",
@@ -2998,14 +3027,121 @@ def _helper_script(
         "    return $false",
         "  }",
         "}",
-        "function Test-InterlockIdentity {",
-        "  # Holding the transaction lock means no activation can be mid-swap. A",
-        "  # journal of any state is still a contradiction for this known-safe",
-        "  # fallback, so fail closed rather than run Setup over it.",
-        "  if (Test-Path -LiteralPath $journalPath) {",
-        "    Write-UpdateLog 'activation journal present; refusing automatic Setup'",
+        "function Test-RecordInsideRoot([string]$candidate) {",
+        "  try {",
+        "    if (-not $candidate) { return $false }",
+        "    $full = [System.IO.Path]::GetFullPath($candidate)",
+        "    $rootPrefix = $markerRoot.TrimEnd([char]92) + [char]92",
+        "    return $full.StartsWith($rootPrefix, "
+        "[System.StringComparison]::OrdinalIgnoreCase)",
+        "  } catch { return $false }",
+        "}",
+        "function Test-TerminalJournal {",
+        "  # A failed compact activation leaves its journal behind in the terminal",
+        "  # rolled_back state. That is the one case where this fallback may proceed:",
+        "  # the app proved the signed base is live, and this exact journal (digest,",
+        "  # versions, target manifest and install root) is the terminal record of",
+        "  # the same operation. Prepared/swapped/verified/foreign journals refuse.",
+        "  if (-not (Test-Path -LiteralPath $journalPath)) {",
+        "    if ($journalSha256) {",
+        "      Write-UpdateLog 'expected terminal journal is missing; refusing automatic Setup'",
+        "      return $false",
+        "    }",
+        "    return $true",
+        "  }",
+        "  if (-not $journalSha256) {",
+        "    Write-UpdateLog 'unexpected activation journal present; refusing automatic Setup'",
         "    return $false",
         "  }",
+        "  try {",
+        "    $info = Get-Item -LiteralPath $journalPath -Force -ErrorAction Stop",
+        "    if (($info.Attributes -band [System.IO.FileAttributes]::Directory) -ne 0 "
+        "-or ($info.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
+        "      Write-UpdateLog 'activation journal is a directory or link; refusing automatic Setup'",
+        "      return $false",
+        "    }",
+        "    $bytes = [System.IO.File]::ReadAllBytes($journalPath)",
+        "    $sha = [System.Security.Cryptography.SHA256]::Create()",
+        "    try { $actual = ([System.BitConverter]::ToString("
+        "$sha.ComputeHash($bytes))).Replace('-', '').ToLowerInvariant() } "
+        "finally { $sha.Dispose() }",
+        "    $record = ([System.Text.Encoding]::UTF8.GetString($bytes)) "
+        "| ConvertFrom-Json -ErrorAction Stop",
+        "  } catch {",
+        "    Write-UpdateLog \"activation journal unreadable: $_\"",
+        "    return $false",
+        "  }",
+        "  if ($actual -ne $journalSha256) {",
+        "    Write-UpdateLog 'activation journal changed after proof; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if ($record.schema -ne 1 -or $record.state -cne 'rolled_back') {",
+        "    Write-UpdateLog 'activation journal is not terminal rolled_back; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if ($record.version -ne $expectedTargetVersion -or "
+        "$record.base_version -ne $expectedBaseVersion) {",
+        "    Write-UpdateLog 'activation journal versions differ; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if ($record.target_manifest_sha256 -ne $expectedTargetManifestSha256) {",
+        "    Write-UpdateLog 'activation journal target differs; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  $journalInstall = ([string]$record.install_dir).TrimEnd([char]92)",
+        "  if ($journalInstall -ne $installDir) {",
+        "    Write-UpdateLog 'activation journal install root differs; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if (-not (Test-RecordInsideRoot ([string]$record.staging_dir)) -or "
+        "-not (Test-RecordInsideRoot ([string]$record.backup_dir))) {",
+        "    Write-UpdateLog 'activation journal paths are outside the state root; "
+        "refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  Write-UpdateLog ('terminal rolled_back activation journal verified: ' + $actual)",
+        "  return $true",
+        "}",
+        "function Archive-TerminalJournal {",
+        "  # Move only the exact journal bytes the app proved, and never delete a",
+        "  # backup/failed tree. A free claim-id name keeps older evidence intact.",
+        "  if (-not (Test-Path -LiteralPath $journalPath)) { return $true }",
+        "  if (-not $journalSha256) {",
+        "    Write-UpdateLog 'unexpected journal appeared before archive; refusing'",
+        "    return $false",
+        "  }",
+        "  try {",
+        "    $quarantine = Join-Path $markerRoot 'quarantine'",
+        "    if (-not (Test-Path -LiteralPath $quarantine)) {",
+        "      $null = New-Item -ItemType Directory -Path $quarantine "
+        "-ErrorAction Stop",
+        "    }",
+        "    $qinfo = Get-Item -LiteralPath $quarantine -Force -ErrorAction Stop",
+        "    if (($qinfo.Attributes -band "
+        "[System.IO.FileAttributes]::ReparsePoint) -ne 0) {",
+        "      Write-UpdateLog 'quarantine is a reparse point; refusing to archive'",
+        "      return $false",
+        "    }",
+        "    $archive = Join-Path $quarantine ('activation.' + $OwnClaimId + "
+        "'.' + $journalSha256.Substring(0, 12) + '.json')",
+        "    [System.IO.File]::Move($journalPath, $archive)",
+        "    Write-UpdateLog ('terminal activation journal archived: ' + $archive)",
+        "    return $true",
+        "  } catch {",
+        "    Write-UpdateLog \"terminal activation journal could not be archived: $_\"",
+        "    return $false",
+        "  }",
+        "}",
+        "function Test-InterlockIdentity {",
+        "  if (Test-Path -LiteralPath $markerPath) {",
+        "    Write-UpdateLog 'setup marker already present; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if (Test-Path -LiteralPath $claimPath) {",
+        "    Write-UpdateLog 'setup claim already present; refusing automatic Setup'",
+        "    return $false",
+        "  }",
+        "  if (-not (Test-TerminalJournal)) { return $false }",
         "  $info = Join-Path $installDir 'BUILD_INFO.txt'",
         "  try { $first = ([System.IO.File]::ReadAllLines($info))[0] } catch {",
         "    Write-UpdateLog 'BUILD_INFO unreadable; refusing automatic Setup'",
@@ -3031,20 +3167,26 @@ def _helper_script(
         "  return $true",
         "}",
         # Durable, non-expiring evidence that an automatic Setup may have been
-        # writing. Presence is what blocks compact/launch later; the contents are
-        # diagnostics only. Written under the transaction lock immediately before
-        # Start-Process and deleted only after a confirmed exact-Setup exit.
+        # writing. The marker is JSON; the claim is the exact 8-line UTF-16LE
+        # record (no BOM) packaging/clipper.nsi asserts. Both are written under
+        # the transaction lock before Start-Process and removed only by the exact
+        # Setup process after a verified complete install (or by this helper for
+        # its own pre-write exits, under the same lock).
         "function Write-SetupMarker {",
         "  try {",
         "    $record = [pscustomobject]@{",
         "      schema = 1",
         "      kind = 'clipper-automatic-setup-interlock'",
         "      phase = 'starting'",
+        "      claim_id = $OwnClaimId",
+        "      setup_interlock_protocol = 1",
         "      installer = $installer",
         "      installer_sha256 = $expectedSha256",
         "      target_version = $expectedTargetVersion",
         "      base_version = $expectedBaseVersion",
+        "      target_manifest_sha256 = $expectedTargetManifestSha256",
         "      envelope_sha256 = $expectedEnvelopeSha256",
+        "      journal_sha256 = $journalSha256",
         "      install_root = $installDir",
         "      transaction_root = $markerRoot",
         "      started_at = (Get-Date).ToUniversalTime().ToString('o')",
@@ -3063,6 +3205,37 @@ def _helper_script(
         "    return $false",
         "  }",
         "}",
+        "function Write-SetupClaim {",
+        "  try {",
+        "    # Exact contract from packaging/clipper.nsi: scheme, 32-char id, base,",
+        "    # target, installer digest, envelope digest, install root, state root.",
+        "    # UTF-16LE without a BOM is the primary encoding (ordinary Unicode paths",
+        "    # work); Setup still accepts legacy ASCII claims.",
+        "    $lines = @(",
+        "      'clipper-setup-claim/1',",
+        "      $OwnClaimId,",
+        "      $expectedBaseVersion,",
+        "      $expectedTargetVersion,",
+        "      $expectedSha256,",
+        "      $expectedEnvelopeSha256,",
+        "      $installDir,",
+        "      $markerRoot",
+        "    )",
+        "    $text = ($lines -join \"`r`n\") + \"`r`n\"",
+        "    $encoding = New-Object -TypeName System.Text.UnicodeEncoding "
+        "-ArgumentList $false, $false",
+        "    $bytes = $encoding.GetBytes($text)",
+        "    $stream = [System.IO.File]::Open($claimPath, "
+        "[System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, "
+        "[System.IO.FileShare]::Read)",
+        "    try { $stream.Write($bytes, 0, $bytes.Length); $stream.Flush($true) } "
+        "finally { $stream.Dispose() }",
+        "    return $true",
+        "  } catch {",
+        "    Write-UpdateLog \"setup claim could not be written: $_\"",
+        "    return $false",
+        "  }",
+        "}",
         "function Set-SetupMarkerPid([int]$setupPid) {",
         "  try {",
         "    $record = [System.IO.File]::ReadAllText($markerPath) | ConvertFrom-Json",
@@ -3073,9 +3246,44 @@ def _helper_script(
         "(New-Object System.Text.UTF8Encoding($false)))",
         "  } catch { Write-UpdateLog \"setup marker pid update failed: $_\" }",
         "}",
-        "function Clear-SetupMarker {",
-        "  try { [System.IO.File]::Delete($markerPath) } "
-        "catch { Write-UpdateLog \"setup marker could not be cleared: $_\" }",
+        "function Test-OwnSetupRecords {",
+        "  try {",
+        "    if (-not (Test-Path -LiteralPath $claimPath) -or "
+        "-not (Test-Path -LiteralPath $markerPath)) { return $false }",
+        "    $claimLines = [System.IO.File]::ReadAllText($claimPath, "
+        "[System.Text.Encoding]::Unicode) -split \"`r?`n\"",
+        "    if ($claimLines.Count -lt 2) { return $false }",
+        "    if ($claimLines[0] -cne 'clipper-setup-claim/1') { return $false }",
+        "    if ($claimLines[1] -cne $OwnClaimId) { return $false }",
+        "    $marker = [System.IO.File]::ReadAllText($markerPath) "
+        "| ConvertFrom-Json -ErrorAction Stop",
+        "    if ($marker.kind -cne 'clipper-automatic-setup-interlock') { return $false }",
+        "    if ($marker.claim_id -cne $OwnClaimId) { return $false }",
+        "    return $true",
+        "  } catch {",
+        "    Write-UpdateLog \"could not verify own Setup records: $_\"",
+        "    return $false",
+        "  }",
+        "}",
+        "function Clear-OwnSetupRecords {",
+        "  if (-not $OwnClaimId) { return $false }",
+        "  if (-not (Test-OwnSetupRecords)) {",
+        "    Write-UpdateLog 'Setup records do not belong to this attempt; leaving them'",
+        "    return $false",
+        "  }",
+        "  try { [System.IO.File]::Delete($claimPath) } catch {",
+        "    Write-UpdateLog \"setup claim could not be cleared: $_\"",
+        "    return $false",
+        "  }",
+        "  try { [System.IO.File]::Delete($markerPath) } catch {",
+        "    Write-UpdateLog \"setup marker could not be cleared: $_\"",
+        "    return $false",
+        "  }",
+        "  return $true",
+        "}",
+        "function Test-SetupRecordsAbsent {",
+        "  return ((-not (Test-Path -LiteralPath $markerPath)) -and "
+        "(-not (Test-Path -LiteralPath $claimPath)))",
         "}",
         # Only touch Clipper processes running from this install folder; an
         # unrelated program that happens to be called Clipper.exe is left alone.
@@ -3106,40 +3314,70 @@ def _helper_script(
         "  Fail-Update 'aborted' 'Clipper did not exit; aborting before install' 92 $false",
         "}",
         f"$installer = {_ps_quote(str(installer_path))}",
-        # The automatic path holds the transaction lock across Setup. Acquire it
-        # only after the app has exited, then revalidate the exact install,
-        # journal and signed envelope before any installer bytes run. Every
-        # failure releases the lock via Complete-Run and reopens the old app.
-        "if ($interlockWanted) {",
-        "  if (-not (Acquire-UpdateInterlock)) {",
-        "    Fail-Update 'interlocked' 'another update transaction is active; "
-        "refusing to run Setup' 95",
-        "  }",
-        "  if (-not (Test-InterlockIdentity)) {",
-        "    Fail-Update 'interlock-failed' 'the install or signed update changed; "
-        "refusing to run Setup' 95",
-        "  }",
-        "}",
         # The app has exited and the wait interval has passed, so re-prove the
         # bytes match the digest the app verified before starting the installer.
         "if (-not (Test-InstallerDigest)) {",
         "  Fail-Update 'integrity-failed' "
         "'installer changed after verification; refusing to run it' 94",
         "}",
-        # Durable evidence is written last, while the transaction lock is held
-        # and immediately before Start-Process. If the helper dies at any point
-        # from here on, the marker's presence makes compact/launch fail closed.
+        # The automatic path takes the transaction lock only for the identity
+        # check and the durable handshake. It then releases it before starting a
+        # compliant Setup: Setup re-takes the same byte lock and asserts the
+        # claim, so holding it here would deadlock the install.
         "if ($interlockWanted) {",
+        "  if ($setupInterlockProtocol -ne '1') {",
+        "    Fail-Update 'interlock-failed' 'the automatic Setup protocol is not 1; "
+        "refusing to run Setup' 95 $false",
+        "  }",
+        "  if ($markerRoot -match '[\\x00-\\x1F]' -or "
+        "$installDir -match '[\\x00-\\x1F]' -or "
+        "$lockPath -match '[\\x00-\\x1F]' -or "
+        "$journalPath -match '[\\x00-\\x1F]' -or "
+        "$markerPath -match '[\\x00-\\x1F]' -or "
+        "$claimPath -match '[\\x00-\\x1F]') {",
+        "    Fail-Update 'interlock-failed' 'an automatic Setup path contains a "
+        "control character; refusing to write a mismatched claim' 95 $false",
+        "  }",
+        "  $OwnClaimId = [guid]::NewGuid().ToString('N')",
+        "  if (-not (Acquire-UpdateInterlock)) {",
+        "    $OwnClaimId = ''",
+        "    Fail-Update 'interlocked' 'another update transaction is active; "
+        "refusing to run Setup' 95",
+        "  }",
+        "  if (-not (Test-InterlockIdentity)) {",
+        "    $OwnClaimId = ''",
+        "    Fail-Update 'interlock-failed' 'the install or signed update changed; "
+        "refusing to run Setup' 95",
+        "  }",
+        "  if (-not (Archive-TerminalJournal)) {",
+        "    $OwnClaimId = ''",
+        "    Fail-Update 'interlock-failed' 'the terminal activation journal could "
+        "not be archived; refusing to run Setup' 95",
+        "  }",
         "  if (-not (Write-SetupMarker)) {",
+        "    $OwnClaimId = ''",
         "    Fail-Update 'marker-failed' 'the automatic Setup marker could not be "
         "written; refusing to run Setup' 95 $false",
         "  }",
+        "  if (-not (Write-SetupClaim)) {",
+        # No Setup process has started, but the marker is already durable and the
+        # claim write may be partial. Do not clear either record: uncertainty is
+        # resolved by a manual Setup/support, never by guessing under pressure.
+        "    $OwnClaimId = ''",
+        "    Fail-Update 'marker-failed' 'the automatic Setup claim could not be "
+        "written; refusing to run Setup' 95 $false",
+        "  }",
+        "  Write-UpdateLog ('automatic Setup claim ready: ' + $OwnClaimId)",
+        "  # Release before spawning Setup. The durable marker and claim now block",
+        "  # every compact/launch owner until Setup proves a complete install.",
+        "  Release-UpdateInterlock",
         "}",
         "Write-UpdateLog 'running installer'",
         # Attended handoffs run Setup with its own progress window
         # (/CLIPPERPROGRESS); silent /S stays the default for CLI, scripted and
         # automatic callers.
         f"$installerArgs = {_ps_quote('/CLIPPERPROGRESS' if progress else '/S')}",
+        "if ($interlockWanted) { $installerArgs = $installerArgs + ' /CLIPPERCLAIM=' + $OwnClaimId }",
         "try {",
         "  $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs "
         "-PassThru -ErrorAction Stop",
@@ -3169,7 +3407,8 @@ def _helper_script(
         "  $stopped = $false",
         "  try { $stopped = $proc.WaitForExit(10000) } catch { $stopped = $false }",
         "  if ($stopped) {",
-        "    if ($interlockWanted) { Clear-SetupMarker }",
+        "    # A timeout is not a proven pre-write stop. Keep the marker and claim",
+        "    # and never relaunch into a paused app; support reconciles it.",
         "    Fail-Update 'timeout' 'installer timed out; terminating it' 93 $false",
         "  }",
         "  Fail-Update 'installer-uncertain' 'Setup did not exit after the timeout; "
@@ -3180,19 +3419,44 @@ def _helper_script(
         "be read; not running it again automatically' 96 $false",
         "}",
         "if ($exitCode -ne 0) {",
-        # Start the app again only when the install is known to have stopped
-        # before writing: exit 3 always, and exit 4 only for a build that keeps
-        # its late launcher refusal on a separate exit. Cancel, timeout, unknown
-        # and late errors may leave a partial payload, so the failure stays
-        # visible in the durable result instead of being papered over.
+        # Clear only a proven pre-write refusal: close/target/launcher-prewrite,
+        # and the new lock/claim refusals (6/7). A late launcher refusal (5), a
+        # residue failure (8), cancel, timeout and unknown exits keep the durable
+        # records and never relaunch into a paused app.
         "  $preWrite = $false",
+        "  if ($exitCode -eq 2) { $preWrite = $true }",
         "  if ($exitCode -eq 3) { $preWrite = $true }",
         "  if ($exitCode -eq 4 -and $launcherExitSplit) { $preWrite = $true }",
-        "  if ($interlockWanted) { Clear-SetupMarker }",
+        "  if ($exitCode -eq 6 -or $exitCode -eq 7) { $preWrite = $true }",
+        "  if ($interlockWanted -and $preWrite) {",
+        "    if (-not (Acquire-UpdateInterlock)) {",
+        "      Fail-Update 'installer-uncertain' 'Setup stopped before writing, but "
+        "the update lock could not be reacquired to clear its records; Clipper "
+        "stays paused' 96 $false",
+        "    }",
+        "    if (-not (Clear-OwnSetupRecords)) {",
+        "      Release-UpdateInterlock",
+        "      Fail-Update 'installer-uncertain' 'Setup stopped before writing, but "
+        "its update records could not be cleared safely; Clipper stays paused' "
+        "96 $false",
+        "    }",
+        "    Release-UpdateInterlock",
+        "  }",
+        "  if ($exitCode -eq 8) {",
+        "    Fail-Update 'installer-failed' ('installer failed: ' + $exitCode) "
+        "91 $false",
+        "  }",
         "  Fail-Update 'installer-failed' ('installer failed: ' + $exitCode) "
         "91 $preWrite",
         "}",
-        "if ($interlockWanted) { Clear-SetupMarker }",
+        "if ($interlockWanted) {",
+        "  # Setup removes the claim and marker itself only after a verified",
+        "  # complete install. If either survives, do not manufacture success.",
+        "  if (-not (Test-SetupRecordsAbsent)) {",
+        "    Fail-Update 'installer-uncertain' 'Setup finished but its update record "
+        "remains; Clipper stays paused' 96 $false",
+        "  }",
+        "}",
         "Write-UpdateLog 'installer finished'",
         "if (Get-Command Write-UpdateStatus -ErrorAction SilentlyContinue) "
         "{ Write-UpdateStatus 'installed' '' }",
@@ -3282,7 +3546,33 @@ _INTERLOCK_KEYS = (
     "target_version",
     "installer_sha256",
     "marker_path",
+    "claim_path",
+    "target_manifest_sha256",
+    "setup_interlock_protocol",
+    "journal_sha256",
 )
+
+_INTERLOCK_REQUIRED_KEYS = tuple(
+    key for key in _INTERLOCK_KEYS if key != "journal_sha256"
+)
+
+_INTERLOCK_FIXED_PATHS = {
+    "lock_path": "transaction.lock",
+    "journal_path": "activation.json",
+    "marker_path": "setup-interlock.json",
+    "claim_path": "setup-claim.txt",
+}
+
+
+def _claim_safe_text(value: str) -> bool:
+    """True for text that survives one line of the UTF-16LE claim contract.
+
+    Unicode paths are supported (the claim is UTF-16LE without a BOM). The only
+    rejected values are empty text, NUL, CR or LF: any of those would change the
+    line structure and make Setup assert a different path.
+    """
+
+    return bool(value) and not any(char in value for char in ("\x00", "\r", "\n"))
 
 
 def _validated_interlock(
@@ -3292,7 +3582,16 @@ def _validated_interlock(
 
     Only the automatic fallback supplies this; a manual call passes ``None`` and
     keeps the exact previous helper. Every field becomes a PowerShell literal, so
-    incomplete, outside-the-state-root or mismatched values fail closed here.
+    incomplete, outside-the-state-root, non-local-drive or mismatched values fail
+    closed here. Ordinary Unicode paths are supported because the helper writes
+    the claim as UTF-16LE without a BOM; control line breaks are still refused.
+
+    ``setup_interlock_protocol`` must be exactly ``"1"``: that value comes from
+    the Ed25519-authenticated compact envelope and is the only proof the target
+    Setup understands ``/CLIPPERCLAIM``. A missing or other protocol is refused,
+    which leaves the manual full-installer flow untouched. ``journal_sha256`` is
+    empty for "no journal" and otherwise pins the exact terminal ``rolled_back``
+    journal the helper may archive.
     """
 
     if interlock is None:
@@ -3300,28 +3599,72 @@ def _validated_interlock(
     if not isinstance(interlock, dict):
         raise UpdateError("The automatic install interlock is malformed.")
     values = {key: str(interlock.get(key) or "").strip() for key in _INTERLOCK_KEYS}
-    if not all(values.values()):
+    if not all(values[key] for key in _INTERLOCK_REQUIRED_KEYS):
         raise UpdateError("The automatic install interlock is incomplete.")
-    for key in ("envelope_sha256", "installer_sha256"):
+    if values["setup_interlock_protocol"] != "1":
+        raise UpdateError(
+            "The automatic install interlock protocol is missing or unsupported."
+        )
+    for key in ("envelope_sha256", "installer_sha256", "target_manifest_sha256"):
         values[key] = values[key].lower()
         if not re.fullmatch(r"[0-9a-f]{64}", values[key]):
             raise UpdateError("The automatic install interlock digest is malformed.")
+    if values["journal_sha256"]:
+        values["journal_sha256"] = values["journal_sha256"].lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", values["journal_sha256"]):
+            raise UpdateError(
+                "The automatic install interlock journal fingerprint is malformed."
+            )
     for key in ("base_version", "target_version"):
         if not re.fullmatch(r"\d+(?:\.\d+){1,3}", values[key]):
             raise UpdateError("The automatic install interlock version is malformed.")
+    for key in (
+        "transaction_root",
+        "install_root",
+        "lock_path",
+        "journal_path",
+        "envelope_path",
+        "marker_path",
+        "claim_path",
+    ):
+        if not _claim_safe_text(values[key]):
+            # A NUL/CR/LF would change the claim's line structure. Refuse here
+            # rather than write a silently different path.
+            raise UpdateError(
+                "The automatic install interlock path is not safe for the "
+                "Setup claim; the automatic Setup hand-off is unavailable."
+            )
     try:
         transaction = Path(values["transaction_root"]).resolve()
         install_root = Path(values["install_root"]).resolve()
-        for key in ("lock_path", "journal_path", "envelope_path", "marker_path"):
+        if not transaction.is_dir():
+            raise UpdateError(
+                "The automatic install interlock state root does not exist."
+            )
+        for key in ("lock_path", "journal_path", "envelope_path", "marker_path", "claim_path"):
             if not _path_within(Path(values[key]), transaction):
                 raise UpdateError(
                     "The automatic install interlock path is outside the "
                     "update state root."
                 )
+        for key, name in _INTERLOCK_FIXED_PATHS.items():
+            if Path(values[key]).resolve() != (transaction / name).resolve():
+                raise UpdateError(
+                    "The automatic install interlock record path does not match "
+                    "the Setup contract."
+                )
         if install_root != exe.parent.resolve():
             raise UpdateError(
                 "The automatic install interlock does not belong to this install."
             )
+        if os.name == "nt":
+            for key in ("transaction_root", "install_root"):
+                drive = Path(values[key]).drive
+                if len(drive) != 2 or drive[1] != ":":
+                    raise UpdateError(
+                        "The automatic install interlock requires a local drive "
+                        "path, not a relative path or UNC share."
+                    )
     except OSError as exc:
         raise UpdateError("The automatic install interlock paths are unusable.") from exc
     values["transaction_root"] = str(transaction)
@@ -3359,22 +3702,29 @@ def launch_installer(
     installs and for installers older than 0.9.11, which stay silent exactly as
     before; CLI and scripted callers never pass it.
 
-    ``interlock`` is supplied only by the automatic signed full fallback. The
-    helper then takes the same exclusive byte lock on the update transaction
-    file that staging/activation use (``update_activate.transaction_lock``),
-    revalidates the journal, installed base version and authenticated envelope
-    digest under that lock, writes a durable non-expiring automatic-Setup marker
-    immediately before ``Start-Process``, runs Setup, and deletes the marker only
-    after a confirmed exact-Setup exit before relaunching the app. If the lock is
-    held or any fact changed, Setup is not started and a durable
-    ``interlocked``/``interlock-failed`` result is written. If the helper or
-    Setup outcome is uncertain, the marker remains and compact writes, recovery
-    and the normal shortcut fail closed until support reconciles it. Manual
-    callers never pass ``interlock``, so their handoff is unchanged.
+    ``interlock`` is supplied only by the automatic signed full fallback, and
+    only when the authenticated compact envelope declares
+    ``setup_interlock_protocol: 1``. The helper takes the same exclusive byte
+    lock on the update transaction file that staging/activation use
+    (``update_activate.transaction_lock``), revalidates the installed base
+    version, authenticated envelope, installer bytes and (when present) the exact
+    terminal ``rolled_back`` journal under that lock. It archives only that
+    journal, writes the durable non-expiring marker plus the UTF-16LE Setup
+    claim (no BOM), releases the lock, and starts Setup with
+    ``/CLIPPERCLAIM=<32 hex>``. Setup re-takes the lock and asserts the claim; it
+    removes the records only after a verified complete install. This helper
+    clears them only for its own proven pre-write Setup exits
+    (2/3/4-for-0.9.11+/6/7), under the same lock and only when the claim id and
+    marker identify this attempt. Exit 5, exit 8, cancel,
+    timeout, unknown exits and launch uncertainty keep the records and never
+    relaunch into a paused app. If the lock is held or any fact changed, Setup is
+    not started and a durable ``interlocked``/``interlock-failed`` result is
+    written. Manual callers never pass ``interlock``, so their handoff is
+    unchanged.
 
     A failed handoff reopens the app only when the install is known to have
     stopped before writing (helper-side verification/launch failures, Setup
-    exit 3, or exit 4 from a 0.9.11+ build that reports its late launcher
+    exit 2/3/6/7, or exit 4 from a 0.9.11+ build that reports its late launcher
     refusal on exit 5). Cancel, timeout, unknown and late errors may leave a
     partial payload, so the durable result stays for the next launch instead of
     restarting the app over it.

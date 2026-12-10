@@ -116,3 +116,49 @@ def test_parity_build_does_not_require_reproducible_rebuilds() -> None:
         return  # evidence lives outside the repo; absence is not a failure here
     source = _read("check_payload_parity.py")
     assert "reproducib" in source.lower() or "same build" in source.lower()
+
+
+def test_setup_interlock_is_an_explicit_compile_define() -> None:
+    """A full-only bridge builds the interlock installer, never compact assets."""
+
+    script = _read("build_installer.ps1")
+    assert "[switch]$SetupInterlock" in script
+    # The define is added only inside the switch block, and that block supplies
+    # TRANSACTION_ROOT itself when no launcher build already did.
+    msi = script.index('$MsiArgs = @(')
+    guard = script.index("if ($SetupInterlock) {", msi)
+    define = script.index('$MsiArgs += "/DCLIPPER_SETUP_INTERLOCK"', guard)
+    assert guard < define
+    interlock_block = script[guard : script.index('& $Makensis', guard)]
+    assert '"/DTRANSACTION_ROOT=$TxRoot"' in interlock_block
+    assert interlock_block.index("/DTRANSACTION_ROOT") < interlock_block.index(
+        "/DCLIPPER_SETUP_INTERLOCK"
+    )
+    # The switch must not depend on the compact manifest emission, so 0.9.11
+    # can ship a full-only release with no payload/envelope assets.
+    assert "EmitCompactManifest" not in interlock_block
+    # A compatible NSIS is proved before compiling; FileReadUTF16LE needs NSIS 3.
+    assert "-lt 3" in script
+    assert "NSIS 3 or newer" in script
+    # The produced bytes must carry the marker or the build fails.
+    assert "Test-SetupInterlockMarker" in script
+    assert "does not contain the interlock marker" in script
+    # Enabling it against an old helper (which holds the lock across Setup)
+    # would refuse every automatic run, so the build refuses that source.
+    assert "clipper-setup-claim/1" in script
+    assert "setup-claim" in script
+
+
+def test_capability_is_bound_to_the_signed_installer_not_a_name_or_version() -> None:
+    tool = _read("prepare_compact_release.py")
+    # The capability comes from the exact installer bytes and the versioned
+    # checksums, with no remote trust and no filename/version heuristic.
+    assert "SETUP_INTERLOCK_MARKER" in tool
+    assert "_installer_declares_setup_interlock" in tool
+    assert "listed in the versioned checksums" in tool
+    assert "does not match the versioned checksums" in tool
+    # Both the staging verifier and the post-signature publish gate enforce it.
+    assert "does not provide" in tool
+    assert "setup_interlock_protocol" in tool
+    # The tool still may not download anything.
+    assert "http" not in tool.lower()

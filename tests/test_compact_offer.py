@@ -505,8 +505,19 @@ def _parity_fixture(tmp_path, monkeypatch):
     install.mkdir(parents=True)
     txn = tmp_path / "ClipperData"
     txn.mkdir()
+    target_manifest = {"version": "9.9.9", "files": []}
+    target_digest = update_manifest.manifest_digest(target_manifest)
     envelope = txn / "ClipperPayload-9.9.9.json"
-    envelope.write_text('{"target_version": "9.9.9"}', encoding="utf-8")
+    envelope.write_text(
+        json.dumps(
+            {
+                "target_version": "9.9.9",
+                "target_manifest_sha256": target_digest,
+                "setup_interlock_protocol": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
     digest = hashlib.sha256(envelope.read_bytes()).hexdigest()
     sums = txn / "SHA256SUMS-9.9.9.txt"
     sums.write_text(
@@ -514,9 +525,14 @@ def _parity_fixture(tmp_path, monkeypatch):
     )
     authority = SimpleNamespace(
         envelope_path=envelope,
+        envelope={
+            "target_version": "9.9.9",
+            "target_manifest_sha256": target_digest,
+            "setup_interlock_protocol": 1,
+        },
         version="9.9.9",
         base_version="9.9.8",
-        target_manifest={"version": "9.9.9"},
+        target_manifest=target_manifest,
         base_manifest={"version": "9.9.8", "files": []},
         checksums_path=sums,
     )
@@ -570,7 +586,142 @@ def test_parity_proof_requires_the_exact_signed_base_and_installer(tmp_path, mon
     assert proof.verified_files == 7
     assert proof.lock_path.endswith("transaction.lock")
     assert proof.journal_path.endswith("activation.json")
+    assert proof.claim_path.endswith("setup-claim.txt")
+    assert proof.setup_interlock_protocol == update_manifest.SETUP_INTERLOCK_PROTOCOL
+    assert proof.target_manifest_sha256 == update_manifest.manifest_digest(
+        {"version": "9.9.9", "files": []}
+    )
+    assert proof.journal_sha256 == ""
+    assert proof.as_interlock()["setup_interlock_protocol"] == "1"
     assert proof.as_interlock()["envelope_sha256"] == attempt["envelope_digest"]
+
+
+def test_parity_proof_requires_the_exact_signed_interlock_declaration(
+    tmp_path, monkeypatch
+) -> None:
+    attempt, correlation, authority = _parity_fixture(tmp_path, monkeypatch)
+
+    for malformed in ("1", True, 2, 1.0):
+        authority.envelope["setup_interlock_protocol"] = malformed
+        proof, reason = compact_offer.prove_authenticated_base_parity(
+            attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+        )
+        assert proof is None
+        assert reason == "setup-interlock-malformed"
+
+    del authority.envelope["setup_interlock_protocol"]
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert proof is None
+    assert reason == "setup-interlock-unsupported"
+
+
+def test_parity_proof_supports_an_ordinary_unicode_interlock_path(
+    tmp_path, monkeypatch
+) -> None:
+    attempt, correlation, _authority = _parity_fixture(tmp_path, monkeypatch)
+    unicode_install = tmp_path / "Programs" / "Cl\u00efpper"
+    attempt["install_root"] = str(unicode_install)
+    correlation["install_root"] = str(unicode_install)
+    monkeypatch.setattr(
+        update,
+        "installed_release_proof",
+        lambda: (unicode_install, "9.9.8"),
+    )
+
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert reason == ""
+    assert proof is not None
+    assert proof.install_root == str(unicode_install)
+    assert proof.as_interlock()["install_root"] == str(unicode_install)
+
+
+def test_parity_proof_refuses_a_claim_unsafe_interlock_path(
+    tmp_path, monkeypatch
+) -> None:
+    attempt, correlation, _authority = _parity_fixture(tmp_path, monkeypatch)
+    unsafe_install = tmp_path / "Programs" / "Clipper\r\nsuffix"
+    attempt["install_root"] = str(unsafe_install)
+    correlation["install_root"] = str(unsafe_install)
+    monkeypatch.setattr(
+        update,
+        "installed_release_proof",
+        lambda: (unsafe_install, "9.9.8"),
+    )
+
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert proof is None
+    assert reason == "interlock-path-not-claim-safe"
+
+
+def test_parity_proof_accepts_only_the_matching_terminal_rolled_back_journal(
+    tmp_path, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    from clipper import update_activate
+
+    attempt, correlation, authority = _parity_fixture(tmp_path, monkeypatch)
+    txn = Path(correlation["transaction_root"])
+    journal = update_activate.ActivationJournal(
+        root=txn,
+        version="9.9.9",
+        base_version="9.9.8",
+        target_manifest_sha256=authority.envelope["target_manifest_sha256"],
+        install_dir=Path(attempt["install_root"]),
+        staging_dir=txn / "updates" / "9.9.9",
+        backup_dir=txn / "backup-9.9.9",
+        state=update_activate.STATE_SWAPPED,
+        detail="simulated failure",
+    )
+    # Exercise the real rollback writer: a failure leaves a terminal
+    # rolled_back journal on disk (nothing is moved because no backup exists).
+    journal = update_activate._roll_back(journal, reason="simulated")
+    assert journal.state == update_activate.STATE_ROLLED_BACK
+
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert reason == ""
+    assert proof is not None
+    assert proof.journal_sha256 == update.sha256_file(
+        update_activate.journal_path(txn)
+    )
+
+    for state in (
+        update_activate.STATE_PREPARED,
+        update_activate.STATE_SWAPPED,
+        update_activate.STATE_VERIFIED,
+    ):
+        update_activate._write_journal(replace(journal, state=state))
+        proof, reason = compact_offer.prove_authenticated_base_parity(
+            attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+        )
+        assert proof is None
+        assert reason == "activation-journal-blocked"
+
+    update_activate._write_journal(
+        replace(journal, target_manifest_sha256="e" * 64)
+    )
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert proof is None
+    assert reason == "activation-journal-blocked"
+
+    update_activate._write_journal(
+        replace(journal, staging_dir=tmp_path / "outside-staging")
+    )
+    proof, reason = compact_offer.prove_authenticated_base_parity(
+        attempt, correlation, installer_name="ClipperSetup-9.9.9.exe"
+    )
+    assert proof is None
+    assert reason == "activation-journal-blocked"
 
 
 def test_parity_proof_fails_closed_on_base_or_state_mismatch(tmp_path, monkeypatch) -> None:

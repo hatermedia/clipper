@@ -1095,6 +1095,10 @@ def _base_proof(
         lock_path="C:/ClipperData/transaction.lock",
         journal_path="C:/ClipperData/activation.json",
         marker_path="C:/ClipperData/setup-interlock.json",
+        claim_path="C:/ClipperData/setup-claim.txt",
+        target_manifest_sha256="c" * 64,
+        setup_interlock_protocol=1,
+        journal_sha256="",
     )
 
 
@@ -1243,6 +1247,43 @@ def test_fallback_ready_refuses_a_proof_for_another_consent(monkeypatch) -> None
             "installer": "C:/cache/ClipperSetup-99.0.0.exe",
             "digest": "b" * 64,
             "proof": proof.as_interlock(),
+            "generation": 0,
+        },
+        0,
+    )
+
+    assert launches == []
+    assert fake._update_fallback_state == "failed"
+    assert "did not start" in state["label"]
+
+
+def test_fallback_ready_refuses_a_proof_without_the_signed_protocol(
+    monkeypatch,
+) -> None:
+    fake, calls, state = _window(monkeypatch)
+    consent = _consent()
+    fake._fallback_attempt = consent
+    release = _release("99.0.0")
+    proof = _base_proof(consent)
+    interlock = proof.as_interlock()
+    interlock["setup_interlock_protocol"] = ""
+    launches: list[tuple] = []
+
+    monkeypatch.setattr(desktop, "save_pending_update", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        desktop,
+        "launch_installer",
+        lambda installer, **kwargs: launches.append((installer, kwargs)),
+    )
+    monkeypatch.setattr(desktop, "show_message", lambda *args, **kwargs: None)
+
+    MainWindow._fallback_ready(
+        fake,
+        {
+            "release": release,
+            "installer": "C:/cache/ClipperSetup-99.0.0.exe",
+            "digest": "b" * 64,
+            "proof": interlock,
             "generation": 0,
         },
         0,

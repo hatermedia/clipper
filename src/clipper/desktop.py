@@ -574,13 +574,24 @@ class AutomaticFallbackWorker(QThread):
                 return
 
             # Heavy proof before any installer bytes are downloaded.
-            proof, _reason = self._prove(installer_name)
+            proof, reason = self._prove(installer_name)
             if proof is None:
-                self.failed.emit(
-                    "The installed copy no longer matches the signed base "
-                    "update, so the full installer did not start."
-                )
+                if reason in (
+                    "setup-interlock-unsupported",
+                    "interlock-path-not-claim-safe",
+                ):
+                    self.failed.emit(
+                        "The approved update cannot use the automatic Setup "
+                        "hand-off, so the full installer was not started. Use the "
+                        "full installer download instead."
+                    )
+                else:
+                    self.failed.emit(
+                        "The installed copy no longer matches the signed base "
+                        "update, so the full installer did not start."
+                    )
                 return
+
             if not proof.installer_sha256:
                 self.failed.emit(
                     "The approved update does not name a full installer, so it "
@@ -630,12 +641,15 @@ class AutomaticFallbackWorker(QThread):
             if (
                 final.installer_sha256.lower() != proof.installer_sha256.lower()
                 or final.envelope_sha256 != proof.envelope_sha256
+                or final.journal_sha256 != proof.journal_sha256
+                or final.setup_interlock_protocol != proof.setup_interlock_protocol
             ):
                 self.failed.emit(
                     "The signed update changed before the full installer could "
                     "start, so it was not started."
                 )
                 return
+
             if not self._settled():
                 self.failed.emit(
                     "Another update started before the full installer could run, "
@@ -6238,6 +6252,7 @@ class MainWindow(QMainWindow):
             "base_version": str(self._fallback_attempt.get("base_version") or ""),
             "install_root": str(self._fallback_attempt.get("install_root") or ""),
             "installer_sha256": digest,
+            "setup_interlock_protocol": "1",
         }
         if (
             str(proof.get("target_version") or "") != approval["version"]
@@ -6247,6 +6262,11 @@ class MainWindow(QMainWindow):
             or str(proof.get("install_root") or "") != approval["install_root"]
             or str(proof.get("installer_sha256") or "").lower()
             != approval["installer_sha256"]
+            or str(proof.get("setup_interlock_protocol") or "")
+            != approval["setup_interlock_protocol"]
+            or not re.fullmatch(
+                r"[0-9a-f]{64}", str(proof.get("target_manifest_sha256") or "")
+            )
         ):
             self._fallback_failed(
                 "the approved update could not be re-confirmed before install",
@@ -6284,8 +6304,10 @@ class MainWindow(QMainWindow):
         """Hand the verified full installer to Setup with its normal handoff.
 
         *interlock* is the proven envelope/base identity. ``launch_installer``
-        validates its paths and passes it to the helper, which holds the shared
-        transaction byte lock across Setup and revalidates identity under it.
+        validates its paths and passes it to the helper, which takes the shared
+        transaction byte lock, revalidates identity, writes the durable marker and
+        UTF-16LE Setup claim, releases the lock, then starts Setup with
+        ``/CLIPPERCLAIM``.
         """
 
         try:

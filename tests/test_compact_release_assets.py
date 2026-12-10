@@ -19,7 +19,12 @@ from pathlib import Path
 import pytest
 
 from clipper import signing
-from clipper.update_manifest import Plan, canonical_manifest_bytes, write_manifest
+from clipper.update_manifest import (
+    SETUP_INTERLOCK_MARKER,
+    Plan,
+    canonical_manifest_bytes,
+    write_manifest,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "packaging" / "prepare_compact_release.py"
@@ -130,6 +135,58 @@ def _target_release(tmp_path, parity, version="0.9.9") -> dict:
         (release / name).write_bytes(_sums(entries))
     return {"tree": tree, "release": release, "manifest": manifest_path,
             "version": version}
+
+
+def _mark_setup_interlock(target: dict) -> Path:
+    """Append the compile-time marker and re-list the installer's real digest.
+
+    This is the artifact shape ``build_installer.ps1 -SetupInterlock`` produces:
+    the NSIS version resource carries the UTF-16LE marker and both checksum
+    files list the exact installer bytes.
+    """
+
+    version = target["version"]
+    release = target["release"]
+    installer = release / f"ClipperSetup-{version}.exe"
+    installer.write_bytes(
+        installer.read_bytes()
+        + b"\0" * 16
+        + SETUP_INTERLOCK_MARKER.encode("utf-16-le")
+        + b"\0" * 16
+    )
+    entries = [
+        (_sha(installer.read_bytes()), installer.name),
+        ("1" * 64, "ffmpeg-source/ffmpeg.tar.gz"),
+    ]
+    for name in ("SHA256SUMS.txt", f"SHA256SUMS-{version}.txt"):
+        (release / name).write_bytes(_sums(entries))
+    return installer
+
+
+def _envelope(target: dict) -> dict:
+    return json.loads(
+        (target["release"] / f"ClipperPayload-{target['version']}.json").read_bytes()
+    )
+
+
+def _replace_staged_envelope(target: dict, envelope: dict) -> None:
+    """Rewrite a staged envelope and keep both checksum files consistent."""
+
+    version = target["version"]
+    release = target["release"]
+    envelope_path = release / f"ClipperPayload-{version}.json"
+    envelope_path.write_bytes(canonical_manifest_bytes(envelope))
+    versioned = release / f"SHA256SUMS-{version}.txt"
+    entries: list[tuple[str, str]] = []
+    for line in versioned.read_text(encoding="ascii").splitlines():
+        if not line.strip():
+            continue
+        digest, entry_name = line.split("  ", 1)
+        if entry_name == envelope_path.name:
+            digest = _sha(envelope_path.read_bytes())
+        entries.append((digest, entry_name))
+    for name in ("SHA256SUMS.txt", f"SHA256SUMS-{version}.txt"):
+        (release / name).write_bytes(_sums(entries))
 
 
 def _args(base: dict, target: dict, overrides: dict | None = None) -> list[str]:
@@ -316,6 +373,146 @@ def test_stage_without_a_key_reports_non_releasable(tmp_path, parity, keypair) -
     refused = _run("verify-staged", gate)
     assert refused.returncode == 1
     assert "unsigned" in refused.stderr
+
+
+# --------------------------------------------------------------------------- #
+# Setup interlock capability (exact installer binding)
+# --------------------------------------------------------------------------- #
+def test_stage_omits_the_interlock_for_an_unmarked_installer(
+    tmp_path, parity, keypair
+) -> None:
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    proc = _run("stage", _signed_args(base, target, keypair, tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    assert _envelope(target).get("setup_interlock_protocol") is None
+    assert json.loads(proc.stdout)["setup_interlock_protocol"] is None
+
+
+def test_stage_advertises_the_interlock_only_for_the_marked_installer(
+    tmp_path, parity, keypair
+) -> None:
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    _mark_setup_interlock(target)
+    proc = _run("stage", _signed_args(base, target, keypair, tmp_path))
+    assert proc.returncode == 0, proc.stderr
+    assert _envelope(target)["setup_interlock_protocol"] == 1
+    assert json.loads(proc.stdout)["setup_interlock_protocol"] == 1
+
+    gate = [
+        "--release-dir", str(target["release"]),
+        "--version", target["version"],
+        "--base-version", base["version"],
+        "--public-key", keypair[1],
+    ]
+    verify = _run("verify-staged", gate)
+    assert verify.returncode == 0, verify.stderr
+    assert json.loads(verify.stdout)["setup_interlock_protocol"] == 1
+
+
+def test_stage_refuses_a_marked_installer_missing_from_checksums(
+    tmp_path, parity, keypair
+) -> None:
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    installer = _mark_setup_interlock(target)
+    # An interlock-capable installer that the signed checksums do not bind can
+    # never be advertised: the capability would point at unbound bytes.
+    for name in ("SHA256SUMS.txt", f"SHA256SUMS-{target['version']}.txt"):
+        (target["release"] / name).write_bytes(
+            _sums([("1" * 64, "ffmpeg-source/ffmpeg.tar.gz")])
+        )
+    proc = _run("stage", _signed_args(base, target, keypair, tmp_path))
+    assert proc.returncode == 1
+    assert "not listed" in proc.stderr
+    assert installer.is_file()
+
+
+def test_stage_refuses_an_installer_digest_that_does_not_match_checksums(
+    tmp_path, parity, keypair
+) -> None:
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    installer = target["release"] / f"ClipperSetup-{target['version']}.exe"
+    for name in ("SHA256SUMS.txt", f"SHA256SUMS-{target['version']}.txt"):
+        (target["release"] / name).write_bytes(
+            _sums([("0" * 64, installer.name)])
+        )
+    proc = _run("stage", _signed_args(base, target, keypair, tmp_path))
+    assert proc.returncode == 1
+    assert "does not match the versioned checksums" in proc.stderr
+
+
+def test_verify_staged_refuses_a_forged_capability(
+    tmp_path, parity, keypair
+) -> None:
+    """An envelope cannot add the capability to a non-compliant installer."""
+
+    base = _base_release(tmp_path, parity, keypair[0])
+    target = _target_release(tmp_path, parity)
+    assert _run("stage", _signed_args(base, target, keypair, tmp_path)).returncode == 0
+    envelope = _envelope(target)
+    envelope["setup_interlock_protocol"] = 1
+    _replace_staged_envelope(target, envelope)
+    sums = target["release"] / f"SHA256SUMS-{target['version']}.txt"
+    (target["release"] / (sums.name + ".sig")).write_text(
+        signing.sign(keypair[0], sums.read_bytes()).hex() + "\n", encoding="ascii"
+    )
+
+    gate = [
+        "--release-dir", str(target["release"]),
+        "--version", target["version"],
+        "--base-version", base["version"],
+        "--public-key", keypair[1],
+    ]
+    proc = _run("verify-staged", gate)
+    assert proc.returncode == 1
+    assert "does not provide" in proc.stderr
+
+
+def test_publish_gate_refuses_a_forged_capability(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {
+            "ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32,
+            "ClipperPayload-0.9.11.json": canonical_manifest_bytes(
+                {"schema": 1, "setup_interlock_protocol": 1}
+            ),
+            "ClipperManifest-0.9.10.json": b'{"version": "0.9.10"}',
+        },
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    with pytest.raises(tool.CompactReleaseError, match="does not provide"):
+        tool.verify_publish_ready(
+            release["release"], "0.9.11", public_keys=[keypair[1]]
+        )
+
+
+def test_publish_gate_refuses_a_malformed_capability_value(
+    tmp_path, tool, parity, keypair, monkeypatch
+) -> None:
+    release = _publish_release(tmp_path, parity, keypair, version="0.9.11")
+    _with_assets(
+        release,
+        keypair,
+        {
+            "ClipperPayload-0.9.11.zip": b"PK" + b"\0" * 32,
+            "ClipperPayload-0.9.11.json": canonical_manifest_bytes(
+                {"schema": 1, "setup_interlock_protocol": "1"}
+            ),
+            "ClipperManifest-0.9.10.json": b'{"version": "0.9.10"}',
+        },
+    )
+    monkeypatch.setattr(tool.update, "UPDATE_PUBLIC_KEYS", (keypair[1],))
+    with pytest.raises(tool.ManifestError, match="setup_interlock_protocol"):
+        tool.verify_publish_ready(
+            release["release"], "0.9.11", public_keys=[keypair[1]]
+        )
 
 
 # --------------------------------------------------------------------------- #

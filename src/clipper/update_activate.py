@@ -262,16 +262,19 @@ class TransactionBusy(RuntimeError):
 class SetupInterlockBlocked(TransactionBusy):
     """An automatic Setup was interrupted; the install is uncertain.
 
-    The durable marker at :func:`setup_interlock_path` is written by the
-    automatic full-installer helper before Setup starts and removed only after a
-    confirmed exact-Setup exit. Its presence means Setup may still have been
-    writing when its supervisor disappeared, so compact writes, recovery and the
-    normal shortcut must all fail closed until a support reconciliation proves
-    the outcome and removes the marker. The marker never expires.
+    The automatic full-installer helper writes a durable marker at
+    :func:`setup_interlock_path` and the Setup claim at
+    :func:`setup_claim_path` under the transaction lock, before Setup starts.
+    Setup removes them only after a verified complete install. Either record is
+    authoritative: its presence means Setup may have been writing when its
+    supervisor disappeared, so compact writes, recovery and the normal shortcut
+    must all fail closed until a support reconciliation proves the outcome and
+    removes the records. The records never expire.
     """
 
 
 SETUP_INTERLOCK_NAME = "setup-interlock.json"
+SETUP_CLAIM_NAME = "setup-claim.txt"
 
 
 def setup_interlock_path(state_root: Path) -> Path:
@@ -280,21 +283,42 @@ def setup_interlock_path(state_root: Path) -> Path:
     return Path(state_root) / SETUP_INTERLOCK_NAME
 
 
-def setup_interlock_present(state_root: Path) -> bool:
-    """True for any file, partial file, directory or link at the marker path.
+def setup_claim_path(state_root: Path) -> Path:
+    """The automatic-Setup claim Setup asserts from ``/CLIPPERCLAIM``.
 
-    Presence is authoritative; contents are diagnostic only. An unexpected
-    ``OSError`` is treated as present so an unreadable marker can never make the
-    tree look safe.
+    The helper writes UTF-16LE without a BOM (the preferred contract; ASCII is
+    still accepted for legacy records). The name is fixed by
+    ``packaging/clipper.nsi``; writing any other file would make Setup refuse the
+    automatic hand-off.
     """
 
+    return Path(state_root) / SETUP_CLAIM_NAME
+
+
+def _state_path_present(path: Path) -> bool:
     try:
-        os.lstat(setup_interlock_path(state_root))
+        os.lstat(path)
         return True
     except FileNotFoundError:
         return False
     except OSError:
         return True
+
+
+def setup_interlock_present(state_root: Path) -> bool:
+    """True for any file, partial file, directory or link at either record.
+
+    The marker and claim are written together by the helper and removed together
+    by Setup. Checking both means a partially cleaned or manually edited state
+    still fails closed. Presence is authoritative; contents are diagnostic only.
+    An unexpected ``OSError`` is treated as present so an unreadable record can
+    never make the tree look safe.
+    """
+
+    root = Path(state_root)
+    return _state_path_present(setup_interlock_path(root)) or _state_path_present(
+        setup_claim_path(root)
+    )
 
 
 def transaction_lock_path(state_root: Path) -> Path:
@@ -310,10 +334,10 @@ def transaction_lock(state_root: Path, *, allow_setup_marker: bool = False):
     or acquired, ownership is uncertain: callers must not mutate or replace
     anything. No PID probing is involved.
 
-    Once the lock is held, the durable automatic-Setup marker is checked. A
-    marker from an interrupted automatic Setup blocks all compact writes,
+    Once the lock is held, the durable automatic-Setup marker/claim are checked.
+    A record from an interrupted automatic Setup blocks all compact writes,
     recovery and ordinary launch with :class:`SetupInterlockBlocked`, even when
-    the marker is empty or malformed. Only a future reconciliation that has
+    the record is empty or malformed. Only a future reconciliation that has
     proved the install state may pass ``allow_setup_marker=True``; every normal
     entrypoint keeps the default.
     """

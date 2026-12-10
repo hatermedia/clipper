@@ -29,7 +29,13 @@ once. ``record_fallback_attempt``, ``fallback_decision``,
 ``prove_authenticated_base_parity`` and ``consume_fallback_attempt`` are the
 app-side half of that contract; the parity proof reuses the existing signed
 envelope/base-manifest verifiers, and every unproven, unresolved, stale or busy
-case keeps the existing manual fallback.
+case keeps the existing manual fallback. The automatic hand-off additionally
+requires the *signed* envelope to declare ``setup_interlock_protocol: 1``; a
+missing or other declaration is a legacy/manual Setup and never receives a
+claim. A terminal ``rolled_back`` journal is accepted only when its exact bytes
+match this operation, and the helper archives it under the lock before Setup.
+The claim is UTF-16LE without a BOM, so ordinary Unicode install/state paths are
+supported without lossy re-encoding.
 """
 
 from __future__ import annotations
@@ -48,7 +54,11 @@ from pathlib import Path
 from typing import Any
 
 from . import update
-from .update_manifest import ManifestError
+from .update_manifest import (
+    ManifestError,
+    SETUP_INTERLOCK_PROTOCOL,
+    validate_setup_interlock_protocol,
+)
 
 OUTCOME_SCHEMA = 1
 OUTCOME_KIND = "compact-apply-outcome"
@@ -405,6 +415,18 @@ def _same_path(left: Any, right: Any) -> bool:
             os.path.abspath(str(right))
         )
     except (OSError, ValueError):
+        return False
+
+
+def _path_inside(path: Any, root: Any) -> bool:
+    """True only when *path* resolves inside *root* (never the root itself)."""
+
+    if not path or not root:
+        return False
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -797,6 +819,10 @@ class BaseParityProof:
     Produced only by :func:`prove_authenticated_base_parity`, using the existing
     signed envelope/base-manifest verifiers from ``update_recovery``. The strings
     are the exact facts the full-installer helper must revalidate under its lock.
+    ``setup_interlock_protocol`` is the *signed* envelope capability (exactly 1);
+    ``journal_sha256`` pins the one terminal ``rolled_back`` journal this proof
+    accepted, so the helper can archive exactly those bytes under its lock rather
+    than trusting a journal that changed after the proof.
     """
 
     envelope_path: str
@@ -811,6 +837,10 @@ class BaseParityProof:
     lock_path: str = ""
     journal_path: str = ""
     marker_path: str = ""
+    claim_path: str = ""
+    target_manifest_sha256: str = ""
+    setup_interlock_protocol: int = 0
+    journal_sha256: str = ""
 
     def as_interlock(self) -> dict[str, str]:
         """The plain fields the helper script re-checks before Setup runs."""
@@ -826,7 +856,63 @@ class BaseParityProof:
             "target_version": self.target_version,
             "installer_sha256": self.installer_sha256,
             "marker_path": self.marker_path,
+            "claim_path": self.claim_path,
+            "target_manifest_sha256": self.target_manifest_sha256,
+            "setup_interlock_protocol": str(self.setup_interlock_protocol),
+            "journal_sha256": self.journal_sha256,
         }
+
+
+def _terminal_journal_fingerprint(
+    transaction: Path,
+    *,
+    install_root: Path,
+    base_version: str,
+    target_version: str,
+    target_manifest_sha256: str,
+) -> tuple[bool, str]:
+    """Return ``(accepted, sha256)`` for the transaction journal.
+
+    A missing journal is accepted with an empty fingerprint. A present journal is
+    accepted only when it is the *terminal* ``rolled_back`` record of this exact
+    operation: same signed target manifest digest, versions and install root, with
+    its staging/backup paths inside the transaction root. Prepared, swapped,
+    verified, committed, malformed, linked or foreign journals are refused; the
+    helper repeats this check under the lock and archives only matching bytes.
+    """
+
+    from . import update_activate
+
+    path = update_activate.journal_path(transaction)
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return True, ""
+    except OSError:
+        return False, ""
+    if stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        return False, ""
+    if getattr(info, "st_file_attributes", 0) & 0x400:
+        return False, ""
+    journal = update_activate.read_journal(transaction)
+    if journal is None:
+        return False, ""
+    if journal.state != update_activate.STATE_ROLLED_BACK:
+        return False, ""
+    if (
+        journal.version != target_version
+        or journal.base_version != base_version
+        or journal.target_manifest_sha256 != target_manifest_sha256
+        or not _same_path(journal.install_dir, install_root)
+    ):
+        return False, ""
+    for candidate in (journal.staging_dir, journal.backup_dir):
+        if not _path_inside(candidate, transaction):
+            return False, ""
+    try:
+        return True, update.sha256_file(path).lower()
+    except (OSError, update.UpdateError):
+        return False, ""
 
 
 def prove_authenticated_base_parity(
@@ -887,6 +973,32 @@ def prove_authenticated_base_parity(
     if str(authority.target_manifest.get("version")) != record["version"]:
         return None, "target-manifest-mismatch"
     try:
+        protocol = validate_setup_interlock_protocol(
+            authority.envelope.get("setup_interlock_protocol")
+            if isinstance(getattr(authority, "envelope", None), dict)
+            else None
+        )
+    except ManifestError:
+        return None, "setup-interlock-malformed"
+    if protocol != SETUP_INTERLOCK_PROTOCOL:
+        # Missing or another protocol is a legacy/manual Setup. It must keep the
+        # ordinary full-installer flow and must never receive an automatic
+        # claim it does not understand.
+        return None, "setup-interlock-unsupported"
+    envelope = authority.envelope if isinstance(authority.envelope, dict) else {}
+    target_manifest_sha256 = str(
+        envelope.get("target_manifest_sha256") or ""
+    ).lower()
+    if not _DIGEST_RE.fullmatch(target_manifest_sha256):
+        return None, "target-manifest-mismatch"
+    try:
+        from . import update_activate
+
+        if update_activate.setup_interlock_present(transaction):
+            return None, "setup-interrupted"
+    except Exception:  # noqa: BLE001 - uncertainty is never a hand-off
+        return None, "setup-interrupted"
+    try:
         live = update.installed_release_proof()
     except Exception:  # noqa: BLE001 - no local proof means no automatic install
         live = None
@@ -930,8 +1042,39 @@ def prove_authenticated_base_parity(
         lock_path = str(update_activate.transaction_lock_path(transaction))
         journal_path = str(update_activate.journal_path(transaction))
         marker_path = str(update_activate.setup_interlock_path(transaction))
+        claim_path = str(update_activate.setup_claim_path(transaction))
     except Exception:  # noqa: BLE001 - without an interlock path there is no handoff
         return None, "interlock-paths-unavailable"
+
+    for value in (
+        str(transaction),
+        str(root),
+        lock_path,
+        journal_path,
+        marker_path,
+        claim_path,
+        str(authority.envelope_path),
+    ):
+        if not value or any(char in value for char in ("\x00", "\r", "\n")):
+            # Unicode paths are supported by the UTF-16LE claim, but a control
+            # line break would change the claim's structure. Refuse the
+            # automatic hand-off instead of writing a silently different path;
+            # the manual full installer remains available.
+            return None, "interlock-path-not-claim-safe"
+
+    journal_ok, journal_sha256 = _terminal_journal_fingerprint(
+        transaction,
+        install_root=root,
+        base_version=record["base_version"],
+        target_version=record["version"],
+        target_manifest_sha256=target_manifest_sha256,
+    )
+    if not journal_ok:
+        # A prepared/swapped/verified journal is unresolved; a journal for a
+        # different operation is not this attempt's evidence. Only the exact
+        # terminal rolled_back record is allowed, and its bytes are pinned so
+        # the helper can archive precisely what this proof inspected.
+        return None, "activation-journal-blocked"
 
     return (
         BaseParityProof(
@@ -947,6 +1090,10 @@ def prove_authenticated_base_parity(
             lock_path=lock_path,
             journal_path=journal_path,
             marker_path=marker_path,
+            claim_path=claim_path,
+            target_manifest_sha256=target_manifest_sha256,
+            setup_interlock_protocol=protocol,
+            journal_sha256=journal_sha256,
         ),
         "",
     )
@@ -957,12 +1104,12 @@ def transaction_settled(
 ) -> tuple[bool, str]:
     """Prove no launcher transaction is still in flight before an auto launch.
 
-    Elapsed time is never used for this. A durable automatic-Setup marker, a
-    journal that still needs recovery, an unavailable lock, or an actual lock
-    holder all mean "not settled"; only a marker-free, acquirable lock over a
-    journal-free root does. The full-installer helper also takes this same byte
-    lock for the whole Setup run, so a transaction cannot start between this
-    check and the install.
+    Elapsed time is never used for this. A durable automatic-Setup marker/claim,
+    a journal that still needs recovery, an unavailable lock, or an actual lock
+    holder all mean "not settled"; only a record-free, acquirable lock over a
+    journal that is absent or terminal ``rolled_back`` does. The full-installer
+    helper later revalidates and archives exactly that terminal journal under the
+    same byte lock it takes before Setup.
     """
 
     from . import update_activate

@@ -575,3 +575,49 @@ def test_envelope_is_self_describing(built) -> None:
     # No field may imply the artifact is authorized on its own.
     for forbidden in ("installable", "runtime_authorized", "prototype", "trusted"):
         assert forbidden not in envelope
+
+
+def test_setup_interlock_capability_is_optional(built) -> None:
+    """Absence keeps every legacy envelope valid; 1 is emitted only on request."""
+
+    base = built["base_manifest"]
+    target = built["target_manifest"]
+    plan = built["plan"]
+    without = um.payload_envelope(
+        base,
+        target,
+        plan,
+        base_version="0.9.7",
+        target_version="0.9.8",
+        archive_bytes=1,
+    )
+    assert "setup_interlock_protocol" not in without
+
+    with_capability = um.payload_envelope(
+        base,
+        target,
+        plan,
+        base_version="0.9.7",
+        target_version="0.9.8",
+        archive_bytes=1,
+        setup_interlock_protocol=um.SETUP_INTERLOCK_PROTOCOL,
+    )
+    assert with_capability["setup_interlock_protocol"] == 1
+    # Canonical bytes are deterministic and include the field only when set.
+    assert b"setup_interlock_protocol" not in um.canonical_manifest_bytes(without)
+    assert b'"setup_interlock_protocol":1' in um.canonical_manifest_bytes(
+        with_capability
+    )
+
+
+@pytest.mark.parametrize("value", [True, False, "1", 0, 2, 1.0, [], {}])
+def test_setup_interlock_capability_rejects_malformed_values(value) -> None:
+    """A capability is a protocol number, never a truthy/string/version guess."""
+
+    with pytest.raises(um.ManifestError, match="setup_interlock_protocol"):
+        um.validate_setup_interlock_protocol(value)
+
+
+def test_setup_interlock_capability_accepts_absence_and_the_known_protocol() -> None:
+    assert um.validate_setup_interlock_protocol(None) is None
+    assert um.validate_setup_interlock_protocol(1) == 1

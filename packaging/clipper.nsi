@@ -24,6 +24,69 @@ ${StrRep}
   !define VI_VERSION "0.3.0.0"
 !endif
 
+; Automatic-Setup transaction interlock (compile-time opt-in).
+;
+; A compliant signed Setup takes the same advisory byte-0 kernel lock as
+; update_activate.transaction_lock: <transaction_root>\transaction.lock, one
+; byte at offset 0, exclusive, non-blocking. The OS owns the lock, so a crashed
+; Setup releases it; there is no TTL and no process liveness heuristic.
+;
+; The lock alone is not the handshake. The automatic helper validates identity
+; under the lock, writes a durable claim, releases the lock, and then starts
+; Setup with /CLIPPERCLAIM=<id>. Setup re-takes the lock, asserts the claim
+; against its own target version and install root, and only then writes
+; anything. Claim file, one value per line, written under the lock and flushed:
+;
+;   clipper-setup-claim/1
+;   <claim_id, 32 characters>
+;   <base_version>
+;   <target_version>
+;   <installer_sha256, 64 lowercase hex characters>
+;   <envelope_sha256, 64 lowercase hex characters>
+;   <install_root, exactly the installed install folder>
+;   <transaction_root, exactly the state folder locked here>
+;
+; Two encodings are accepted, detected from the first two bytes (a UTF-16LE
+; "c" is 0x63 0x00):
+;
+; * UTF-16LE without a BOM: preferred, and the only form that can carry a
+;   non-ASCII install or state path exactly. FileReadUTF16LE compares wide
+;   strings, so the path round-trips.
+; * ASCII: the legacy/compat helper form. It is only safe when every value is
+;   printable ASCII; the helper must refuse to use it for any non-ASCII path,
+;   because the ANSI conversion is code-page dependent. Setup still compares
+;   the converted value with its own Unicode $INSTDIR, so a mismatch refuses.
+;
+; A BOM, UTF-8, UTF-16BE or any other encoding does not match the magic line
+; and is refused (exit 7) rather than guessed at; the user can always run
+; Setup manually from Downloads.
+;
+; A malformed, missing or mismatched claim refuses the run; it never falls
+; back to the unattended manual route. A manual Setup may repair an orphaned
+; record only after a verified complete install, by moving the records into
+; <transaction_root>\quarantine (never deleting them) and only while it holds
+; the lock.
+;
+; Build tooling enables this define only with -SetupInterlock, for a release
+; whose automatic helper takes the lock, writes the claim and releases the lock
+; before starting Setup. A helper that still holds transaction.lock across
+; Start-Process would make every automatic run refuse before any write, so the
+; define must not be enabled for such a build.
+;
+; Exit split: 6 lock unavailable (pre-write), 7 claim/precondition refused
+; (pre-write), 8 install complete but the durable record could not be
+; quarantined (late; the app must stay paused).
+!ifdef CLIPPER_SETUP_INTERLOCK
+  !ifndef TRANSACTION_ROOT
+    !error "CLIPPER_SETUP_INTERLOCK requires TRANSACTION_ROOT (runtime state root)."
+  !endif
+  !define TX_LOCK_NAME "transaction.lock"
+  !define TX_MARKER_NAME "setup-interlock.json"
+  !define TX_CLAIM_NAME "setup-claim.txt"
+  !define TX_JOURNAL_NAME "activation.json"
+  !define TX_QUARANTINE_DIR "quarantine"
+!endif
+
 Name "${APPNAME} ${VERSION}"
 OutFile "release\ClipperSetup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\Clipper"
@@ -45,6 +108,15 @@ VIAddVersionKey "FileDescription" "Clipper native gameplay highlight trimmer"
 VIAddVersionKey "FileVersion" "${VERSION}"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT licensed"
+; Compile-time evidence for release tooling. This key exists only when the
+; interlock code below is compiled in, and it lives in the installer's PE
+; version resource, so it is covered by the installer's signed SHA-256.
+; prepare_compact_release.py refuses to advertise setup_interlock_protocol
+; unless this exact marker is present in the exact signed installer. Rename it
+; only together with update_manifest.SETUP_INTERLOCK_MARKER.
+!ifdef CLIPPER_SETUP_INTERLOCK
+  VIAddVersionKey "ClipperSetupInterlockProtocol1" "1"
+!endif
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "icon.ico"
@@ -79,6 +151,18 @@ Var CloseResult
 Var InstallTargetState
 Var StableDir
 Var LauncherTargetState
+!ifdef CLIPPER_SETUP_INTERLOCK
+  Var TxLockRoot
+  Var TxLockHandle
+  Var TxLockOverlapped
+  Var TxLockState
+  Var TxClaimMode
+  Var TxClaimId
+  Var TxClaimEncoding
+  Var TxResidue
+  Var TxInterlockState
+  Var TxRunId
+!endif
 
 !ifdef STABLE_LAUNCHER_DIR_SRC
   !ifndef STABLE_LAUNCHER_SUBDIR
@@ -438,6 +522,360 @@ clt_done:
 FunctionEnd
 !endif
 
+!ifdef CLIPPER_SETUP_INTERLOCK
+; Sets $R3 to "1" when the path exists (file, directory or link), else "0".
+; GetFileAttributesW does not follow a reparse point, and a missing path
+; returns -1, so this handles a directory planted at a record name.
+!macro TestPathExists PATH PREFIX
+  StrCpy $R3 "0"
+  System::Call 'kernel32::GetFileAttributesW(w "${PATH}")i.R0'
+  IntCmp $R0 -1 ${PREFIX}_done
+  StrCpy $R3 "1"
+${PREFIX}_done:
+!macroend
+
+; Reads one claim line in the detected encoding. The helper may write UTF-16LE
+; (preferred, supports every path) or ASCII (legacy, printable-ASCII paths
+; only); Setup never guesses per line. PREFIX must be unique per invocation
+; because these labels are global to the compiled script.
+!macro ClaimLine HANDLE OUT PREFIX
+  StrCmp $TxClaimEncoding "utf16" 0 ${PREFIX}_ansi
+  FileReadUTF16LE ${HANDLE} ${OUT}
+  Goto ${PREFIX}_done
+${PREFIX}_ansi:
+  FileRead ${HANDLE} ${OUT}
+${PREFIX}_done:
+!macroend
+
+; Sets $0 to "1" when $TxLockRoot is an absolute local drive path. A relative
+; path or a UNC share is refused: Setup only ever locks a per-user state folder.
+Function ValidateTransactionRoot
+  StrCpy $0 "0"
+  StrLen $1 $TxLockRoot
+  IntCmp $1 3 vtxr_done
+  StrCpy $2 $TxLockRoot 1 1
+  StrCmp $2 ":" 0 vtxr_done
+  StrCpy $2 $TxLockRoot 1 2
+  StrCmp $2 "\" 0 vtxr_done
+  StrCpy $2 $TxLockRoot 2 0
+  StrCmp $2 "\\" vtxr_done
+  StrCpy $0 "1"
+vtxr_done:
+FunctionEnd
+
+; Takes the shared byte-0 lock. Mirrors update_activate.transaction_lock: the
+; lock file is opened read/write with read/write sharing, grown to one byte
+; when empty (msvcrt.locking locks an existing byte), and byte 0 is locked
+; exclusively via LockFileEx + LOCKFILE_FAIL_IMMEDIATELY. LockFile itself can
+; wait for the lock, so it is deliberately not used.
+;
+; $TxLockState: ok | busy | error. The memory block is a zeroed OVERLAPPED
+; (offsets 0) that is reused for UnlockFileEx. The second use as WriteFile's
+; byte-count pointer is safe: the kernel reads the source byte before writing
+; the count, and the byte's value is irrelevant.
+Function AcquireTransactionLock
+  StrCpy $TxLockState "error"
+  StrCmp $TxLockHandle "" txacq_fresh
+  StrCpy $TxLockState "ok"
+  Return
+txacq_fresh:
+  CreateDirectory "$TxLockRoot"
+  ; Zeroed 32-byte block (LocalAlloc LPTR): OVERLAPPED with offset 0, also used
+  ; as the 1-byte source and as WriteFile's byte-count pointer.
+  System::Call 'kernel32::LocalAlloc(i 0x40, i 32) p .R1'
+  IntCmp $R1 0 txacq_nomem
+  StrCpy $TxLockOverlapped $R1
+  System::Call 'kernel32::CreateFileW(w "$TxLockRoot\${TX_LOCK_NAME}", i 0xC0000000, i 0x3, p 0, i 4, i 0x80, p 0) p .R2'
+  ; GetFileType is the validity probe: FILE_TYPE_DISK (1) only for a usable
+  ; disk-file handle, so no signed comparison against INVALID_HANDLE_VALUE.
+  System::Call 'kernel32::GetFileType(p R2) i .R3'
+  IntCmp $R3 1 0 txacq_close txacq_close
+  ; A zero-length lock file gets its byte before locking, like the Python owner.
+  System::Call 'kernel32::SetFilePointer(p R2, i 0, p 0, i 2) i .R3'
+  IntCmp $R3 -1 txacq_close
+  IntCmp $R3 0 txacq_write txacq_lock txacq_lock
+txacq_write:
+  System::Call 'kernel32::WriteFile(p R2, p R1, i 1, p R1, p 0) i .R3'
+  IntCmp $R3 0 txacq_close
+  System::Call 'kernel32::FlushFileBuffers(p R2) i .R3'
+txacq_lock:
+  System::Call 'kernel32::SetFilePointer(p R2, i 0, p 0, i 0) i .R3'
+  System::Call 'kernel32::LockFileEx(p R2, i 0x3, i 0, i 1, i 0, p R1) i .R3'
+  IntCmp $R3 0 txacq_busy txacq_ok txacq_ok
+txacq_ok:
+  StrCpy $TxLockHandle $R2
+  StrCpy $TxLockState "ok"
+  Return
+txacq_busy:
+  StrCpy $TxLockState "busy"
+txacq_close:
+  System::Call 'kernel32::CloseHandle(p R2) i .R3'
+txacq_nomem:
+  StrCmp $TxLockOverlapped "" +2
+    System::Call 'kernel32::LocalFree(p $TxLockOverlapped) i .R3'
+  StrCpy $TxLockOverlapped ""
+FunctionEnd
+
+; Releases the byte lock (if held) and the OVERLAPPED block. A no-op when no
+; lock was taken; the OS also drops the lock if Setup dies.
+Function ReleaseTransactionLock
+  StrCmp $TxLockHandle "" txrel_done
+  StrCmp $TxLockOverlapped "" txrel_close
+  System::Call 'kernel32::UnlockFileEx(p $TxLockHandle, i 0, i 1, i 0, p $TxLockOverlapped) i .R3'
+txrel_close:
+  System::Call 'kernel32::CloseHandle(p $TxLockHandle) i .R3'
+  StrCpy $TxLockHandle ""
+  StrCmp $TxLockOverlapped "" +2
+    System::Call 'kernel32::LocalFree(p $TxLockOverlapped) i .R3'
+  StrCpy $TxLockOverlapped ""
+txrel_done:
+FunctionEnd
+
+; Resolves and validates the state root, then takes the lock only when that
+; folder already exists. A first install has no compact state to serialize
+; with, so nothing is created for it. A claim can only have been written into
+; an existing folder, so a missing root in claim mode is an error (exit 6).
+Function PrepareTransactionInterlock
+  StrCpy $TxLockState "none"
+  StrCpy $TxInterlockState "ok"
+  StrCpy $TxResidue "0"
+  System::Call 'kernel32::GetCurrentProcessId() i .R0'
+  StrCpy $TxRunId $R0
+  StrCpy $TxLockRoot "${TRANSACTION_ROOT}"
+  ; Strip one trailing separator so every composed path has one separator.
+  StrCpy $1 $TxLockRoot 1 -1
+  StrCmp $1 "\" 0 txprep_normalized
+  StrLen $2 $TxLockRoot
+  IntCmp $2 3 txprep_normalized
+  StrCpy $TxLockRoot $TxLockRoot -1
+txprep_normalized:
+  Call ValidateTransactionRoot
+  StrCmp $0 "1" txprep_valid
+  StrCpy $TxLockState "error"
+  Return
+txprep_valid:
+  !insertmacro TestPathExists "$TxLockRoot" txpreproot
+  StrCmp $R3 "1" txprep_exists txprep_absent
+txprep_exists:
+  !insertmacro TestReparsePoint "$TxLockRoot" txpreprootlink
+  StrCmp $R3 "1" txprep_badroot
+  Call AcquireTransactionLock
+  Return
+txprep_badroot:
+  StrCpy $TxLockState "error"
+  Return
+txprep_absent:
+  StrCmp $TxClaimMode "1" 0 txprep_done
+  StrCpy $TxLockState "error"
+txprep_done:
+FunctionEnd
+
+; Detects the claim encoding from the first two bytes. UTF-16LE starts with
+; "c\0" (0x63 0x00); everything else is treated as ASCII and will fail the
+; magic-line check unless it really is. Refusing an unknown encoding here is
+; deliberately stricter than trying several decoders.
+Function DetectTransactionClaimEncoding
+  StrCpy $TxClaimEncoding "ansi"
+  ClearErrors
+  FileOpen $0 "$TxLockRoot\${TX_CLAIM_NAME}" r
+  IfErrors txenc_done
+  FileReadByte $0 $1
+  FileReadByte $0 $2
+  FileClose $0
+  StrCmp $1 99 0 txenc_done
+  StrCmp $2 0 0 txenc_done
+  StrCpy $TxClaimEncoding "utf16"
+txenc_done:
+FunctionEnd
+
+; Asserts the helper's durable handshake while the lock is held and before any
+; mutation. Every field must agree with this installer and this install; a
+; missing, malformed or mismatched claim is refused (exit 7), never downgraded
+; to the manual route. On the manual route, any interlock record marks the
+; install as repair-on-success only: nothing is removed until a verified
+; complete install.
+Function AssertTransactionClaim
+  StrCpy $TxInterlockState "ok"
+  StrCmp $TxClaimMode "1" txclaim_mode
+  !insertmacro TestPathExists "$TxLockRoot\${TX_MARKER_NAME}" txclaim_manual_marker
+  StrCmp $R3 "1" 0 txclaim_manual_claim
+  StrCpy $TxResidue "1"
+txclaim_manual_claim:
+  !insertmacro TestPathExists "$TxLockRoot\${TX_CLAIM_NAME}" txclaim_manual_done
+  StrCmp $R3 "1" 0 txclaim_manual_done
+  StrCpy $TxResidue "1"
+txclaim_manual_done:
+  Goto txclaim_done
+txclaim_mode:
+  StrCmp $TxLockState "ok" 0 txclaim_refused
+  StrCmp $OldInstallDir "" txclaim_refused
+  StrCmp $OldInstallDir "$INSTDIR" 0 txclaim_refused
+  StrCmp $TxClaimId "" txclaim_refused
+  ; Compare the installed folder without a trailing separator. StrCmp is
+  ; case-insensitive; the helper must write the path Setup recorded.
+  StrCpy $3 "$INSTDIR"
+  StrCpy $2 $3 1 -1
+  StrCmp $2 "\" 0 txclaim_root_norm
+  StrLen $2 $3
+  IntCmp $2 3 txclaim_root_norm
+  StrCpy $3 $3 -1
+txclaim_root_norm:
+  !insertmacro TestPathExists "$TxLockRoot\${TX_MARKER_NAME}" txclaim_marker
+  StrCmp $R3 "1" 0 txclaim_refused
+  !insertmacro TestPathExists "$TxLockRoot\${TX_CLAIM_NAME}" txclaim_claim
+  StrCmp $R3 "1" 0 txclaim_refused
+  !insertmacro TestReparsePoint "$TxLockRoot\${TX_CLAIM_NAME}" txclaim_link
+  StrCmp $R3 "1" txclaim_refused
+  Call DetectTransactionClaimEncoding
+  ClearErrors
+  FileOpen $0 "$TxLockRoot\${TX_CLAIM_NAME}" r
+  IfErrors txclaim_refused
+  !insertmacro ClaimLine $0 $1 txclaim_magic
+  StrCmp $1 "clipper-setup-claim/1" 0 txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_id
+  StrCmp $1 "$TxClaimId" 0 txclaim_close_refused
+  StrLen $2 $1
+  IntCmp $2 32 0 txclaim_close_refused txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_base
+  StrCmp $1 "" txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_target
+  StrCmp $1 "${VERSION}" 0 txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_installer
+  StrLen $2 $1
+  IntCmp $2 64 0 txclaim_close_refused txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_envelope
+  StrLen $2 $1
+  IntCmp $2 64 0 txclaim_close_refused txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_root
+  StrCmp $1 "$3" 0 txclaim_close_refused
+  !insertmacro ClaimLine $0 $1 txclaim_txroot
+  StrCmp $1 "$TxLockRoot" 0 txclaim_close_refused
+  FileClose $0
+  StrCpy $TxResidue "1"
+  Goto txclaim_done
+txclaim_close_refused:
+  FileClose $0
+txclaim_refused:
+  StrCpy $TxInterlockState "refused"
+txclaim_done:
+FunctionEnd
+
+; Proven complete install: the payload markers are present, the uninstaller was
+; written, the launcher (when provisioned) is complete, and the recorded
+; version is this one. This is presence-level proof of this Setup run, on top
+; of the helper's digest check of the installer bytes; it is never used to
+; excuse a write.
+Function VerifyInstallComplete
+  StrCpy $0 "0"
+  IfFileExists "$INSTDIR\Clipper.exe" 0 txver_done
+  IfFileExists "$INSTDIR\Uninstall.exe" 0 txver_done
+  IfFileExists "$INSTDIR\BUILD_INFO.txt" 0 txver_done
+  IfFileExists "$INSTDIR\_internal\clipper\__init__.py" 0 txver_done
+  ReadRegStr $1 HKCU "Software\Clipper" "Version"
+  StrCmp $1 "${VERSION}" 0 txver_done
+!ifdef STABLE_LAUNCHER_DIR_SRC
+  IfFileExists "$StableDir\ClipperLauncher.exe" 0 txver_done
+  IfFileExists "$StableDir\launcher.json" 0 txver_done
+  IfFileExists "$StableDir\ClipperLauncher.build.json" 0 txver_done
+!endif
+  StrCpy $0 "1"
+txver_done:
+FunctionEnd
+
+; $R1 = source record, $R2 = preferred quarantine destination. $0 = 0 moved
+; or absent, 1 refused. A directory, link or failed rename at the record path
+; is left in place so the app stays paused instead of losing the evidence. A
+; free destination name is chosen first so an older quarantined record with a
+; recycled pid can never be overwritten.
+Function QuarantineStateFile
+  StrCpy $0 "0"
+  !insertmacro TestPathExists "$R1" txqsf_probe
+  StrCmp $R3 "1" txqsf_exists
+  Return
+txqsf_exists:
+  !insertmacro TestIsDirectory "$R1" txqsfdir
+  StrCmp $R3 "1" txqsf_fail
+  !insertmacro TestReparsePoint "$R1" txqsflink
+  StrCmp $R3 "1" txqsf_fail
+  StrCpy $3 "$R2"
+  StrCpy $2 "0"
+txqsf_pick:
+  !insertmacro TestPathExists "$3" txqsf_pick_done
+  StrCmp $R3 "1" 0 txqsf_move
+  IntOp $2 $2 + 1
+  IntCmp $2 20 txqsf_fail
+  StrCpy $3 "$R2.$2"
+  Goto txqsf_pick
+txqsf_move:
+  Rename "$R1" "$3"
+  !insertmacro TestPathExists "$R1" txqsf_after
+  StrCmp $R3 "1" txqsf_fail
+  Return
+txqsf_fail:
+  StrCpy $0 "1"
+FunctionEnd
+
+; Moves the name-stable records out of the blocking path without deleting them
+; and without following a link. Only Clipper's own state folder is touched; the
+; install tree and every other file are left alone. Order: journal and claim
+; first, marker last, so a partial cleanup can never look safe.
+Function QuarantineTransactionResidue
+  StrCpy $0 "0"
+  StrCpy $1 "$TxLockRoot\${TX_QUARANTINE_DIR}"
+  !insertmacro TestPathExists "$1" txq_probe_dir
+  StrCmp $R3 "1" txq_have_dir
+  CreateDirectory "$1"
+  !insertmacro TestPathExists "$1" txq_probe_created
+  StrCmp $R3 "1" txq_have_dir
+  StrCpy $0 "1"
+  Return
+txq_have_dir:
+  !insertmacro TestReparsePoint "$1" txq_link
+  StrCmp $R3 "1" txq_fail
+  StrCpy $R1 "$TxLockRoot\${TX_JOURNAL_NAME}"
+  StrCpy $R2 "$1\activation.$TxRunId.json"
+  Call QuarantineStateFile
+  StrCmp $0 "0" 0 txq_fail
+  StrCpy $R1 "$TxLockRoot\${TX_CLAIM_NAME}"
+  StrCpy $R2 "$1\setup-claim.$TxRunId.txt"
+  Call QuarantineStateFile
+  StrCmp $0 "0" 0 txq_fail
+  StrCpy $R1 "$TxLockRoot\${TX_MARKER_NAME}"
+  StrCpy $R2 "$1\setup-interlock.$TxRunId.json"
+  Call QuarantineStateFile
+  StrCmp $0 "0" 0 txq_fail
+  Return
+txq_fail:
+  StrCpy $0 "1"
+FunctionEnd
+
+; Runs only on the success path, while the lock is still held. A claim run
+; cannot have a journal (the helper proved it absent under the same lock), so
+; one appearing later is treated as residue, not repaired. A manual run may
+; quarantine a stale journal, claim and marker after the install is verified
+; complete. Any doubt leaves every record in place (exit 8).
+Function CompleteTransactionInterlock
+  StrCmp $TxLockState "ok" 0 txfin_done
+  StrCmp $TxResidue "1" 0 txfin_done
+  Call VerifyInstallComplete
+  StrCmp $0 "1" 0 txfin_residue
+  !insertmacro TestPathExists "$TxLockRoot\${TX_JOURNAL_NAME}" txfin_journal
+  StrCmp $R3 "1" 0 txfin_quarantine
+  StrCmp $TxClaimMode "1" txfin_residue
+txfin_quarantine:
+  Call QuarantineTransactionResidue
+  StrCmp $0 "0" 0 txfin_residue
+  ; The block must really be gone; a record that survived (for example a
+  ; directory at the marker name) keeps the app paused.
+  !insertmacro TestPathExists "$TxLockRoot\${TX_MARKER_NAME}" txfin_marker
+  StrCmp $R3 "1" txfin_residue
+  Goto txfin_done
+txfin_residue:
+  StrCpy $TxInterlockState "residue"
+txfin_done:
+FunctionEnd
+!endif
+
 Function .onInit
   ; The app's Restart and install is an attended handoff: it passes
   ; /CLIPPERPROGRESS so Setup draws its own progress window (MUI's only page is
@@ -452,6 +890,21 @@ Function .onInit
   ; before the app can reopen.
   SetAutoClose true
 oninit_progress_done:
+!ifdef CLIPPER_SETUP_INTERLOCK
+  ; The automatic helper passes the id of the claim it wrote under the lock.
+  ; Any other value/scheme stays on the manual route; a present but malformed
+  ; switch is still claim mode, so it is refused rather than silently
+  ; downgraded.
+  StrCpy $TxClaimMode "0"
+  StrCpy $TxClaimId ""
+  ${GetOptions} $R0 "/CLIPPERCLAIM" $R1
+  IfErrors oninit_claim_done
+  StrCpy $TxClaimMode "1"
+  StrCpy $R2 $R1 1
+  StrCmp $R2 "=" 0 oninit_claim_done
+  StrCpy $TxClaimId $R1 32 1
+oninit_claim_done:
+!endif
   ; Prefer the Add/Remove Programs location when it is real: the primary key
   ; can be left stale by a later /D install, so a confirmed uninstall location
   ; wins. Falls back to the primary key, then App Paths.
@@ -531,7 +984,20 @@ FunctionEnd
 
 Section "Clipper" SecMain
   SetShellVarContext current
+!ifdef CLIPPER_SETUP_INTERLOCK
+  ; Take the shared transaction lock before reading or writing any install
+  ; state, so an in-flight compact activation cannot be observed half-applied.
+  Call PrepareTransactionInterlock
+  StrCmp $TxLockState "busy" interlock_lock_failed
+  StrCmp $TxLockState "error" interlock_lock_failed
+!endif
   Call ResolveOldInstall
+!ifdef CLIPPER_SETUP_INTERLOCK
+  ; The claim is asserted while the lock is held and before the target checks,
+  ; the close helper and every payload/registry write.
+  Call AssertTransactionClaim
+  StrCmp $TxInterlockState "refused" interlock_claim_refused
+!endif
   ; Refuse an existing non-empty folder that Clipper cannot prove it owns. This
   ; is checked before the close helper and before any write, so pointing Setup
   ; at an unrelated folder (for example with /D) changes nothing there. The
@@ -549,11 +1015,17 @@ Section "Clipper" SecMain
   ; Abort before touching files or registry entries: an upgrade over a running
   ; app can corrupt the payload or leave locked files behind.
   DetailPrint "Setup stopped before changing any files or registry entries."
+!ifdef CLIPPER_SETUP_INTERLOCK
+  Call ReleaseTransactionLock
+!endif
   SetErrorLevel 2
   IfSilent +2
   MessageBox MB_OK|MB_ICONSTOP "Clipper is still running and could not be closed automatically. Close Clipper, then run Setup again. No files were changed." /SD IDOK
   Abort
 target_refused:
+!ifdef CLIPPER_SETUP_INTERLOCK
+  Call ReleaseTransactionLock
+!endif
   DetailPrint "Setup stopped: $INSTDIR is not a confirmed Clipper installation and is not empty."
   SetErrorLevel 3
   IfSilent +2
@@ -561,6 +1033,9 @@ target_refused:
   Abort
 !ifdef STABLE_LAUNCHER_DIR_SRC
 launcher_target_refused:
+!ifdef CLIPPER_SETUP_INTERLOCK
+  Call ReleaseTransactionLock
+!endif
   DetailPrint "Setup stopped: $StableDir is not a safe launcher target."
   SetErrorLevel 4
   IfSilent +2
@@ -621,6 +1096,11 @@ launcher_write:
   SetOutPath "$INSTDIR"
   Goto launcher_config
 launcher_link_refused:
+!ifdef CLIPPER_SETUP_INTERLOCK
+  ; The payload step already ran; this is a late refusal, never exit 4/6/7.
+  ; Keep the claim and marker in place so the app stays paused.
+  Call ReleaseTransactionLock
+!endif
   DetailPrint "Setup stopped: the launcher folder became a link during install."
   ; Distinct from the pre-write refusal: the main payload step already ran, so
   ; this must never be reported as exit 4 (which the app treats as untouched).
@@ -673,6 +1153,44 @@ launcher_config:
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Clipper" "NoRepair" 1
+!ifdef CLIPPER_SETUP_INTERLOCK
+  ; Last step while the lock is still held. Because only Setup could write
+  ; between the claim check and here, a verified complete install is what makes
+  ; clearing the durable record safe; a refusal or partial install never
+  ; reaches this point. Release happens on every path.
+  Call CompleteTransactionInterlock
+  StrCmp $TxInterlockState "residue" interlock_residue
+  Call ReleaseTransactionLock
+  Goto interlock_done
+interlock_residue:
+  ; The install completed but the blocking record could not be quarantined.
+  ; Never report success and never let the helper relaunch into a paused app.
+  Call ReleaseTransactionLock
+  DetailPrint "Setup installed Clipper but could not clear the update interlock record."
+  SetErrorLevel 8
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "Clipper was installed, but its update record could not be cleared, so Clipper will stay paused until this is resolved. Contact support." /SD IDOK
+  Abort
+interlock_lock_failed:
+  ; No lock, no mutation. The state folder was held by a live owner, could not
+  ; be opened, or this build's root is unusable.
+  Call ReleaseTransactionLock
+  DetailPrint "Setup stopped: the Clipper update lock is held or unusable."
+  SetErrorLevel 6
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "Another Clipper update or launch is in progress, or its update folder is unavailable. Nothing was changed. Close Clipper, then run Setup again." /SD IDOK
+  Abort
+interlock_claim_refused:
+  ; A claim-mode caller must prove the hand-off; a missing or mismatched
+  ; claim never becomes a manual install. Nothing was written.
+  Call ReleaseTransactionLock
+  DetailPrint "Setup stopped: the automatic update hand-off could not be verified."
+  SetErrorLevel 7
+  IfSilent +2
+  MessageBox MB_OK|MB_ICONSTOP "Setup could not verify the automatic update hand-off, so nothing was changed. Run Setup again from your Downloads folder, or contact support if it repeats." /SD IDOK
+  Abort
+interlock_done:
+!endif
 SectionEnd
 
 ; Uninstaller-side counterpart of ResolveOldInstall. $INSTDIR in the

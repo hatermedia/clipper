@@ -1,8 +1,8 @@
-"""Durable automatic-Setup marker tests.
+"""Durable automatic-Setup marker/claim tests.
 
-The marker is deliberately plain: presence blocks compact writes, recovery and
-the normal shortcut even when the file is empty or malformed. These tests use
-only temporary state roots; no installer, activation or UI is executed.
+The records are deliberately plain: presence of either blocks compact writes,
+recovery and the normal shortcut even when the file is empty or malformed. These
+tests use only temporary state roots; no installer, activation or UI is executed.
 """
 
 from __future__ import annotations
@@ -43,6 +43,17 @@ def test_transaction_lock_blocks_a_directory_at_the_marker_path(
             raise AssertionError("a directory at the marker path must block")
 
 
+def test_transaction_lock_blocks_a_claim_without_the_marker(tmp_path: Path) -> None:
+    state = tmp_path / "state"
+    state.mkdir()
+    update_activate.setup_claim_path(state).write_text(
+        "clipper-setup-claim/1\n", encoding="utf-16-le"
+    )
+    with pytest.raises(update_activate.SetupInterlockBlocked):
+        with update_activate.transaction_lock(state):
+            raise AssertionError("a claim without the marker must block")
+
+
 def test_setup_interlock_present_is_presence_only(tmp_path: Path) -> None:
     state = tmp_path / "state"
     assert not update_activate.setup_interlock_present(state)
@@ -50,6 +61,14 @@ def test_setup_interlock_present_is_presence_only(tmp_path: Path) -> None:
     _marker(state).write_text("", encoding="utf-8")
     assert update_activate.setup_interlock_present(state)
     _marker(state).unlink()
+    assert not update_activate.setup_interlock_present(state)
+
+    # Either record is authoritative. A half-cleaned hand-off must keep the app
+    # paused rather than admitting compact writes beside a live claim.
+    claim = update_activate.setup_claim_path(state)
+    claim.write_text("clipper-setup-claim/1\n", encoding="utf-16-le")
+    assert update_activate.setup_interlock_present(state)
+    claim.unlink()
     assert not update_activate.setup_interlock_present(state)
 
 
