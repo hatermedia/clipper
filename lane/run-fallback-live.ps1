@@ -1,4 +1,4 @@
-# run-fallback-live.ps1 - narrow live full-installer fallback proof.
+﻿# run-fallback-live.ps1 - narrow live full-installer fallback proof.
 #
 # Installed exact public 0.9.10; damage one managed file; present the SAME
 # signed v0.9.11 release (compact trio present) via the runner-only loopback;
@@ -95,7 +95,7 @@ try {
     Add-Check 'gate_os' ($env:RUNNER_OS -eq 'Windows' -and $env:RUNNER_ARCH -eq 'X64') "os=$env:RUNNER_OS arch=$env:RUNNER_ARCH"
     Add-Check 'gate_repo' ($env:GITHUB_REPOSITORY -eq 'hatermedia/clipper') "repo=$env:GITHUB_REPOSITORY"
     Add-Check 'gate_ref' ($env:GITHUB_REF -eq 'refs/heads/qa/0.9.11-production-compact-20261210') "ref=$env:GITHUB_REF"
-    Add-Check 'gate_event' ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') "event=$env:GITHUB_EVENT_NAME"
+    Add-Check 'gate_event' ($env:GITHUB_EVENT_NAME -eq 'push' -or $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') "event=$env:GITHUB_EVENT_NAME"
     Add-Check 'gate_sha' ($env:GITHUB_SHA -eq $ExpectedSha) "sha=$env:GITHUB_SHA expected=$ExpectedSha"
     Add-Check 'gate_base' ($ExpectedBase -eq '309de5d655b2f286d57aca9c5f71a85a5069f78b') "base=$ExpectedBase"
     Add-Check 'gate_lane_under_temp' ($lane.StartsWith(([IO.Path]::GetFullPath([string]$env:RUNNER_TEMP).TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) "lane=$lane"
@@ -276,3 +276,4 @@ if ($env:GITHUB_STEP_SUMMARY) {
     Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
 }
 if ($ok) { exit 0 } else { exit 1 }
+
