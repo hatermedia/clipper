@@ -40,6 +40,23 @@ function Find-Python {
     }
     return $null
 }
+function Invoke-ChildBounded {
+    param([string]$File, [string]$ArgStr, [int]$TimeoutSec = 20)
+    $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $o = Join-Path $StateDir ('child-' + $tag + '.out.txt')
+    $e = Join-Path $StateDir ('child-' + $tag + '.err.txt')
+    $p = Start-Process -FilePath $File -ArgumentList $ArgStr -PassThru -NoNewWindow -RedirectStandardOutput $o -RedirectStandardError $e
+    $exited = $p.WaitForExit($TimeoutSec * 1000)
+    if (-not $exited) {
+        try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { try { $p.Kill() } catch { } }
+        $exited = $p.WaitForExit(5000)
+    }
+    $stdout = ''
+    if (Test-Path -LiteralPath $o) { $stdout = Get-Content -LiteralPath $o -Raw }
+    $stderr = ''
+    if (Test-Path -LiteralPath $e) { $stderr = Get-Content -LiteralPath $e -Raw }
+    return [pscustomobject]@{ exit = $(if ($exited) { $p.ExitCode } else { $null }); timed_out = (-not $exited); stdout = $stdout; stderr = $stderr }
+}
 
 $python = Find-Python
 if (-not $python) { throw 'python not found for the loopback fixture' }
@@ -71,16 +88,14 @@ $certText = $cert.ExportCertificatePem() + "`n"
 [IO.File]::WriteAllText($caPem, $certText, (New-Object System.Text.UTF8Encoding($false)))
 [IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 
-Step 'cert-trust'
-$rootStore = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', 'CurrentUser')
-$rootStore.Open('ReadWrite')
-try { $rootStore.Add($cert) } finally { $rootStore.Close() }
+Step 'cert-ready'
 
 $initial = [ordered]@{
     pid = 0
     port = $Port
     ca_thumbprint = $cert.Thumbprint
     leaf_thumbprint = $cert.Thumbprint
+    trust_mode = 'pending'
     hosts = $hosts
     hosts_backup = $hostsBackup
     cert_pem = $certPem
@@ -129,11 +144,33 @@ if (-not $ready) {
     throw ('loopback fixture did not become ready: ' + $err)
 }
 
-Step 'loopback-check'
-$curl = & curl.exe --noproxy "*" --silent --show-error --max-time 10 'https://api.github.com/repos/hatermedia/clipper/releases/tags/v0.9.11' 2>&1
-if ($LASTEXITCODE -ne 0) {
-    try { Stop-Process -Id $proc.Id -Force } catch { }
-    throw ('loopback HTTPS check failed: ' + (($curl | Out-String).Trim()))
+Step 'ssl-env-probe'
+$env:SSL_CERT_FILE = $caPem
+$env:REQUESTS_CA_BUNDLE = $caPem
+$probeUrl = 'https://api.github.com/repos/hatermedia/clipper/releases/tags/v0.9.11'
+$sslProbe = Join-Path $PSScriptRoot 'ssl_probe.py'
+$trustMode = 'none'
+$probe = Invoke-ChildBounded -File $python -ArgStr ('"{0}" "{1}"' -f $sslProbe, $probeUrl) -TimeoutSec 20
+if ($probe.exit -eq 0) {
+    $trustMode = 'per_process'
+    Step 'trust-per-process'
+} else {
+    Step 'store-add'
+    $pwsh = (Get-Command pwsh -ErrorAction SilentlyContinue).Source
+    if (-not $pwsh) { $pwsh = (Get-Process -Id $PID).Path }
+    $storeAdd = Join-Path $PSScriptRoot 'store_add.ps1'
+    $add = Invoke-ChildBounded -File $pwsh -ArgStr ('-NoProfile -NonInteractive -File "{0}" -CerPath "{1}"' -f $storeAdd, $cerPath) -TimeoutSec 20
+    if ($add.exit -ne 0) {
+        try { Stop-Process -Id $proc.Id -Force } catch { }
+        throw ('per-process SSL_CERT_FILE not honored and store add failed/timed out; probe=' + $probe.stdout + ' add=' + $add.stdout + ' ' + $add.stderr)
+    }
+    $probe2 = Invoke-ChildBounded -File $python -ArgStr ('"{0}" "{1}"' -f $sslProbe, $probeUrl) -TimeoutSec 20
+    if ($probe2.exit -ne 0) {
+        try { Stop-Process -Id $proc.Id -Force } catch { }
+        throw ('store add succeeded but stock _ssl probe still failed: ' + $probe2.stdout + ' ' + $probe2.stderr)
+    }
+    $trustMode = 'store'
+    Step 'trust-store'
 }
 
 Step 'state-final'
@@ -142,6 +179,7 @@ $state = [ordered]@{
     port = $Port
     ca_thumbprint = $cert.Thumbprint
     leaf_thumbprint = $cert.Thumbprint
+    trust_mode = $trustMode
     hosts = $hosts
     hosts_backup = $hostsBackup
     cert_pem = $certPem

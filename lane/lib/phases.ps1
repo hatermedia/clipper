@@ -281,7 +281,7 @@ function Start-LoopbackFixture {
         $env:SSL_CERT_FILE = [string]$state.ca_pem
         $env:REQUESTS_CA_BUNDLE = [string]$state.ca_pem
     }
-    Add-Result 'P4a-loopback' 'start' 'PASS' ('pid={0} port={1} ca={2} leaf={3}' -f $state.pid, $state.port, $state.ca_thumbprint, $state.leaf_thumbprint)
+    Add-Result 'P4a-loopback' 'start' 'PASS' ('pid={0} port={1} ca={2} leaf={3} trust={4}' -f $state.pid, $state.port, $state.ca_thumbprint, $state.leaf_thumbprint, $state.trust_mode)
     return $true
 }
 

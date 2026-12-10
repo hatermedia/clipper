@@ -13,7 +13,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: clipper-0.9.11-production-compact
+  group: clipper-0.9.11-production-compact-${{ github.sha }}
   cancel-in-progress: false
 
 env:
@@ -220,5 +220,6 @@ jobs:
           } else {
             Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value '### Clipper 0.9.11 production compact acceptance`n`nNo summary.json was produced.'
           }
+
 
 

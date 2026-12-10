@@ -23,6 +23,7 @@ if ($state.pid) {
 
 foreach ($thumb in @([string]$state.ca_thumbprint, [string]$state.leaf_thumbprint)) {
     if (-not $thumb) { continue }
+    if ([string]$state.trust_mode -eq 'per_process') { continue }
     foreach ($storeName in @('Root', 'My')) {
         try {
             $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, 'CurrentUser')
