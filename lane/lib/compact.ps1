@@ -160,6 +160,7 @@ function Phase-B1 {
         Add-Result 'B1-compact-apply' 'base' 'FAIL' ('expected 0.9.12 baseline, found ' + $before)
         return
     }
+    $accessBefore = Get-AccessSummary -Path $script:AccessB
     # The installer can still be finalizing its tree right after BUILD_INFO flips.
     $ready = Wait-ForCondition -TimeoutSeconds 120 -Probe {
         return (Test-Path -LiteralPath (Join-Path $script:Install '_internal\clipper\__init__.py'))
@@ -189,7 +190,7 @@ function Phase-B1 {
     Add-Result 'B1-compact-apply' 'consent' 'PASS' ('attempt=' + $attemptId)
 
     $cardStop = Join-Path $script:DetailDir 'b1-card.stop'
-    $card = Start-ToolProcess -Script (Join-Path $script:Tools 'card_probe.ps1') -Tag 'b1-card' -Arguments @(
+    $card = Start-ProbeProcess -Script (Join-Path $script:Tools 'card_probe.ps1') -Tag 'b1-card' -Arguments @(
         '-OutputDir', ('"{0}"' -f (Join-Path $script:DetailDir 'b1-card')),
         '-DurationSeconds', '900',
         '-StopFile', ('"{0}"' -f $cardStop)
@@ -201,7 +202,6 @@ function Phase-B1 {
         '-DurationSeconds', '1200',
         '-StopFile', ('"{0}"' -f $clipStop)
     )
-    $accessBefore = Get-AccessSummary -Path $script:AccessB
     $apply = Invoke-Launcher -Arguments @('apply', '--wait-pid', '0', '--relaunch', '--progress', '--attempt-id', $attemptId) -TimeoutSec 1800
     Stop-ToolProcess -Probe $card -StopFile $cardStop
     Stop-ToolProcess -Probe $clip -StopFile $clipStop
