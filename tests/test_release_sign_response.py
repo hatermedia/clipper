@@ -31,6 +31,7 @@ from clipper import signing  # noqa: E402
 SCRIPT = ROOT / ".github" / "release" / "read-sign-request.ps1"
 WORKFLOW = ROOT / ".github" / "workflows" / "release-sign-response.yml"
 POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
+PWSH = shutil.which("pwsh")
 
 pytestmark = pytest.mark.skipif(
     os.name != "nt" or not POWERSHELL,
@@ -791,9 +792,10 @@ def _run_environment(
     policies_path: Path,
     *,
     env: dict[str, str] | None = None,
+    powershell: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     args = [
-        str(POWERSHELL),
+        str(powershell or POWERSHELL),
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
@@ -1708,6 +1710,67 @@ def test_environment_stage_tolerates_the_structural_rule_and_zero_wait_timer(
     assert verification["protection_rule_types"] == ["branch_policy", "wait_timer"]
 
 
+@pytest.mark.skipif(
+    not PWSH, reason="PowerShell 7 ConvertFrom-Json Int64 wait_timer regression"
+)
+def test_environment_stage_accepts_pwsh_int64_zero_wait_timer(
+    full_fixture: Fixture, tmp_path: Path
+) -> None:
+    # Hosted PowerShell 7 deserializes JSON integer 0 as Int64. That is a real
+    # numeric integer zero and must satisfy the same branch-only policy.
+    environment = _environment_document()
+    environment["protection_rules"] = [
+        {"type": "branch_policy", "id": 7654321},
+        {"type": "wait_timer", "wait_timer": 0},
+    ]
+    environment_path = tmp_path / "environment.json"
+    policies_path = tmp_path / "policies.json"
+    _write_json(environment_path, environment)
+    _write_json(policies_path, _branch_policies_document())
+    out = tmp_path / "out"
+    result = _run_environment(
+        full_fixture, out, environment_path, policies_path, powershell=PWSH
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    verification = _read_json(out / "environment-protection.json")
+    assert verification["required_reviewers"] == 0
+    assert verification["prevent_self_review"] is False
+    assert verification["protection_rule_types"] == ["branch_policy", "wait_timer"]
+
+
+@pytest.mark.skipif(
+    not PWSH, reason="PowerShell 7 ConvertFrom-Json typed wait_timer regression"
+)
+@pytest.mark.parametrize(
+    "wait_timer",
+    [
+        pytest.param(True, id="bool"),
+        pytest.param("0", id="string"),
+        pytest.param(0.0, id="float"),
+        pytest.param(1, id="nonzero"),
+        pytest.param(None, id="null"),
+    ],
+)
+def test_environment_stage_refuses_non_integer_pwsh_wait_timers(
+    full_fixture: Fixture, tmp_path: Path, wait_timer: object
+) -> None:
+    environment = _environment_document()
+    environment["protection_rules"] = [
+        {"type": "branch_policy", "id": 7654321},
+        {"type": "wait_timer", "wait_timer": wait_timer},
+    ]
+    environment_path = tmp_path / "environment.json"
+    policies_path = tmp_path / "policies.json"
+    _write_json(environment_path, environment)
+    _write_json(policies_path, _branch_policies_document())
+    out = tmp_path / "out"
+    result = _run_environment(
+        full_fixture, out, environment_path, policies_path, powershell=PWSH
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert not (out / "environment-protection.json").exists()
+
+
 ENVIRONMENT_MUTATIONS = [
     (
         "required_reviewers_present",
@@ -1763,6 +1826,30 @@ ENVIRONMENT_MUTATIONS = [
         lambda env, pol: env.__setitem__(
             "protection_rules",
             [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer"}],
+        ),
+        None,
+    ),
+    (
+        "boolean_wait_timer",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer", "wait_timer": False}],
+        ),
+        None,
+    ),
+    (
+        "string_wait_timer",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer", "wait_timer": "0"}],
+        ),
+        None,
+    ),
+    (
+        "float_wait_timer",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer", "wait_timer": 0.0}],
         ),
         None,
     ),

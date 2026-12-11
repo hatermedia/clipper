@@ -127,6 +127,14 @@ function Assert-ArtifactMetadata {
     Assert-True ([string]$Artifact.workflow_run.head_sha -ceq $SourceCommit) "$Label artifact was not produced at the exact source commit."
 }
 
+function Test-ExactRunPath {
+    param([string]$Value, [string]$WorkflowPath)
+    # The live GitHub Actions run API emits the canonical bare workflow path.
+    # Some documented/alternate shapes append the exact main ref. Accept only
+    # those two forms; never a different branch, tag or arbitrary suffix.
+    return ($Value -ceq $WorkflowPath -or $Value -ceq "$WorkflowPath@refs/heads/main")
+}
+
 # ---------------------------------------------------------------------------
 # The published run and every artifact it exposes must be the exact response.
 # GitHub run permissions are not exposed by the API, so the read-only response
@@ -140,7 +148,8 @@ $buildArtifacts = Read-JsonFile $buildArtifactsPath
 
 Assert-True ([string]$responseRun.id -ceq $ResponseRunId) "The response run API returned a different run id."
 Assert-True ([string]$responseRun.name -ceq 'release-sign-response') "The published run is not release-sign-response."
-Assert-True ([string]$responseRun.path -ceq '.github/workflows/release-sign-response.yml@refs/heads/main') "The published run is not the exact release-sign-response workflow on main."
+Assert-True (Test-ExactRunPath ([string]$responseRun.path) '.github/workflows/release-sign-response.yml') "The published run is not the canonical release-sign-response workflow path or its exact main ref suffix."
+Assert-True ([string]$responseRun.repository.full_name -ceq $repo) "The published response run belongs to a different repository."
 Assert-True ([string]$responseRun.event -ceq 'workflow_dispatch') "The published run is not a manual dispatch."
 Assert-True ([string]$responseRun.status -ceq 'completed') "The published run is not completed."
 Assert-True ([string]$responseRun.conclusion -ceq 'success') "The published run did not succeed."
@@ -166,7 +175,8 @@ if ($null -ne $responseJobsNamed[0].PSObject.Properties['run_id']) {
 
 Assert-True ([string]$buildRun.id -ceq $BuildRunId) "The original build run API returned a different run id."
 Assert-True ([string]$buildRun.name -ceq 'release-future') "The original run is not a release-future build."
-Assert-True ([string]$buildRun.path -ceq '.github/workflows/release-future.yml@refs/heads/main') "The original build run is not the exact release-future workflow on main."
+Assert-True (Test-ExactRunPath ([string]$buildRun.path) '.github/workflows/release-future.yml') "The original build run is not the canonical release-future workflow path or its exact main ref suffix."
+Assert-True ([string]$buildRun.repository.full_name -ceq $repo) "The original build run belongs to a different repository."
 Assert-True ([string]$buildRun.event -ceq 'workflow_dispatch') "The original build run is not a manual dispatch."
 Assert-True ([string]$buildRun.status -ceq 'completed') "The original build run is not completed."
 Assert-True ([string]$buildRun.conclusion -ceq 'success') "The original build run did not succeed."
@@ -220,10 +230,10 @@ foreach ($forbidden in @('contents: write', 'CLIPPER_SIGNING_KEY', 'secrets.')) 
 # ---------------------------------------------------------------------------
 $provenance = Read-JsonFile $ProvenancePath
 Assert-ExactFields $provenance @(
-    'schema', 'kind', 'status', 'repository', 'original_build', 'request',
-    'attestation', 'environment_protection', 'deployment', 'response',
-    'unsigned', 'release', 'signed_outputs', 'qa', 'checks', 'runtime_proof',
-    'created_at_utc'
+    'schema', 'kind', 'status', 'repository', 'tooling', 'original_build',
+    'request', 'attestation', 'environment_protection', 'deployment',
+    'response', 'unsigned', 'release', 'signed_outputs', 'qa', 'checks',
+    'runtime_proof', 'created_at_utc'
 ) 'response-provenance.json'
 Assert-ExactFields $provenance.original_build @(
     'run_id', 'run_attempt', 'workflow_id', 'workflow_path', 'head_sha',
@@ -295,6 +305,48 @@ Assert-True ([int]$provenance.schema -eq 1) "Unsupported response provenance sch
 Assert-True ([string]$provenance.kind -ceq 'clipper-sign-response') "Not a Clipper signing response."
 Assert-True ([string]$provenance.status -ceq 'verified') "The response provenance is not verified; publication stays blocked."
 Assert-True ([string]$provenance.repository -ceq $repo) "Response provenance repository does not match."
+
+# ---------------------------------------------------------------------------
+# The response tooling block is mandatory and strictly shaped. The publisher
+# re-reads the recorded gh preflight and binds it to the provenance instead of
+# accepting a free-form or partial tooling claim.
+# ---------------------------------------------------------------------------
+$toolingFeatureFlags = @(
+    '--signer-workflow',
+    '--signer-digest',
+    '--source-ref',
+    '--source-digest',
+    '--deny-self-hosted-runners',
+    '--bundle',
+    '--format'
+)
+$ghPreflightPath = Join-Path $ProvenanceRoot 'gh-preflight.json'
+$ghPreflight = Read-JsonFile $ghPreflightPath
+Assert-ExactFields $ghPreflight @(
+    'schema', 'kind', 'gh_version', 'gh_version_text', 'features', 'ok',
+    'verified_at_utc'
+) 'gh-preflight.json'
+Assert-True ([int]$ghPreflight.schema -eq 1) "Unsupported gh preflight schema."
+Assert-True ([string]$ghPreflight.kind -ceq 'clipper-sign-response-tooling') "Not a response tooling preflight record."
+Assert-True ([string]$ghPreflight.gh_version -cmatch '^[0-9]+\.[0-9]+\.[0-9]+$') "The recorded gh version is not a strict MAJOR.MINOR.PATCH."
+Assert-True ([string]$ghPreflight.gh_version_text -cmatch ('^gh version ' + [regex]::Escape([string]$ghPreflight.gh_version) + '(?:\s|$)')) "The recorded gh version text does not start with the exact gh version."
+Assert-StrictTrue $ghPreflight.ok "The gh tooling preflight did not report ok."
+Assert-ExactFields $ghPreflight.features $toolingFeatureFlags 'gh-preflight.json.features'
+foreach ($feature in $toolingFeatureFlags) {
+    Assert-StrictTrue $ghPreflight.features.$feature "The gh preflight feature '$feature' is not a strict true."
+}
+
+Assert-ExactFields $provenance.tooling @(
+    'gh_version', 'gh_version_text', 'features', 'preflight_sha256'
+) 'response-provenance.json.tooling'
+Assert-True ([string]$provenance.tooling.gh_version -ceq [string]$ghPreflight.gh_version) "Response provenance gh version does not match the preflight."
+Assert-True ([string]$provenance.tooling.gh_version_text -ceq [string]$ghPreflight.gh_version_text) "Response provenance gh version text does not match the preflight."
+Assert-ExactFields $provenance.tooling.features $toolingFeatureFlags 'response-provenance.json.tooling.features'
+foreach ($feature in $toolingFeatureFlags) {
+    Assert-StrictTrue $provenance.tooling.features.$feature "Response provenance tooling feature '$feature' is not a strict true."
+}
+Assert-Hex64 ([string]$provenance.tooling.preflight_sha256) 'response-provenance.tooling.preflight_sha256'
+Assert-True ((Get-Sha256 $ghPreflightPath) -ceq [string]$provenance.tooling.preflight_sha256) "The gh preflight evidence does not match the response provenance."
 
 # Every response check is mandatory and must be the JSON boolean true. The
 # response derives `verified` from this map; publication requires the map itself

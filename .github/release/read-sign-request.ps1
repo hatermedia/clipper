@@ -842,7 +842,15 @@ if ($Stage -ceq 'environment') {
     $waitRules = @($rules | Where-Object { [string]$_.type -ceq 'wait_timer' })
     Assert-True ($waitRules.Count -le 1) "The environment reports more than one wait_timer protection rule."
     foreach ($waitRule in $waitRules) {
-        Assert-True ($waitRule.wait_timer -is [int] -and $waitRule.wait_timer -eq 0) "The environment wait_timer must be exactly zero."
+        # Windows PowerShell 5.1 and PowerShell 7 ConvertFrom-Json can return
+        # the JSON integer zero as Int32 or Int64. Accept only those real integer
+        # types with value zero; bool, string, float, null and non-zero refuse.
+        $waitTimer = $waitRule.wait_timer
+        $integerZero = (
+            ($waitTimer -is [int] -or $waitTimer -is [long]) -and
+            $waitTimer -eq 0
+        )
+        Assert-True $integerZero "The environment wait_timer must be the numeric integer zero."
     }
 
     Assert-True ($environmentJson.can_admins_bypass -is [bool]) "The environment API did not report can_admins_bypass; refusing to assume it is false."

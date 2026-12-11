@@ -62,6 +62,27 @@ def _ordered_map_keys(script: str, marker: str, start: int = 0) -> list[str]:
     raise AssertionError(f"unterminated PowerShell map after {marker!r}")
 
 
+def _top_level_ordered_map_keys(script: str, marker: str, start: int = 0) -> list[str]:
+    """Extract only top-level keys from one nested PowerShell `[ordered]@{ ... }`.
+
+    Nested maps and inline `if (...) { ... }` expressions are skipped by
+    tracking brace depth, so the result is the exact provenance schema rather
+    than every key mentioned in the block.
+    """
+    body_start = script.index(marker, start) + len(marker)
+    depth = 1
+    keys: list[str] = []
+    for line in script[body_start:].splitlines():
+        if depth == 1:
+            match = re.match(r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+            if match:
+                keys.append(match.group(1))
+        depth += line.count("{") - line.count("}")
+        if depth <= 0:
+            return keys
+    raise AssertionError(f"unterminated PowerShell map after {marker!r}")
+
+
 def _quoted_list(script: str, marker: str, start: int = 0) -> list[str]:
     """Extract the quoted entries of one PowerShell `@( ... )` literal."""
     body_start = script.index(marker, start) + len(marker)
@@ -467,6 +488,8 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "trusted maintainer" in gate
     assert "exit 1" in gate
     assert "configure a protected publication environment" in gate.lower()
+    assert "main-only deployment branch policy" in gate
+    assert "no required reviewers" in gate
     assert "response_run_id must be a positive numeric run id" in gate
     assert "build_run_id must be a positive numeric run id" in gate
     assert "request_sha256 must be 64 lowercase hex" in gate
@@ -489,8 +512,10 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
         "actions/runs/$env:INPUT_RESPONSE_RUN_ID",
         "actions/runs/$env:INPUT_BUILD_RUN_ID",
         "release-sign-response",
-        "release-sign-response.yml@refs/heads/main",
+        ".github/workflows/release-sign-response.yml",
         "release-future",
+        ".github/workflows/release-future.yml",
+        "repository.full_name",
         "workflow_dispatch",
         "status",
         "conclusion",
@@ -558,6 +583,89 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     common = _read(RELEASE_DIR / "release-common.ps1")
     # The checksum files are emitted next to, not inside, the signed list.
     assert "$names.Add('SHA256SUMS.txt')" not in common
+
+
+def test_publication_accepts_real_canonical_run_paths_and_exact_main_suffix() -> None:
+    """GitHub's run API emits canonical bare paths, not a forced main suffix.
+
+    The publisher and the inline fail-fast check must accept the real canonical
+    path and only the exact `@refs/heads/main` alternate. Any other branch, tag
+    or suffix stays refused, while event/branch/SHA/actor/repository pins remain.
+    """
+    workflow = _read(PUBLISH)
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    run_check = _step_run(
+        workflow, "Verify published signing response run and artifact API identity"
+    )
+
+    # Real canonical response/build run paths from the Actions runs API.
+    assert ".github/workflows/release-sign-response.yml" in run_check
+    assert ".github/workflows/release-future.yml" in run_check
+    assert (
+        '[string]$run.path -cne $responseWorkflowPath -and '
+        '[string]$run.path -cne "$responseWorkflowPath@refs/heads/main"'
+    ) in run_check
+    assert (
+        '[string]$build.path -cne $buildWorkflowPath -and '
+        '[string]$build.path -cne "$buildWorkflowPath@refs/heads/main"'
+    ) in run_check
+    assert "repository.full_name" in run_check
+
+    assert "function Test-ExactRunPath" in script
+    assert (
+        'return ($Value -ceq $WorkflowPath -or '
+        '$Value -ceq "$WorkflowPath@refs/heads/main")'
+    ) in script
+    assert (
+        "Test-ExactRunPath ([string]$responseRun.path) "
+        "'.github/workflows/release-sign-response.yml'"
+    ) in script
+    assert (
+        "Test-ExactRunPath ([string]$buildRun.path) "
+        "'.github/workflows/release-future.yml'"
+    ) in script
+    assert "repository.full_name" in script
+
+    # No forced suffix-only check or wildcard ref may remain in either place.
+    assert "release-sign-response.yml@refs/heads/main'" not in run_check
+    assert "release-future.yml@refs/heads/main'" not in run_check
+    assert "responseRun.path -ceq '.github/workflows/release-sign-response.yml@refs/heads/main'" not in script
+    assert "buildRun.path -ceq '.github/workflows/release-future.yml@refs/heads/main'" not in script
+    for forbidden in ("refs/heads/dev", "refs/tags/", "release-sign-response.yml*"):
+        assert forbidden not in run_check
+        assert forbidden not in script
+
+
+def test_publication_requires_exact_writer_tooling_block_and_preflight() -> None:
+    """The writer's top-level `tooling` block is mandatory, not optional-if-present."""
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    for fragment in (
+        "'tooling'",
+        "Assert-ExactFields $provenance.tooling @(",
+        "'gh_version', 'gh_version_text', 'features', 'preflight_sha256'",
+        "Assert-ExactFields $ghPreflight @(",
+        "gh-preflight.json",
+        "clipper-sign-response-tooling",
+        "Assert-StrictTrue $ghPreflight.ok",
+        "Assert-ExactFields $ghPreflight.features $toolingFeatureFlags",
+        "Assert-ExactFields $provenance.tooling.features $toolingFeatureFlags",
+        "$provenance.tooling.gh_version -ceq [string]$ghPreflight.gh_version",
+        "$provenance.tooling.gh_version_text -ceq [string]$ghPreflight.gh_version_text",
+        "Assert-Hex64 ([string]$provenance.tooling.preflight_sha256)",
+        "The gh preflight evidence does not match the response provenance",
+        "'--signer-workflow'",
+        "'--signer-digest'",
+        "'--source-ref'",
+        "'--source-digest'",
+        "'--deny-self-hosted-runners'",
+        "'--bundle'",
+        "'--format'",
+    ):
+        assert fragment in script, fragment
+
+    # The tooling block and each feature are strict, not coerced or optional.
+    assert "$ghPreflight.features.$feature -eq $true" not in script
+    assert "if ($provenance.tooling)" not in script
 
 
 def test_publication_requires_every_packaged_check_and_strict_booleans() -> None:
@@ -839,6 +947,37 @@ def test_publisher_allowlists_track_actual_writer_shapes() -> None:
     publisher_checks = _quoted_list(publisher, "$expectedChecks = @(")
     assert sorted(publisher_checks) == sorted(response_checks)
     assert "tooling_preflight" in response_checks
+
+    # The top-level provenance allowlist must equal the actual writer. This
+    # catches a real missing writer block (for example `tooling`) rather than
+    # accepting it as an optional extra or ignoring an unexpected field.
+    provenance_writer = _top_level_ordered_map_keys(
+        response, "$provenance = [ordered]@{"
+    )
+    provenance_reader = _quoted_list(
+        publisher, "Assert-ExactFields $provenance @("
+    )
+    assert sorted(provenance_reader) == sorted(provenance_writer)
+    assert "tooling" in provenance_writer
+
+    tooling_writer = _ordered_map_keys(response, "tooling         = [ordered]@{")
+    tooling_reader = _quoted_list(
+        publisher, "Assert-ExactFields $provenance.tooling @("
+    )
+    assert sorted(tooling_reader) == sorted(tooling_writer)
+    assert sorted(tooling_writer) == [
+        "features",
+        "gh_version",
+        "gh_version_text",
+        "preflight_sha256",
+    ]
+
+    preflight_writer = _ordered_map_keys(response, "$preflight = [ordered]@{")
+    preflight_reader = _quoted_list(
+        publisher, "Assert-ExactFields $ghPreflight @("
+    )
+    assert sorted(preflight_reader) == sorted(preflight_writer)
+    assert "features" in preflight_writer
 
     attestation_writer = _ordered_map_keys(
         validator,

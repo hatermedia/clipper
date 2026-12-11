@@ -202,7 +202,7 @@ jobs:
             exit 1
           fi
           if [ "$PUBLICATION_ENVIRONMENT_READY" != "true" ]; then
-            echo "::error::CLIPPER_PUBLICATION_ENVIRONMENT_READY is not 'true'. Configure a protected publication environment with reviewers before publishing. This workflow does not create or use an unprotected environment."
+            echo "::error::CLIPPER_PUBLICATION_ENVIRONMENT_READY is not 'true'. Configure a protected publication environment with a main-only deployment branch policy and no required reviewers before publishing. This workflow does not create or use an unprotected environment."
             exit 1
           fi
 
@@ -297,7 +297,9 @@ jobs:
           $run = Get-Content (Join-Path $api 'response-run.json') -Raw | ConvertFrom-Json
           if ([string]$run.id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "The response run API returned a different run id." }
           if ([string]$run.name -cne 'release-sign-response') { throw "Run $env:INPUT_RESPONSE_RUN_ID is not a release-sign-response run." }
-          if ([string]$run.path -cne '.github/workflows/release-sign-response.yml@refs/heads/main') { throw "The response run is not the exact release-sign-response workflow on main." }
+          $responseWorkflowPath = '.github/workflows/release-sign-response.yml'
+          if ([string]$run.path -cne $responseWorkflowPath -and [string]$run.path -cne "$responseWorkflowPath@refs/heads/main") { throw "The response run is not the canonical release-sign-response workflow path or its exact main ref suffix." }
+          if ([string]$run.repository.full_name -cne $env:EXPECTED_REPOSITORY) { throw "The response run belongs to a different repository." }
           if ([string]$run.event -cne 'workflow_dispatch') { throw "The response run is not a manual dispatch." }
           if ([string]$run.status -cne 'completed') { throw "The response run is not completed." }
           if ([string]$run.conclusion -cne 'success') { throw "The response run did not succeed; refusing to publish." }
@@ -323,7 +325,9 @@ jobs:
           $build = Get-Content (Join-Path $api 'build-run.json') -Raw | ConvertFrom-Json
           if ([string]$build.id -cne $env:INPUT_BUILD_RUN_ID) { throw "The original build run API returned a different run id." }
           if ([string]$build.name -cne 'release-future') { throw "The original run is not a release-future build." }
-          if ([string]$build.path -cne '.github/workflows/release-future.yml@refs/heads/main') { throw "The original build run is not the exact release-future workflow on main." }
+          $buildWorkflowPath = '.github/workflows/release-future.yml'
+          if ([string]$build.path -cne $buildWorkflowPath -and [string]$build.path -cne "$buildWorkflowPath@refs/heads/main") { throw "The original build run is not the canonical release-future workflow path or its exact main ref suffix." }
+          if ([string]$build.repository.full_name -cne $env:EXPECTED_REPOSITORY) { throw "The original build run belongs to a different repository." }
           if ([string]$build.event -cne 'workflow_dispatch') { throw "The original build run is not a manual dispatch." }
           if ([string]$build.status -cne 'completed') { throw "The original build run is not completed." }
           if ([string]$build.conclusion -cne 'success') { throw "The original build run did not succeed." }
