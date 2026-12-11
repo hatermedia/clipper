@@ -109,6 +109,10 @@ jobs:
             echo "::error::Unexpected repository '$REPOSITORY'."
             exit 1
           fi
+          if [ "$RUNNER_ENVIRONMENT" != "github-hosted" ]; then
+            echo "::error::release-future must run on a GitHub-hosted runner, not '$RUNNER_ENVIRONMENT'."
+            exit 1
+          fi
           if [ "$EVENT_REF" != "refs/heads/main" ]; then
             echo "::error::release-future must run from refs/heads/main, not '$EVENT_REF'."
             exit 1
@@ -133,6 +137,13 @@ jobs:
       base_version: ${{ steps.plan.outputs.base_version }}
       plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
     steps:
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
       - name: Checkout exact source commit
         uses: actions/checkout@v4
         with:
@@ -578,6 +589,13 @@ jobs:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
 
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
       - name: Checkout exact reviewed source
         uses: actions/checkout@v4
         with:
@@ -663,6 +681,13 @@ jobs:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
 
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
       - name: Checkout exact reviewed source
         uses: actions/checkout@v4
         with:
@@ -742,6 +767,14 @@ jobs:
           if ($report.passed -ne $true) { throw "Packaged QA did not pass." }
           if ([string]$report.version -cne $env:VERSION -or [string]$report.source_commit -cne $env:SOURCE_COMMIT) {
             throw "Packaged QA report does not describe this exact release."
+          }
+          if ([string]$report.mode -cne $env:MODE -or [string]$report.release_tag -cne $env:RELEASE_TAG) {
+            throw "Packaged QA report does not describe this exact mode/tag."
+          }
+          foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity')) {
+            if ($report.checks.PSObject.Properties[$check].Value -ne $true) {
+              throw "Packaged QA did not prove '$check'."
+            }
           }
           exit 0
 

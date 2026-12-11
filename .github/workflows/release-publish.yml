@@ -114,6 +114,10 @@ jobs:
             echo "::error::Unexpected repository '$REPOSITORY'."
             exit 1
           fi
+          if [ "$RUNNER_ENVIRONMENT" != "github-hosted" ]; then
+            echo "::error::release-publish must run on a GitHub-hosted runner, not '$RUNNER_ENVIRONMENT'."
+            exit 1
+          fi
           if [ "$EVENT_REF" != "refs/heads/main" ]; then
             echo "::error::release-publish must run from refs/heads/main, not '$EVENT_REF'."
             exit 1
@@ -127,13 +131,20 @@ jobs:
     needs: publication-gate
     if: vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true' && github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     environment:
       name: clipper-release-publication
     permissions:
       contents: write
       actions: read
     steps:
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
       - name: Checkout exact source commit
         uses: actions/checkout@v4
         with:
