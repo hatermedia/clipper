@@ -30,19 +30,21 @@ never creates a tag.
    `.github/release/qa-packaged/CONTRACT.md`.
 
 At authoring time no repository-level signing secret and no protected
-environment existed. Both repository variables are absent, so the signing and
-publication jobs are skipped. A skipped job is the intended fail-closed state;
-do not set either variable until the matching protection and secret exist.
+environment existed. Both repository variables are absent. The `signing-gate`
+and `publication-gate` jobs therefore fail before any build, signing, or
+environment reference, so the run cannot look green. Do not set either
+variable until the matching protection and secret exist.
 
 ### Why a repository variable and not just `environment:`
 
 An environment name is not a protection boundary. If a workflow references an
 environment that does not exist, GitHub may create it without protection rules.
 The admin-controlled repository variable is an explicit provisioning gate that
-prevents an accidental dispatch from auto-creating and using an unprotected
-environment. The workflow cannot verify protection rules with its token, so the
-variable is an operator attestation, not cryptographic proof. Protect `main`
-and review changes to these workflows and scripts as release-critical.
+fails the run before the environment is referenced, preventing an accidental
+dispatch from auto-creating and using an unprotected environment. The workflow
+cannot verify protection rules with its token, so the variable is an operator
+attestation, not cryptographic proof. Protect `main` and review changes to
+these workflows and scripts as release-critical.
 
 ## Dispatch: build, sign and QA only
 
@@ -58,6 +60,11 @@ Run `release-future` from `main` with:
 
 For `full-only`, every base field must be empty. The plan step rejects mixed
 input before any build work.
+
+The exact source commit must already contain this automation (merged on
+`main`): the signing and QA jobs execute their scripts from that commit, not
+from a mutable branch. A release commit older than the automation fails the
+plan closed.
 
 The run:
 
@@ -135,7 +142,6 @@ opt-in.
 - Dry-run the plan/build/sign/static-QA chain against a future release commit
   on `main` with a non-public version and a custodian-approved test key; do not
   sign frozen current artifacts.
-- Confirm on GitHub that a missing repository variable skips signing and
-  publication without creating an environment, and that the packaged-QA step
-  fails closed.
+- Confirm on GitHub that a missing repository variable fails the gate without
+  creating an environment, and that the packaged-QA step fails closed.
 - Re-run the full source suite and static workflow contract tests.

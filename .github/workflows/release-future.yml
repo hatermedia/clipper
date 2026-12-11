@@ -89,7 +89,37 @@ env:
   INPUT_BASE_PORTABLE_SHA256: ${{ github.event.inputs.base_portable_sha256 }}
 
 jobs:
+  # Fail the run before any build or environment reference when the admin has
+  # not explicitly provisioned the protected signing environment. A skipped job
+  # would look green; this gate makes the unprovisioned state an error.
+  signing-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require main and an explicitly provisioned signing environment
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          SIGNING_ENVIRONMENT_READY: ${{ vars.CLIPPER_SIGNING_ENVIRONMENT_READY }}
+        run: |
+          if [ "$REPOSITORY" != "hatermedia/clipper" ]; then
+            echo "::error::Unexpected repository '$REPOSITORY'."
+            exit 1
+          fi
+          if [ "$EVENT_REF" != "refs/heads/main" ]; then
+            echo "::error::release-future must run from refs/heads/main, not '$EVENT_REF'."
+            exit 1
+          fi
+          if [ "$SIGNING_ENVIRONMENT_READY" != "true" ]; then
+            echo "::error::CLIPPER_SIGNING_ENVIRONMENT_READY is not 'true'. Configure a protected environment with reviewers and the environment secret CLIPPER_SIGNING_KEY before signing. This workflow does not create or use an unprotected environment."
+            exit 1
+          fi
+
   plan:
+    needs: signing-gate
     if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 10
@@ -128,7 +158,7 @@ jobs:
           retention-days: 14
 
   build:
-    needs: plan
+    needs: [plan, signing-gate]
     if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     timeout-minutes: 120

@@ -155,8 +155,15 @@ function Assert-SourceTree {
         # that the protected job runs; a release commit cannot borrow them from
         # a mutable branch.
         foreach ($relative in @(
+            '.github\release\release-common.ps1',
+            '.github\release\resolve-release-plan.ps1',
+            '.github\release\assert-release-plan.ps1',
+            '.github\release\collect-build-bundle.ps1',
             '.github\release\sign-checksums.ps1',
-            '.github\release\verify-signed-release.ps1'
+            '.github\release\verify-signed-release.ps1',
+            '.github\release\publish-release.ps1',
+            '.github\workflows\release-future.yml',
+            '.github\workflows\release-publish.yml'
         )) {
             Assert-True (Test-Path -LiteralPath (Join-Path $SourceRoot $relative) -PathType Leaf) "Reviewed automation source is missing $relative."
         }

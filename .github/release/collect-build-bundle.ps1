@@ -33,6 +33,7 @@ if ($Mode -ceq 'compact') { Assert-True ($BaseVersion -cmatch '^[0-9]+\.[0-9]+\.
 
 $releaseDir = (Resolve-Path -LiteralPath $ReleaseDir).Path
 $outRoot = $OutDir
+if (Test-Path -LiteralPath $outRoot) { Remove-Item -Recurse -Force $outRoot }
 New-Item -ItemType Directory -Force $outRoot | Out-Null
 $outRelease = Join-Path $outRoot 'release'
 $outEvidence = Join-Path $outRoot 'evidence'

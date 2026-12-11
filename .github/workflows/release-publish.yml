@@ -94,7 +94,37 @@ env:
   INPUT_BASE_PORTABLE_SHA256: ${{ github.event.inputs.base_portable_sha256 }}
 
 jobs:
+  # Make an unprovisioned publication environment an explicit failure rather
+  # than a green run with a skipped publish job. This gate does not reference
+  # the environment, so it cannot create it.
+  publication-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require main and an explicitly provisioned publication environment
+        shell: bash
+        env:
+          EVENT_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          PUBLICATION_ENVIRONMENT_READY: ${{ vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY }}
+        run: |
+          if [ "$REPOSITORY" != "hatermedia/clipper" ]; then
+            echo "::error::Unexpected repository '$REPOSITORY'."
+            exit 1
+          fi
+          if [ "$EVENT_REF" != "refs/heads/main" ]; then
+            echo "::error::release-publish must run from refs/heads/main, not '$EVENT_REF'."
+            exit 1
+          fi
+          if [ "$PUBLICATION_ENVIRONMENT_READY" != "true" ]; then
+            echo "::error::CLIPPER_PUBLICATION_ENVIRONMENT_READY is not 'true'. Configure a protected publication environment with reviewers before publishing. This workflow does not create or use an unprotected environment."
+            exit 1
+          fi
+
   publish:
+    needs: publication-gate
     if: vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true' && github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 30

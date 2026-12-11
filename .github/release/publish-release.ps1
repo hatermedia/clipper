@@ -68,6 +68,10 @@ Assert-True ([string]$plan.version -ceq $Version) "The signed artifact has a dif
 Assert-True ([string]$plan.mode -ceq $Mode) "The signed artifact has a different mode."
 Assert-True ([string]$plan.release_tag -ceq $ReleaseTag) "The signed artifact has a different release tag."
 Assert-True ([string]$plan.public_key -ceq $ExpectedPublicKey) "The signed artifact has a different pinned key."
+$requestedRunId = Get-EnvValue 'INPUT_RUN_ID'
+if ($requestedRunId) {
+    Assert-True ([string]$plan.run_id -ceq $requestedRunId) "The signed artifact was produced by run '$($plan.run_id)', not the requested run '$requestedRunId'."
+}
 
 Assert-True ([string]$staticQa.kind -ceq 'clipper-signed-static-qa') "Not a signed static QA report."
 Assert-True ($staticQa.passed -eq $true) "Signed static QA did not pass."
@@ -85,6 +89,7 @@ Assert-True ([string]$packagedQa.source_commit -ceq $SourceCommit) "Packaged QA 
 Assert-True ([string]$packagedQa.version -ceq $Version) "Packaged QA is for a different version."
 Assert-True ([string]$packagedQa.mode -ceq $Mode) "Packaged QA is for a different mode."
 Assert-True ([string]$packagedQa.release_tag -ceq $ReleaseTag) "Packaged QA is for a different release tag."
+Assert-True ($null -ne $packagedQa.checks) "Packaged QA report has no checks."
 foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity')) {
     $record = $packagedQa.checks.PSObject.Properties[$check].Value
     Assert-True ($record -eq $true) "Packaged QA did not prove '$check'."
@@ -119,16 +124,19 @@ Assert-True ([string]$packagedQa.installer_sha256 -ceq $artifactRecords[$install
 Assert-True ([string]$packagedQa.portable_sha256 -ceq $artifactRecords[$portable].sha256) "Packaged QA portable hash does not match the signed artifact."
 
 # The tag must already exist and still resolve to the exact source commit.
-$refRaw = (& gh api "repos/$repo/git/ref/tags/$ReleaseTag" 2>$null | Out-String).Trim()
-Assert-True ($LASTEXITCODE -eq 0 -and [bool]$refRaw) "Could not read the remote tag $ReleaseTag."
-$ref = $refRaw | ConvertFrom-Json
-$tagSha = [string]$ref.object.sha
-if ([string]$ref.object.type -ceq 'tag') {
-    $tagRaw = (& gh api "repos/$repo/git/tags/$tagSha" 2>$null | Out-String).Trim()
-    Assert-True ($LASTEXITCODE -eq 0 -and [bool]$tagRaw) "Could not peel the annotated tag $ReleaseTag."
-    $tagSha = [string](($tagRaw | ConvertFrom-Json).object.sha)
+function Assert-RemoteTagCommit {
+    $refRaw = (& gh api "repos/$repo/git/ref/tags/$ReleaseTag" 2>$null | Out-String).Trim()
+    Assert-True ($LASTEXITCODE -eq 0 -and [bool]$refRaw) "Could not read the remote tag $ReleaseTag."
+    $ref = $refRaw | ConvertFrom-Json
+    $tagSha = [string]$ref.object.sha
+    if ([string]$ref.object.type -ceq 'tag') {
+        $tagRaw = (& gh api "repos/$repo/git/tags/$tagSha" 2>$null | Out-String).Trim()
+        Assert-True ($LASTEXITCODE -eq 0 -and [bool]$tagRaw) "Could not peel the annotated tag $ReleaseTag."
+        $tagSha = [string](($tagRaw | ConvertFrom-Json).object.sha)
+    }
+    Assert-True ($tagSha -ceq $SourceCommit) "Remote tag $ReleaseTag resolves to $tagSha, not $SourceCommit. Refusing to publish."
 }
-Assert-True ($tagSha -ceq $SourceCommit) "Remote tag $ReleaseTag resolves to $tagSha, not $SourceCommit. Refusing to publish."
+Assert-RemoteTagCommit
 
 # A release may not already exist. 404 is the only accepted "missing" signal.
 $releaseRaw = (& gh api --include "repos/$repo/releases/tags/$ReleaseTag" 2>&1 | Out-String)
@@ -140,6 +148,8 @@ foreach ($line in ($releaseRaw -split "`n")) {
 Assert-True ($null -ne $releaseStatus) "Could not determine whether release $ReleaseTag already exists."
 Assert-True ($releaseStatus -eq 404) "Release $ReleaseTag already exists (HTTP $releaseStatus); refusing to overwrite it."
 
+$allDigests = @{}
+foreach ($name in $artifactRecords.Keys) { $allDigests[$name] = $artifactRecords[$name].sha256 }
 $assetPaths = @()
 foreach ($name in ($artifactRecords.Keys | Sort-Object)) {
     $path = if ($tarballNames -contains $name) {
@@ -160,6 +170,7 @@ foreach ($name in $checksumAssets.Keys) {
     $path = Join-Path $releaseDir $name
     Assert-True (Test-Path -LiteralPath $path -PathType Leaf) "Release checksum asset is missing: $name"
     Assert-True ((Get-Sha256 $path) -ceq $checksumAssets[$name]) "Release checksum asset does not match the signing report: $name"
+    $allDigests[$name] = $checksumAssets[$name]
     $assetPaths += $path
 }
 
@@ -202,9 +213,12 @@ $expectedNames = @($assetPaths | ForEach-Object { Split-Path -Leaf $_ } | Sort-O
 $downloadedNames = @($downloaded | ForEach-Object { $_.Name } | Sort-Object)
 Assert-True (($expectedNames -join "`n") -ceq ($downloadedNames -join "`n")) "The draft asset set does not match the signed asset set."
 foreach ($file in $downloaded) {
-    Assert-True ((Get-Sha256 $file.FullName) -ceq $artifactRecords[$file.Name].sha256) "Draft asset digest mismatch: $($file.Name)"
+    Assert-True ($allDigests.ContainsKey($file.Name)) "Unexpected draft asset: $($file.Name)"
+    Assert-True ((Get-Sha256 $file.FullName) -ceq $allDigests[$file.Name]) "Draft asset digest mismatch: $($file.Name)"
 }
 
+# Re-check the immutable tag immediately before clearing the draft flag.
+Assert-RemoteTagCommit
 & gh release edit $ReleaseTag --repo $repo --draft=false --latest
 Assert-True ($LASTEXITCODE -eq 0) "Could not publish the verified draft ($LASTEXITCODE)."
 

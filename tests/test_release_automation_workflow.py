@@ -160,6 +160,12 @@ def test_compact_mode_authenticates_pinned_base_assets_and_fails_nonreleasable()
 
 def test_signing_is_a_separate_gated_job_and_fails_closed() -> None:
     workflow = _read(FUTURE)
+    gate = _job_block(workflow, "signing-gate")
+    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" in gate
+    assert "exit 1" in gate
+    assert "configure a protected environment" in gate.lower()
+    assert "needs: [plan, signing-gate]" in _job_block(workflow, "build")
+
     sign = _job_block(workflow, "sign")
     assert "needs: [plan, build]" in sign
     assert "environment:" in sign
@@ -230,7 +236,13 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "\ntags:" not in workflow
     assert "schedule:" not in workflow
 
+    gate = _job_block(workflow, "publication-gate")
+    assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in gate
+    assert "exit 1" in gate
+    assert "configure a protected publication environment" in gate.lower()
+
     publish = _job_block(workflow, "publish")
+    assert "needs: publication-gate" in publish
     assert "environment:" in publish
     assert "clipper-release-publication" in publish
     assert "vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true'" in publish
@@ -257,8 +269,14 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "--latest" in script
     assert "gh release download" in script
     assert "Draft asset digest mismatch" in script
+    assert "checksumAssets" in script
+    assert '$allDigests.ContainsKey($file.Name)' in script
+    assert 'SHA256SUMS-$Version.txt.sig' in script
     for forbidden in ("--clobber", "git tag", "release delete"):
         assert forbidden not in script, forbidden
+    common = _read(RELEASE_DIR / "release-common.ps1")
+    # The checksum files are emitted next to, not inside, the signed list.
+    assert "$names.Add('SHA256SUMS.txt')" not in common
 
 
 def test_existing_release_and_manual_paths_are_preserved() -> None:
