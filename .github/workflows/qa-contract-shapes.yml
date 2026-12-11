@@ -1,0 +1,48 @@
+name: qa-contract-shapes
+
+# Immediate QA-only hosted validation of the pure packaged-compact QA contract
+# shape suites. It exists only on the disposable qa/contract-shapes-* branch:
+# no secrets, no write permission, no release build, installer, product app,
+# fixture app, activation, key material or publication path. Not product main.
+
+on:
+  push:
+    branches: ['qa/contract-shapes-20261211']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-contract-shapes-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  contract-shapes:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      # Synthetic temp files and stubs only. No product import, installer, app,
+      # UI, activation, build, dependency install, secret or private material.
+      - name: Run pure compact QA contract shape tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-packaged\qa_tools'
+          python -m unittest discover -s $tools -p 'test_contract_shapes.py' -v
+          if ($LASTEXITCODE -ne 0) { throw "Compact QA Python shape contracts failed ($LASTEXITCODE)." }
+          & (Join-Path $tools 'Test-CompactContract.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Compact QA PowerShell shape contracts failed ($LASTEXITCODE)." }
+          exit 0
