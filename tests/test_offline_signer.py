@@ -36,7 +36,9 @@ KEY = "2" * 64
 UNSIGNED_DIGEST = "3" * 64
 WORKFLOW = ".github/workflows/release-future.yml"
 ATTESTATION = contract.ATTESTATION_BUNDLE_NAME
-ENVIRONMENT = "clipper-offline-sign-approval"
+ENVIRONMENT = contract.SIGN_REQUEST_ENVIRONMENT
+MAINTAINER = "release-maintainer"
+DISPATCH_NONCE = "0123456789abcdef0123456789abcdef"
 RUN_ID = 9001
 RUN_ATTEMPT = 1
 WORKFLOW_BYTES = b"name: offline sign request\non:\n  workflow_dispatch:\n"
@@ -124,7 +126,8 @@ def build_fixture(*, commit: str = COMMIT, public_key: str = KEY) -> Fixture:
         "release_tag": f"v{VERSION}",
         "public_key": public_key,
         "environment_name": ENVIRONMENT,
-        "reviewer_logins": ["release-reviewer"],
+        "maintainer_login": MAINTAINER,
+        "dispatch_nonce": DISPATCH_NONCE,
         "request_id": contract.sha256_hex(request),
         "checksums_sha256": contract.sha256_hex(sums),
         "unsigned_artifact_id": 4242,
@@ -154,6 +157,9 @@ def build_fixture(*, commit: str = COMMIT, public_key: str = KEY) -> Fixture:
             "head_sha": commit,
             "path": WORKFLOW,
             "previous_attempt_url": None,
+            "display_title": f"Clipper release request {DISPATCH_NONCE}",
+            "actor": {"login": MAINTAINER},
+            "triggering_actor": {"login": MAINTAINER},
             "repository": {"full_name": contract.REPOSITORY},
         },
         "jobs": [
@@ -167,13 +173,7 @@ def build_fixture(*, commit: str = COMMIT, public_key: str = KEY) -> Fixture:
         "environment": {
             "name": ENVIRONMENT,
             "can_admins_bypass": False,
-            "protection_rules": [
-                {
-                    "type": "required_reviewers",
-                    "prevent_self_review": True,
-                    "reviewers": [{"type": "User", "reviewer": {"login": "release-reviewer"}}],
-                }
-            ],
+            "protection_rules": [],
             "deployment_branch_policy": {"protected_branches": False, "custom_branch_policies": True},
         },
         "branch_policies": [{"id": 1, "name": "main", "type": "branch"}],
@@ -378,6 +378,65 @@ def test_rerun_non_main_and_failed_run_are_refused() -> None:
     failed.obs["jobs"][0]["conclusion"] = "failure"
     _, report = run_decide(base, obs=failed.obs)
     assert {"run_not_success", "job_failed"} <= codes(report)
+
+
+def test_run_identity_requires_the_single_maintainer_dispatch_nonce() -> None:
+    base = build_fixture()
+    findings, report = run_decide(base)
+    assert findings.failures == []
+    assert report["maintainer_login"] == MAINTAINER
+    assert report["dispatch_nonce"] == DISPATCH_NONCE
+
+    for field, expected in (
+        ("actor", "run_actor_mismatch"),
+        ("triggering_actor", "run_triggering_actor_mismatch"),
+    ):
+        forged = copy.deepcopy(base)
+        forged.obs["run"][field] = {"login": "someone-else"}
+        _, report = run_decide(base, obs=forged.obs)
+        assert expected in codes(report), field
+
+        missing = copy.deepcopy(base)
+        missing.obs["run"].pop(field)
+        _, report = run_decide(base, obs=missing.obs)
+        assert expected in codes(report), field
+
+        not_a_dict = copy.deepcopy(base)
+        not_a_dict.obs["run"][field] = "someone-else"
+        _, report = run_decide(base, obs=not_a_dict.obs)
+        assert expected in codes(report), field
+
+    # GitHub logins are case-insensitive; the exact nonce and title bytes are not.
+    folded_case = copy.deepcopy(base)
+    folded_case.obs["run"]["actor"] = {"login": MAINTAINER.upper()}
+    folded_case.obs["run"]["triggering_actor"] = {"login": MAINTAINER.upper()}
+    findings, _ = run_decide(base, obs=folded_case.obs)
+    assert findings.failures == []
+
+    folded_pin = copy.deepcopy(base)
+    folded_pin.approval["maintainer_login"] = MAINTAINER.upper()
+    findings, _ = run_decide(base, approval=folded_pin.approval)
+    assert findings.failures == []
+
+    for title in (
+        f"Clipper release {DISPATCH_NONCE}",
+        f"Clipper release request  {DISPATCH_NONCE}",
+        f"Clipper release request {DISPATCH_NONCE.upper()}",
+        f"Clipper release request {DISPATCH_NONCE} extra",
+        f"clipper release request {DISPATCH_NONCE}",
+        None,
+    ):
+        forged = copy.deepcopy(base)
+        forged.obs["run"]["display_title"] = title
+        _, report = run_decide(base, obs=forged.obs)
+        assert "run_display_title_mismatch" in codes(report), title
+
+    # The approval must pin the exact nonce; a different nonce is a refusal even
+    # when actor and triggering actor still match.
+    wrong_nonce = copy.deepcopy(base)
+    wrong_nonce.approval["dispatch_nonce"] = "f" * 32
+    _, report = run_decide(base, approval=wrong_nonce.approval)
+    assert "run_display_title_mismatch" in codes(report)
 
 
 def test_source_must_be_independently_approved_main_commit() -> None:
@@ -602,7 +661,8 @@ def test_request_must_match_local_approval_pins() -> None:
         ("checksums_sha256", "9" * 64, "request_checksums_mismatch"),
         ("unsigned_artifact_id", 1111, "request_unsigned_artifact_id_mismatch"),
         ("unsigned_artifact_digest", "9" * 64, "request_unsigned_artifact_digest_mismatch"),
-        ("reviewer_logins", ["other-reviewer"], "environment_reviewer_set_mismatch"),
+        ("maintainer_login", "someone-else", "run_actor_mismatch"),
+        ("dispatch_nonce", "f" * 32, "run_display_title_mismatch"),
     ):
         approval = copy.deepcopy(base.approval)
         approval[key] = value
@@ -656,11 +716,57 @@ def test_environment_proof_uses_real_deployment_and_protection() -> None:
         "deployment_id": 90001,
         "deployment_state": "success",
         "job_id": 7001,
-        "reviewer_logins": ["release-reviewer"],
-        "prevent_self_review": True,
+        "maintainer_login": MAINTAINER,
+        "required_reviewers": False,
+        "protection_rule_types": [],
+        "branch_policy_rules": 0,
         "can_admins_bypass": False,
         "branch_policies": ["main"],
     }
+
+    # A duplicated implicit branch_policy marker is refused.
+    duplicate_branch_policy = copy.deepcopy(base)
+    duplicate_branch_policy.obs["environment"]["protection_rules"] = [
+        {"type": "branch_policy", "id": 1},
+        {"type": "branch_policy", "id": 2},
+    ]
+    _, report = run_decide(base, obs=duplicate_branch_policy.obs)
+    assert "environment_branch_policy_rule" in codes(report)
+
+    # The marker is never trusted on its own: without the independently verified
+    # custom main-only policy the request is refused.
+    marker_without_policy = copy.deepcopy(base)
+    marker_without_policy.obs["environment"]["protection_rules"] = [{"type": "branch_policy", "id": 1}]
+    marker_without_policy.obs["environment"]["deployment_branch_policy"] = {
+        "protected_branches": True,
+        "custom_branch_policies": False,
+    }
+    _, report = run_decide(base, obs=marker_without_policy.obs)
+    assert {"environment_branch_policy", "environment_branch_policy_unverified"} <= codes(report)
+
+    marker_extra_branch = copy.deepcopy(base)
+    marker_extra_branch.obs["environment"]["protection_rules"] = [{"type": "branch_policy", "id": 1}]
+    marker_extra_branch.obs["branch_policies"].append({"id": 2, "name": "develop", "type": "branch"})
+    _, report = run_decide(base, obs=marker_extra_branch.obs)
+    assert {"environment_branch_policy", "environment_branch_policy_unverified"} <= codes(report)
+
+    # Reviewers remain a hard refusal even alongside the implicit marker.
+    reviewers_with_marker = copy.deepcopy(base)
+    reviewers_with_marker.obs["environment"]["protection_rules"] = [
+        {"type": "branch_policy", "id": 1},
+        {"type": "required_reviewers", "reviewers": [{"type": "User", "reviewer": {"login": MAINTAINER}}]},
+    ]
+    _, report = run_decide(base, obs=reviewers_with_marker.obs)
+    assert "environment_required_reviewers" in codes(report)
+    assert "environment_unknown_protection_rule" not in codes(report)
+
+    unknown_with_marker = copy.deepcopy(base)
+    unknown_with_marker.obs["environment"]["protection_rules"] = [
+        {"type": "branch_policy", "id": 1},
+        {"type": "future_rule", "value": 1},
+    ]
+    _, report = run_decide(base, obs=unknown_with_marker.obs)
+    assert "environment_unknown_protection_rule" in codes(report)
 
     no_deployment = copy.deepcopy(base)
     no_deployment.obs["deployments"] = []
@@ -731,41 +837,46 @@ def test_environment_proof_uses_real_deployment_and_protection() -> None:
     _, report = run_decide(base, obs=failed_target_job.obs)
     assert {"job_failed", "environment_deployment_status_missing"} <= codes(report)
 
-    missing_reviewer_rule = copy.deepcopy(base)
-    missing_reviewer_rule.obs["environment"]["protection_rules"] = [{"type": "wait_timer", "wait_timer": 0}]
-    _, report = run_decide(base, obs=missing_reviewer_rule.obs)
-    assert "environment_reviewer_rule" in codes(report)
+    # A zero wait timer is tolerated: it cannot gate the maintainer approval.
+    zero_wait_timer = copy.deepcopy(base)
+    zero_wait_timer.obs["environment"]["protection_rules"] = [{"type": "wait_timer", "wait_timer": 0}]
+    findings, report = run_decide(base, obs=zero_wait_timer.obs)
+    assert findings.failures == []
+    assert report["environment_proof"]["protection_rule_types"] == ["wait_timer"]
 
-    wrong_reviewers = copy.deepcopy(base)
-    wrong_reviewers.obs["environment"]["protection_rules"][0]["reviewers"] = [
-        {"type": "User", "reviewer": {"login": "someone-else"}}
+    # Single-maintainer policy: a required_reviewers rule is refused outright.
+    required_reviewers = copy.deepcopy(base)
+    required_reviewers.obs["environment"]["protection_rules"] = [
+        {
+            "type": "required_reviewers",
+            "prevent_self_review": True,
+            "reviewers": [{"type": "User", "reviewer": {"login": MAINTAINER}}],
+        }
     ]
-    _, report = run_decide(base, obs=wrong_reviewers.obs)
-    assert "environment_reviewer_set_mismatch" in codes(report)
+    _, report = run_decide(base, obs=required_reviewers.obs)
+    assert "environment_required_reviewers" in codes(report)
+    assert report["environment_proof"]["required_reviewers"] is True
+    assert report["environment_proof"]["protection_rule_types"] == ["required_reviewers"]
 
-    extra_reviewer = copy.deepcopy(base)
-    extra_reviewer.obs["environment"]["protection_rules"][0]["reviewers"].append(
-        {"type": "User", "reviewer": {"login": "extra-reviewer"}}
-    )
-    _, report = run_decide(base, obs=extra_reviewer.obs)
-    assert "environment_reviewer_set_mismatch" in codes(report)
+    # Unknown rule types and non-zero wait timers fail closed.
+    for rule in (
+        {"type": "required_deployments", "required_deployment_environments": ["prod"]},
+        {"type": "future_rule", "value": 1},
+    ):
+        unknown_rule = copy.deepcopy(base)
+        unknown_rule.obs["environment"]["protection_rules"] = [rule]
+        _, report = run_decide(base, obs=unknown_rule.obs)
+        assert "environment_unknown_protection_rule" in codes(report), rule
 
-    team_reviewer = copy.deepcopy(base)
-    team_reviewer.obs["environment"]["protection_rules"][0]["reviewers"] = [
-        {"type": "Team", "reviewer": {"slug": "release-reviewers"}}
-    ]
-    _, report = run_decide(base, obs=team_reviewer.obs)
-    assert "environment_reviewer_type_unsupported" in codes(report)
+    blocking_wait_timer = copy.deepcopy(base)
+    blocking_wait_timer.obs["environment"]["protection_rules"] = [{"type": "wait_timer", "wait_timer": 30}]
+    _, report = run_decide(base, obs=blocking_wait_timer.obs)
+    assert "environment_wait_timer" in codes(report)
 
-    self_review = copy.deepcopy(base)
-    self_review.obs["environment"]["protection_rules"][0]["prevent_self_review"] = False
-    _, report = run_decide(base, obs=self_review.obs)
-    assert "environment_self_review_allowed" in codes(report)
-
-    self_review_unknown = copy.deepcopy(base)
-    self_review_unknown.obs["environment"]["protection_rules"][0].pop("prevent_self_review")
-    _, report = run_decide(base, obs=self_review_unknown.obs)
-    assert "environment_self_review_allowed" in codes(report)
+    malformed_rule = copy.deepcopy(base)
+    malformed_rule.obs["environment"]["protection_rules"] = ["not-a-rule", {"type": 7}]
+    _, report = run_decide(base, obs=malformed_rule.obs)
+    assert "environment_unknown_protection_rule" in codes(report)
 
     admin_bypass = copy.deepcopy(base)
     admin_bypass.obs["environment"]["can_admins_bypass"] = True
@@ -804,9 +915,46 @@ def test_environment_proof_uses_real_deployment_and_protection() -> None:
     assert {
         "environment_name_mismatch",
         "environment_admin_bypass",
-        "environment_reviewer_rule",
         "environment_branch_policy",
     } <= codes(report)
+
+
+def test_live_environment_shape_with_implicit_branch_policy_rule() -> None:
+    """Fixture mirrors observed live GET /repos/.../environments/<name> shape."""
+    base = build_fixture()
+    live = copy.deepcopy(base)
+    live.obs["environment"]["can_admins_bypass"] = False
+    live.obs["environment"]["deployment_branch_policy"] = {
+        "protected_branches": False,
+        "custom_branch_policies": True,
+    }
+    live.obs["environment"]["protection_rules"] = [{"type": "branch_policy", "id": 46216377}]
+    live.obs["branch_policies"] = [{"id": 99001, "name": "main", "type": "branch"}]
+
+    findings, report = run_decide(base, obs=live.obs)
+    assert findings.failures == []
+    assert report["decision"] == "verified"
+    assert report["environment_proof"] == {
+        "deployment_id": 90001,
+        "deployment_state": "success",
+        "job_id": 7001,
+        "maintainer_login": MAINTAINER,
+        "required_reviewers": False,
+        "protection_rule_types": ["branch_policy"],
+        "branch_policy_rules": 1,
+        "can_admins_bypass": False,
+        "branch_policies": ["main"],
+    }
+
+    # The same live shape with a tolerated zero wait timer also verifies.
+    live_with_wait = copy.deepcopy(live)
+    live_with_wait.obs["environment"]["protection_rules"] = [
+        {"type": "wait_timer", "wait_timer": 0},
+        {"type": "branch_policy", "id": 46216377},
+    ]
+    findings, report = run_decide(base, obs=live_with_wait.obs)
+    assert findings.failures == []
+    assert report["environment_proof"]["protection_rule_types"] == ["branch_policy", "wait_timer"]
 
 
 def _der_length(length: int) -> bytes:
@@ -1015,6 +1163,37 @@ def test_attestation_certificate_environment_schema(monkeypatch, tmp_path: Path)
         assert evidence["ok"] is False
 
 
+def test_approval_json_schema_replaces_reviewers_with_maintainer_and_nonce() -> None:
+    assert contract.APPROVAL_KEYS == (
+        "schema",
+        "kind",
+        "decision",
+        "repository",
+        "source_commit",
+        "workflow_path",
+        "workflow_sha256",
+        "run_id",
+        "run_attempt",
+        "version",
+        "mode",
+        "release_tag",
+        "public_key",
+        "environment_name",
+        "maintainer_login",
+        "dispatch_nonce",
+        "request_id",
+        "checksums_sha256",
+        "unsigned_artifact_id",
+        "unsigned_artifact_digest",
+        "approved_by",
+        "approved_at_utc",
+    )
+    assert "reviewer_logins" not in contract.APPROVAL_KEYS
+    assert contract.SIGN_REQUEST_ENVIRONMENT == "clipper-release-sign-request"
+    assert contract.DISPATCH_TITLE_PREFIX == "Clipper release request "
+    assert contract.NONCE_RE.pattern == r"^[0-9a-f]{32}$"
+
+
 def test_approval_record_is_strict_and_hashed() -> None:
     fixture = build_fixture()
     raw = (json.dumps(fixture.approval) + "\n").encode()
@@ -1030,9 +1209,15 @@ def test_approval_record_is_strict_and_hashed() -> None:
         (lambda obj: obj.update({"workflow_path": ".github/workflows/release.yml"}), "approval_bad_workflow_path"),
         (lambda obj: obj.update({"approved_at_utc": "yesterday"}), "approval_bad_approved_at"),
         (lambda obj: obj.update({"extra": True}), "approval_extra_fields"),
-        (lambda obj: obj.update({"reviewer_logins": []}), "approval_bad_reviewers"),
-        (lambda obj: obj.update({"reviewer_logins": ["bad reviewer"]}), "approval_bad_reviewer"),
-        (lambda obj: obj.update({"reviewer_logins": ["a", "a"]}), "approval_duplicate_reviewer"),
+        (lambda obj: obj.update({"reviewer_logins": ["release-reviewer"]}), "approval_extra_fields"),
+        (lambda obj: obj.pop("maintainer_login"), "approval_missing_fields"),
+        (lambda obj: obj.update({"maintainer_login": ""}), "approval_bad_maintainer"),
+        (lambda obj: obj.update({"maintainer_login": "bad reviewer"}), "approval_bad_maintainer"),
+        (lambda obj: obj.update({"maintainer_login": "a" * 40}), "approval_bad_maintainer"),
+        (lambda obj: obj.update({"dispatch_nonce": "not-a-nonce"}), "approval_bad_dispatch_nonce"),
+        (lambda obj: obj.update({"dispatch_nonce": "A" * 32}), "approval_bad_dispatch_nonce"),
+        (lambda obj: obj.update({"dispatch_nonce": "0" * 31}), "approval_bad_dispatch_nonce"),
+        (lambda obj: obj.update({"environment_name": "clipper-offline-sign-approval"}), "approval_bad_environment"),
         (lambda obj: obj.update({"request_id": "x"}), "approval_bad_request_id"),
         (lambda obj: obj.update({"checksums_sha256": "x"}), "approval_bad_checksums_sha256"),
         (lambda obj: obj.update({"unsigned_artifact_id": 0}), "approval_bad_unsigned_artifact_id"),
@@ -1200,6 +1385,16 @@ def test_static_source_is_read_only_and_keyless() -> None:
     assert 'job.get("environment")' not in contract_src
     assert "environment_deployment_missing" in contract_src
     assert contract.DEPLOYMENT_REFS == ("main", "refs/heads/main")
+    assert contract.SIGN_REQUEST_ENVIRONMENT == "clipper-release-sign-request"
+    assert contract.TOLERATED_PROTECTION_RULE_TYPES == ("branch_policy", "wait_timer")
+    assert "reviewer_logins" not in contract_src
+    assert "maintainer_login" in contract_src and "dispatch_nonce" in contract_src
+    assert "display_title" in contract_src and "triggering_actor" in contract_src
+    assert "environment_required_reviewers" in contract_src
+    assert "environment_unknown_protection_rule" in contract_src
+    assert "environment_branch_policy_rule" in contract_src
+    assert "environment_branch_policy_unverified" in contract_src
+    assert "environment_reviewer_set_mismatch" not in contract_src
     assert 'findings.equal(attestation.get("source_ref"), "refs/heads/main"' in contract_src
     assert "verificationMaterial" in verify_src and "rawBytes" in verify_src
     assert "DeploymentEnvironment" not in verify_src
@@ -1226,6 +1421,10 @@ def test_static_source_is_read_only_and_keyless() -> None:
     assert "read-only" in readme
     assert "gh attestation verify" in readme
     assert "create-exclusive" in readme
+    assert "single-maintainer" in readme
+    assert "maintainer_login" in readme and "dispatch_nonce" in readme
+    assert "Clipper release request" in readme
+    assert "no second reviewer" in readme
 
 
 def _git_repo(tmp_path: Path) -> tuple[Path, str]:

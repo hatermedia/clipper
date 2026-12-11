@@ -12,6 +12,10 @@ detached signature and re-runs QA, and `release-publish.yml` publishes only the
 resulting provenance-verified response. There is no secret fallback and no
 unsigned publication fallback.
 
+The single-maintainer one-command local driver that performs the build, signing
+and response steps is documented under
+[One-command local release driver](#one-command-local-release-driver-single-maintainer).
+
 ## What it adds
 
 | Workflow | Trigger | Permissions | Purpose |
@@ -48,18 +52,23 @@ only; no workflow imports or executes a file from them.
 
 ## Hard prerequisites (not configured by this change)
 
-1. **Protected request environment.** Create `clipper-release-sign-request` with
-   required reviewers and a `main` deployment-branch restriction. Then set
-   repository variable `CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY=true`. The
-   environment needs no signing secret: the key never enters GitHub.
+1. **Protected request environment.** Create `clipper-release-sign-request` with a
+   `main` deployment-branch restriction, no admin bypass and, under the
+   single-maintainer policy, no required reviewers. Then set repository variable
+   `CLIPPER_RELEASE_MAINTAINER` to the exact approved login. That variable is the
+   workflow-side authorization gate: only that actor may dispatch the build,
+   response and publication workflows. The environment needs no signing secret:
+   the key never enters GitHub.
 2. **Protected response approval.** The `release-sign-response` dispatch is a
-   separate manual approval of one exact request/signature pair. It runs
-   read-only, needs no environment secret and has no broker permissions.
+   separate manual approval of one exact request/signature pair, made by the same
+   reviewed maintainer variable. It runs read-only, needs no environment secret
+   and has no broker permissions.
    **Do not store the signing key as a repository or organization secret**, and
    do not create a signing environment secret; there is nothing for it to hold.
 3. **Protected publication environment.** Create `clipper-release-publication`
-   with required reviewers and a `main` deployment-branch restriction. Then set
-   repository variable `CLIPPER_PUBLICATION_ENVIRONMENT_READY=true`.
+   with a `main` deployment-branch restriction (no required reviewers in
+   single-maintainer mode). Then set repository variable
+   `CLIPPER_PUBLICATION_ENVIRONMENT_READY=true`.
 4. **Repository main protection.** Protect `refs/heads/main` (required pull
    requests and reviews, no force pushes or deletion) and restrict who may
    dispatch workflows and merge release-critical changes. This is a GitHub-side
@@ -73,10 +82,10 @@ only; no workflow imports or executes a file from them.
 **Actual setup remains unprovisioned.** At authoring time no protected
 environment, repository variable, signing secret, tag or release existed. This
 change adds no user key steps: no key is generated, imported, stored or
-configured here. The `sign-request-gate` and
-`publication-gate` jobs therefore fail before any privileged job or environment
-reference, so an accidental dispatch cannot look green. Do not set either
-variable until the matching protection exists.
+configured here. The `sign-request-gate` and `publication-gate` jobs therefore
+fail before any privileged job or environment reference, so an accidental
+dispatch cannot look green. Do not set `CLIPPER_RELEASE_MAINTAINER` or
+`CLIPPER_PUBLICATION_ENVIRONMENT_READY` until the matching protection exists.
 
 ### Trusted source binding
 
@@ -88,7 +97,10 @@ re-checks its own dispatch. They require all of:
   and a GitHub-hosted runner;
 - the requested `source_commit` to be a full 40-character lowercase SHA;
 - `source_commit == github.sha`, the exact commit the dispatch selected on
-  `main`.
+  `main`;
+- `github.actor` and `github.triggering_actor` to both be the reviewed
+  `CLIPPER_RELEASE_MAINTAINER`, and the build run title to be exactly
+  `Clipper release request <dispatch_nonce>` with a 32-hex nonce.
 
 Every trusted checkout uses `${{ github.sha }}`, never the dispatched input or
 an artifact-provided ref. A release commit therefore cannot substitute its own
@@ -113,12 +125,14 @@ settings themselves.
 
 An environment name is not a protection boundary. If a workflow references an
 environment that does not exist, GitHub may auto-create it without protection
-rules. The admin-controlled repository variable is an explicit provisioning gate
-that fails the run before the environment is referenced, preventing an accidental
-dispatch from auto-creating and using an unprotected environment. The workflow
-cannot verify protection rules with its token, so the variable is an operator
-attestation, not cryptographic proof. Protect `main` and review changes to
-these workflows and scripts as release-critical.
+rules. The admin-controlled `CLIPPER_RELEASE_MAINTAINER` variable names the one
+approved dispatcher, and the workflow gates fail before any privileged job or
+environment reference when it is missing or does not match the run actor. The
+`CLIPPER_PUBLICATION_ENVIRONMENT_READY` variable is the matching provisioning
+attestation for publication. The workflow cannot verify GitHub-side protection
+rules with its token, so both variables are operator attestations, not
+cryptographic proof. Protect `main` and review changes to these workflows and
+scripts as release-critical.
 
 ## Dispatch: build and request only
 
@@ -175,8 +189,9 @@ downloads the exact request and unsigned artifacts by run and name; verifies the
 request archive zip digest; re-verifies the request attestation with
 `gh attestation verify` and proves the signing certificate's deployment
 environment is `clipper-release-sign-request`; reads the protected environment's
-required-reviewer, no-self-review, no-admin-bypass and exact `main` branch-policy
-rules; selects the single approval deployment for that environment at the
+single-maintainer protection rules (no required reviewers, no admin bypass and
+an exact `main` branch policy, with a zero wait timer tolerated); selects the
+single approval deployment for that environment at the
 original build SHA and proves exactly one successful status URL is the original
 run/job; imports only the signature bytes with
 `import-checksum-signature.ps1`; and re-runs the reviewed static and packaged QA
@@ -271,6 +286,262 @@ The publish job:
    `--clobber`, and never deletes a release. A failure leaves a non-public
    draft.
 
+## One-command local release driver (single maintainer)
+
+Status: **local operator entry, prepared and synthetically tested, never run
+against real GitHub, a real key or a real release.** It is the single command
+that carries one reviewed release from the unsigned hosted build, through the
+existing approved outbound local signer, to the signed hosted QA response. It
+does not replace any workflow, does not add a credential, and cannot publish.
+
+`.github/release/start_release.py` is a local, non-scheduled, one-shot driver.
+It reuses the existing `gh` login for read-only `gh api` GETs and for exactly
+two dispatches:
+
+```powershell
+gh workflow run release-future.yml --ref main
+gh workflow run release-sign-response.yml --ref main
+```
+
+There is no other `gh workflow run`, no publish dispatch, no write API call, no
+tag, release, secret, environment, setting or push mutation, and no execution or
+import of downloaded artifact content. No token, daemon or service is created.
+
+### Exact invocation
+
+With the manager-provisioned local profile in place, one release is three
+explicit authorization inputs:
+
+```powershell
+python .\.github\release\start_release.py `
+  --commit <40-hex reviewed main commit> `
+  --version 0.9.14 `
+  --mode full-only
+```
+
+The profile supplies only the established, reviewed constants: the release
+public key, the maintainer login, both reviewed workflow blob hashes, the
+isolated signer config path, the private run parent, and an optional pinned
+interpreter. It cannot choose the commit, version, mode, compact base pins,
+dispatch nonce or any timeout, and it is not a trust root: every value is
+re-verified against GitHub, the repository source and the signing config.
+
+The flag-only route remains valid and is the fallback when no profile exists:
+
+```powershell
+python .\.github\release\start_release.py `
+  --commit <40-hex main commit> `
+  --version 0.9.14 `
+  --mode full-only `
+  --public-key 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b `
+  --maintainer <reviewed maintainer login> `
+  --producer-workflow-sha256 <reviewed release-future.yml blob SHA-256> `
+  --response-workflow-sha256 <reviewed release-sign-response.yml blob SHA-256> `
+  --work-dir D:\clipper-release `
+  --signer-config D:\clipper-signer\signer-config.json
+```
+
+`--work-dir` (or the profile `run_parent`) is an existing local directory
+outside the repository; the driver creates exactly one private
+`release-<version>-<mode>-<nonce>` child inside it and refuses to reuse it.
+`--signer-config` is the pre-existing approved isolated signing config; the
+driver reads its declared paths and outbox location but never opens, hashes or
+copies the key, the DPAPI blob or the bridge.
+
+For `compact`, add `--base-version`, `--base-release-tag`,
+`--base-manifest-sha256`, `--base-checksums-sha256`,
+`--base-signature-sha256` and `--base-portable-sha256`. For `full-only`, every
+base argument must be absent; the driver refuses a mixed input before any
+GitHub call. A profile never supplies base pins: the compact proof stays an
+explicit release authorization.
+
+`--dispatch-nonce` is optional. When omitted the driver generates a fresh
+32-hex nonce; pass the printed value to the producer and response `run-name`
+conventions below. An existing run with the same nonce or the same response
+identity is refused before dispatch, as is an already-signed version.
+
+### Local profile
+
+The default profile path is
+`%LOCALAPPDATA%\ClipperReleaseSigning\single-maintainer\release-profile.json`.
+It is loaded automatically only when `--profile` is omitted and that file
+exists; `--profile <path>` selects another file and fails if it is missing, and
+`--no-profile` ignores the default entirely. The driver never reads a profile
+from inside the repository and never writes one.
+
+| Key | Value |
+| --- | --- |
+| `schema`, `kind` | `1`, `clipper-release-profile` |
+| `public_key` | exact reviewed 64-hex release public key |
+| `maintainer` | exact reviewed maintainer login |
+| `producer_workflow_sha256` | reviewed `release-future.yml` blob SHA-256 |
+| `response_workflow_sha256` | reviewed `release-sign-response.yml` blob SHA-256 |
+| `signer_config` | absolute isolated signer config path outside the repository |
+| `run_parent` | absolute private run parent outside the repository |
+| `runtime` (optional) | `{ "python": <absolute interpreter path>, "python_sha256": <64-hex> }` |
+
+The profile is strict local JSON: exact key set (no extras), duplicate keys and
+non-finite numbers refused, absolute paths only, 64 KiB cap, no reparse points,
+and it must live outside the repository. A profile value and its CLI flag may
+never coexist; supplying both fails closed with `profile_cli_conflict`. A
+tampered profile fails closed before the build: the workflow hashes must equal
+the blobs at the pinned commit, the public key must equal the single
+`UPDATE_PUBLIC_KEYS` entry at that commit, the maintainer must equal both
+`gh api user` and `CLIPPER_RELEASE_MAINTAINER`, and the optional interpreter
+hash must match the file actually used to launch `sign_approved.py`.
+
+The driver deliberately does not re-read environment protection rules. The
+hosted response and the broker own that proof; GitHub's actual environment
+metadata exposes it as `protection_rules: [{type: "branch_policy", id: ...}]`
+with `deployment_branch_policy` custom main-only, no required reviewers and
+`can_admins_bypass: false`. Adding a second local read would duplicate, and
+could drift from, that verified proof.
+
+### Read-only preflight
+
+`--check` performs the same GitHub reads, pin checks and local shape checks and
+then stops. It writes nothing, reads no key material, invokes no signer and
+dispatches nothing:
+
+```powershell
+python .\.github\release\start_release.py --commit <commit> --version 0.9.14 --mode full-only --check
+```
+
+It fails closed when the `gh` actor is not the reviewed maintainer, the actor
+lacks admin or maintain permission, the repository variable
+`CLIPPER_RELEASE_MAINTAINER` is missing or names a different login, the pinned
+commit is not the current `main` tip, the version is not newer than the latest
+release, the tag or release already exists, either workflow blob hash differs
+from its reviewed pin, the producer does not accept `dispatch_nonce`, the
+source version files or `UPDATE_PUBLIC_KEYS` disagree, a profile value conflicts
+with a CLI flag, the profile is malformed, or the run directory is not new.
+
+### What the run does
+
+1. Verifies the actor from `gh api user`, the repository maintain permission,
+   the configured `CLIPPER_RELEASE_MAINTAINER` variable, the exact `main` tip,
+   the two workflow blob hashes at that commit, the single source public key,
+   the version and release absence, and that the local signing version was not
+   already consumed (`version-<v>.reserve`, outbox sums, or a prior result).
+   A local profile can only confirm those same reviewed constants.
+2. Dispatches `release-future.yml --ref main` once, with `source_commit`,
+   `version`, `mode`, `release_tag`, the compact base pins and the
+   `dispatch_nonce`. The dispatch inputs are recorded first, so an ambiguous
+   failure can never be retried blindly.
+3. Waits within a bounded deadline for exactly one run whose `display_title` is
+   `Clipper release request <dispatch_nonce>`, with `workflow_dispatch`, branch
+   `main`, the pinned `head_sha`, path `release-future.yml`, actor and
+   triggering actor equal to the maintainer, attempt 1 and no previous attempt.
+   Zero, two or a rerun fails closed.
+4. Waits for `completed/success`, then binds the immutable request artifact by
+   exact name `clipper-sign-request-<run_id>-1`, ID, API digest, size, run and
+   `head_sha`. It downloads the archive as data only and proves the embedded
+   `request.json`, checksum bytes and pins against the source commit.
+5. Writes `approval.json` outside the repository, binding the verified
+   maintainer identity, the dispatch nonce and the request. It then invokes the
+   existing local `sign_approved.py` once, which re-verifies everything against
+   GitHub before any key use and signs only the exact checksum bytes.
+6. Reads only the detached `.sig` (129 canonical bytes) and its local result
+   record from the signer outbox. The signature file and checksum bytes are
+   verified in place; they are never copied into the run directory, and the
+   key, blob and bridge are never opened.
+7. Re-checks that `main` still equals the pinned commit, then dispatches
+   `release-sign-response.yml --ref main` once with exactly `build_run_id`,
+   `request_sha256` and `signature_hex`.
+8. Waits for the one run titled `Clipper release response <build_run_id>
+   <request_sha256>` with the same event, branch, commit, path, attempt and
+   no-previous-attempt identity, requires `completed/success`, and requires the
+   four response artifacts (`-signed`, `-qa`, `-qa-packaged`,
+   `clipper-sign-response-<build_run_id>-1`) to exist and match the run. It then
+   reports signed hosted QA success.
+
+Publication remains the separate manual `release-publish` step documented
+above. The driver records `publish_dispatched: false` in its final
+`release-run.json`.
+
+### Workflow run-name contract
+
+The driver matches `display_title` exactly, so the reviewed producer and
+response workflows must set:
+
+- `run-name: Clipper release request ${{ inputs.dispatch_nonce }}` on
+  `release-future.yml`, with a required `dispatch_nonce` input;
+- `run-name: Clipper release response ${{ inputs.build_run_id }} ${{ inputs.request_sha256 }}`
+  on `release-sign-response.yml`.
+
+A missing or different title fails closed as `run_discovery_timeout`; there is
+no name-based fallback.
+
+### Local approval record
+
+The driver writes exactly these keys, sorted, outside the repository:
+
+| Key | Value |
+| --- | --- |
+| `schema`, `kind`, `decision` | `1`, `clipper-sign-request-approval`, `approve` |
+| `repository` | `hatermedia/clipper` |
+| `source_commit` | exact reviewed `main` commit |
+| `workflow_path`, `workflow_sha256` | fixed producer path and its reviewed blob hash |
+| `run_id`, `run_attempt` | verified request run, always `1` |
+| `version`, `mode`, `release_tag`, `public_key` | request pins |
+| `environment_name` | `clipper-release-sign-request` |
+| `maintainer_login` | actor verified from `gh api user` |
+| `dispatch_nonce` | 32-hex nonce of the exact build dispatch |
+| `request_id` | SHA-256 of the exact `request.json` bytes |
+| `checksums_sha256` | SHA-256 of the exact versioned checksum bytes |
+| `unsigned_artifact_id`, `unsigned_artifact_digest` | request unsigned identity |
+| `approved_by`, `approved_at_utc` | maintainer login and UTC approval time |
+
+This is the single-maintainer broker schema: `maintainer_login` and
+`dispatch_nonce` replace the previous multi-reviewer `reviewer_logins` set. The
+local signer's approval validation must accept exactly this key set and
+nothing else; the driver refuses to emit a drifted record.
+
+### Fail-closed behavior
+
+The driver refuses, with no further dispatch, on: a changed `main` tip or
+pinned commit, an old or already released version, an existing tag or release,
+a nonce or response identity that already exists, an ambiguous or rerun run, a
+failed build or response, a truncated run list, a request artifact whose
+name/ID/digest/size/run/head disagree, any pin, schema or approval drift, an
+already consumed signing version, a signer refusal or timeout, non-canonical
+signature bytes, or any response artifact gap. Every write is
+create-exclusive; a failure after the build dispatch leaves a `failure.json`
+naming the stage, and the run directory is never silently reused. There is no
+automatic retry, no unsigned fallback and no partial-state continuation.
+
+### Provisioning that is still needed
+
+- Provision the protected `clipper-release-sign-request` and
+  `clipper-release-publication` environments, `main` protection,
+  `CLIPPER_RELEASE_MAINTAINER` and `CLIPPER_PUBLICATION_ENVIRONMENT_READY`
+  exactly as described above. The driver cannot verify or create those
+  settings.
+- Have the producer and response workflow changes reviewed and merged so the
+  run-name and `dispatch_nonce` contract above holds, then pin their blob
+  hashes for the release commit.
+- Keep the local signer's approval validation on the single-maintainer schema
+  fields above, and keep the existing isolated signer config, pinned bridge and
+  reviewed checkout in place.
+- Provision the local release profile from the exact review merge
+  (`%LOCALAPPDATA%\ClipperReleaseSigning\single-maintainer\release-profile.json`):
+  release public key, maintainer login, both reviewed workflow blob hashes,
+  signer config path, private run parent and optional interpreter pin. The
+  operator then runs only `--commit`, `--version` and `--mode`; there are no key
+  steps for the user and the profile is never copied into the repository.
+  Re-issue the profile whenever the reviewed producer or response workflow
+  changes; an outdated hash fails closed before the build.
+- Exercise one full non-public release end to end, including one real offline
+  signing run and one signed hosted QA response, before treating the driver as
+  release-ready. The synthetic suite covers every refusal path but not a live
+  key, bridge or GitHub run.
+
+Run the synthetic contracts with:
+
+```powershell
+python -m pytest tests/test_release_orchestrator.py -q
+```
+
 ## Preserved existing paths
 
 `release.yml` is untouched. Its tag-push build/publish and its guarded manual
@@ -281,10 +552,12 @@ opt-in.
 
 ## Remaining validation before calling it release-ready
 
-- Provision and review all protected environments and their required reviewers
-  and `main` deployment-branch restriction, then set the two repository
-  variables only after the protections exist. Confirm no signing secret is
-  created anywhere; there is no secret fallback to validate.
+- Provision and review all protected environments and their single-maintainer
+  protection rules (no required reviewers, no admin bypass, exact `main`
+  deployment-branch restriction), then set `CLIPPER_RELEASE_MAINTAINER` and
+  `CLIPPER_PUBLICATION_ENVIRONMENT_READY` only after the protections exist.
+  Confirm no signing secret is created anywhere; there is no secret fallback to
+  validate.
 - Confirm on GitHub that `main` is protected (reviews, no force push/delete) and
   that only intended operators may dispatch. These are external settings; the
   workflow gates are attestations, not proof.

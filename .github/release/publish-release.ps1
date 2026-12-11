@@ -1,9 +1,12 @@
 # Publish one offline-signed, QA-passed release from the exact signing response.
 #
 # Publication is a separate manual workflow behind an admin-controlled
-# repository variable and a GitHub environment. This script never signs, never
-# reads a signing key, never creates a tag, never overwrites an asset, and never
-# publishes without all of:
+# repository variable and a GitHub environment. It is single-maintainer: the
+# dispatch, the response run and the original request run must all trace to the
+# trusted CLIPPER_RELEASE_MAINTAINER (actor and triggering actor), and both runs
+# must carry their exact documented display titles. This script never signs,
+# never reads a signing key, never creates a tag, never overwrites an asset, and
+# never publishes without all of:
 #   * a completed, successful release-sign-response run from main at exactly the
 #     trusted dispatch commit, verified through the GitHub run/job/artifact API;
 #   * the response provenance artifact clipper-sign-response-<build_run_id>-1
@@ -63,6 +66,10 @@ Assert-Hex64 $ExpectedPublicKey 'ExpectedPublicKey'
 $ExpectedPublicKey = $ExpectedPublicKey.ToLowerInvariant()
 $token = Get-EnvValue 'GH_TOKEN'
 Assert-True ([bool]$token) "GH_TOKEN is required for the publication job."
+$maintainer = Get-EnvValue 'EXPECTED_MAINTAINER'
+Assert-True ($maintainer -match '^[A-Za-z0-9-]{1,39}$') "EXPECTED_MAINTAINER is not a GitHub login."
+Assert-True ((Get-EnvValue 'GITHUB_ACTOR') -ieq $maintainer) "The publication dispatch actor is not the trusted maintainer."
+Assert-True ((Get-EnvValue 'GITHUB_TRIGGERING_ACTOR') -ieq $maintainer) "The publication triggering actor is not the trusted maintainer."
 $repo = $script:ExpectedRepository
 
 $releaseDir = Join-Path $SignedRoot 'release'
@@ -138,9 +145,14 @@ Assert-True ([string]$responseRun.event -ceq 'workflow_dispatch') "The published
 Assert-True ([string]$responseRun.status -ceq 'completed') "The published run is not completed."
 Assert-True ([string]$responseRun.conclusion -ceq 'success') "The published run did not succeed."
 Assert-True ([string]$responseRun.run_attempt -ceq '1') "The published run is not the first attempt."
+Assert-True (-not [string]$responseRun.previous_attempt_url) "The published run has a previous attempt URL; only the first attempt is trusted."
 Assert-True ([string]$responseRun.head_branch -ceq 'main') "The published run was not dispatched from main."
 Assert-True ([string]$responseRun.head_sha -ceq $SourceCommit) "The published run head SHA does not match source_commit."
 Assert-True ([string]$responseRun.head_sha -ceq (Get-EnvValue 'GITHUB_SHA')) "The published run head SHA does not match the trusted dispatch commit."
+Assert-True ([string]$responseRun.actor.login -ieq $maintainer) "The published response run actor is not the trusted maintainer '$maintainer'."
+Assert-True ([string]$responseRun.triggering_actor.login -ieq $maintainer) "The published response run triggering actor is not the trusted maintainer '$maintainer'."
+$expectedResponseTitle = "Clipper release response $BuildRunId $RequestSha256"
+Assert-True ([string]$responseRun.display_title -ceq $expectedResponseTitle) "The response run display title is not exactly '$expectedResponseTitle'."
 
 Assert-True ([int]$responseJobs.total_count -le 100) "The response run has more jobs than this publisher can enumerate."
 Assert-True (@($responseJobs.jobs).Count -eq [int]$responseJobs.total_count) "The response run job list is truncated."
@@ -159,8 +171,12 @@ Assert-True ([string]$buildRun.event -ceq 'workflow_dispatch') "The original bui
 Assert-True ([string]$buildRun.status -ceq 'completed') "The original build run is not completed."
 Assert-True ([string]$buildRun.conclusion -ceq 'success') "The original build run did not succeed."
 Assert-True ([string]$buildRun.run_attempt -ceq '1') "The original build run is not the first attempt."
+Assert-True (-not [string]$buildRun.previous_attempt_url) "The original build run has a previous attempt URL; only the first attempt is trusted."
 Assert-True ([string]$buildRun.head_branch -ceq 'main') "The original build run was not dispatched from main."
 Assert-True ([string]$buildRun.head_sha -ceq $SourceCommit) "The original build run head SHA does not match source_commit."
+Assert-True ([string]$buildRun.actor.login -ieq $maintainer) "The original build run actor is not the trusted maintainer '$maintainer'."
+Assert-True ([string]$buildRun.triggering_actor.login -ieq $maintainer) "The original build run triggering actor is not the trusted maintainer '$maintainer'."
+Assert-True ([string]$buildRun.display_title -cmatch '^Clipper release request [0-9a-f]{32}\z') "The original build run display title is not exactly 'Clipper release request <32 lowercase hex>'."
 
 $tag = "$Version-$Mode"
 $provenanceArtifactName = "clipper-sign-response-$BuildRunId-1"
@@ -193,6 +209,7 @@ foreach ($relative in @(
 $responseWorkflowPath = Join-Path $SourceRoot '.github\workflows\release-sign-response.yml'
 $responseWorkflowText = [System.IO.File]::ReadAllText($responseWorkflowPath)
 Assert-True ($responseWorkflowText -match '(?m)^permissions:\s*\r?\n  contents: read\s*\r?\n  actions: read\s*\r?\n  attestations: read\s*$') "The release-sign-response workflow at the trusted source is not exactly read-only."
+Assert-True ($responseWorkflowText.Contains('run-name: Clipper release response ${{ inputs.build_run_id }} ${{ inputs.request_sha256 }}')) "The release-sign-response workflow at the trusted source does not declare the deterministic response run title."
 foreach ($forbidden in @('contents: write', 'CLIPPER_SIGNING_KEY', 'secrets.')) {
     Assert-True (-not $responseWorkflowText.Contains($forbidden)) "The release-sign-response workflow at the trusted source contains '$forbidden'."
 }
@@ -210,6 +227,7 @@ Assert-ExactFields $provenance @(
 ) 'response-provenance.json'
 Assert-ExactFields $provenance.original_build @(
     'run_id', 'run_attempt', 'workflow_id', 'workflow_path', 'head_sha',
+    'actor', 'triggering_actor', 'display_title',
     'sign_request_job_id', 'event', 'branch', 'conclusion'
 ) 'response-provenance.json.original_build'
 Assert-ExactFields $provenance.request @(
@@ -226,7 +244,7 @@ Assert-ExactFields $provenance.attestation @(
 Assert-ExactFields $provenance.environment_protection @(
     'verified', 'environment', 'required_reviewers', 'prevent_self_review',
     'can_admins_bypass', 'branch_policy_name', 'branch_policy_type',
-    'evidence_sha256'
+    'protection_rule_types', 'evidence_sha256'
 ) 'response-provenance.json.environment_protection'
 Assert-ExactFields $provenance.deployment @(
     'verified', 'environment', 'ref', 'source_commit', 'run_id', 'job_id',
@@ -297,6 +315,11 @@ Assert-True ([string]$provenance.original_build.run_attempt -ceq '1') "Response 
 Assert-True ([string]$provenance.original_build.workflow_id -ceq [string]$buildRun.workflow_id) "Response provenance names a different original workflow id."
 Assert-True ([string]$provenance.original_build.workflow_path -ceq '.github/workflows/release-future.yml') "Response provenance original workflow path is not release-future."
 Assert-True ([string]$provenance.original_build.head_sha -ceq $SourceCommit) "Response provenance original build head SHA does not match."
+Assert-True ([string]$provenance.original_build.actor -ceq [string]$buildRun.actor.login) "Response provenance original build actor does not match the API."
+Assert-True ([string]$provenance.original_build.triggering_actor -ceq [string]$buildRun.triggering_actor.login) "Response provenance original build triggering actor does not match the API."
+Assert-True ([string]$provenance.original_build.display_title -ceq [string]$buildRun.display_title) "Response provenance original build display title does not match the API."
+Assert-True ([string]$provenance.original_build.actor -ieq $maintainer) "Response provenance original build actor is not the trusted maintainer."
+Assert-True ([string]$provenance.original_build.triggering_actor -ieq $maintainer) "Response provenance original build triggering actor is not the trusted maintainer."
 Assert-True ([string]$provenance.original_build.sign_request_job_id -cmatch '^[1-9][0-9]*$') "Response provenance sign_request_job_id is not a positive numeric job id."
 Assert-True ([string]$provenance.original_build.event -ceq 'workflow_dispatch') "Response provenance original build was not a manual dispatch."
 Assert-True ([string]$provenance.original_build.branch -ceq 'main') "Response provenance original build was not from main."
@@ -407,19 +430,24 @@ Assert-ExactFields $environmentProtection @(
     'schema', 'kind', 'repository', 'environment', 'required_reviewers',
     'prevent_self_review', 'can_admins_bypass', 'protected_branches',
     'custom_branch_policies', 'branch_policy_name', 'branch_policy_type',
-    'ok', 'verified_at_utc'
+    'protection_rule_types', 'ok', 'verified_at_utc'
 ) 'environment-protection.json'
 Assert-True ([int]$environmentProtection.schema -eq 1) "Unsupported environment protection schema."
 Assert-True ([string]$environmentProtection.kind -ceq 'clipper-sign-request-environment-protection') "Not an environment protection record."
 Assert-True ([string]$environmentProtection.repository -ceq $repo) "Environment protection repository does not match."
 Assert-True ([string]$environmentProtection.environment -ceq 'clipper-release-sign-request') "Environment protection is not for the protected sign-request environment."
-Assert-True ([int]$environmentProtection.required_reviewers -ge 1) "Environment protection proves no required reviewers."
-Assert-StrictTrue $environmentProtection.prevent_self_review "Environment protection does not forbid self review."
+Assert-True ([int]$environmentProtection.required_reviewers -eq 0) "Environment protection is not the branch-only single-maintainer policy: required reviewers must be exactly zero."
+Assert-True ($environmentProtection.prevent_self_review -is [bool] -and $environmentProtection.prevent_self_review -eq $false) "Environment protection prevent_self_review must be exactly false when no reviewers are configured."
 Assert-True ($environmentProtection.can_admins_bypass -is [bool] -and $environmentProtection.can_admins_bypass -eq $false) "Environment protection allows administrator bypass."
 Assert-True ($environmentProtection.protected_branches -is [bool] -and $environmentProtection.protected_branches -eq $false) "Environment protection does not use the exact custom branch policy."
 Assert-True ($environmentProtection.custom_branch_policies -is [bool] -and $environmentProtection.custom_branch_policies -eq $true) "Environment protection does not prove custom branch policies."
 Assert-True ([string]$environmentProtection.branch_policy_name -ceq 'main') "Environment protection branch policy is not main."
 Assert-True ([string]$environmentProtection.branch_policy_type -ceq 'branch') "Environment protection branch policy is not a branch policy."
+$observedRuleTypes = @($environmentProtection.protection_rule_types)
+$allowedRuleTypes = @('branch_policy', 'wait_timer')
+Assert-True (@($observedRuleTypes | Where-Object { $allowedRuleTypes -notcontains $_ }).Count -eq 0) "Environment protection carries a non-tolerated protection rule: $($observedRuleTypes -join ', ')."
+Assert-True (@($observedRuleTypes | Where-Object { $_ -ceq 'branch_policy' }).Count -le 1) "Environment protection carries more than one implicit branch_policy rule."
+Assert-True (@($observedRuleTypes | Where-Object { $_ -ceq 'required_reviewers' }).Count -eq 0) "Environment protection carries a required_reviewers rule; the single-maintainer policy forbids it."
 Assert-StrictTrue $environmentProtection.ok "Environment protection verification did not report ok."
 Assert-StrictTrue $provenance.environment_protection.verified "Response provenance does not prove environment protection."
 Assert-True ([string]$provenance.environment_protection.environment -ceq [string]$environmentProtection.environment) "Response provenance environment protection name does not match the evidence."
@@ -428,6 +456,7 @@ Assert-True ($provenance.environment_protection.prevent_self_review -is [bool] -
 Assert-True ($provenance.environment_protection.can_admins_bypass -is [bool] -and $provenance.environment_protection.can_admins_bypass -eq $environmentProtection.can_admins_bypass) "Response provenance administrator-bypass flag does not match the evidence."
 Assert-True ([string]$provenance.environment_protection.branch_policy_name -ceq [string]$environmentProtection.branch_policy_name) "Response provenance branch policy name does not match the evidence."
 Assert-True ([string]$provenance.environment_protection.branch_policy_type -ceq [string]$environmentProtection.branch_policy_type) "Response provenance branch policy type does not match the evidence."
+Assert-True ((@($provenance.environment_protection.protection_rule_types) -join ',') -ceq (@($environmentProtection.protection_rule_types) -join ',')) "Response provenance protection rule types do not match the evidence."
 Assert-Hex64 ([string]$provenance.environment_protection.evidence_sha256) 'response-provenance.environment_protection.evidence_sha256'
 Assert-True ((Get-Sha256 $environmentProtectionPath) -ceq [string]$provenance.environment_protection.evidence_sha256) "The environment protection evidence does not match the response provenance."
 

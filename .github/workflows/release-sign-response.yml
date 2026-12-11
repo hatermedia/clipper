@@ -1,5 +1,10 @@
 name: release-sign-response
 
+# Deterministic run title the local broker/orchestrator expects. It is derived
+# only from the exact response inputs, so a response run can never be confused
+# with a different build/request pair.
+run-name: Clipper release response ${{ inputs.build_run_id }} ${{ inputs.request_sha256 }}
+
 # Read-only, manual join of an approved offline signature back onto the exact
 # unsigned hosted build that requested it.
 #
@@ -52,11 +57,15 @@ name: release-sign-response
 # clipper-release-sign-request. The approval deployment record and its success
 # status are read from the documented public read-only deployments API without
 # credentials; the status URL must be the exact original run/job URL. The
-# environment protection rules (reviewers, prevent_self_review,
-# can_admins_bypass=false, exact main branch policy) are read from the same
-# public metadata. If any read is unavailable, the workflow fails closed; it
-# does not add long-lived scopes and does not send credentials to arbitrary
-# URLs.
+# environment protection rules (no required reviewers, prevent_self_review
+# absent, can_admins_bypass=false, exact main branch policy) are read from the
+# same public metadata. The protected environment follows the single-maintainer
+# policy: no required reviewers, no admin bypass and an exact custom main-only
+# deployment branch restriction, which the live API reports as an implicit
+# branch_policy structural rule plus the separate branch-policies endpoint. A
+# zero wait timer is tolerated. If any read is unavailable, the workflow fails
+# closed; it does not add long-lived scopes and does not send credentials to
+# arbitrary URLs.
 #
 # Real sign-request runtime proof remains pending: these checks verify the
 # recorded deployment, success status, certificate environment claim and rules,
@@ -93,6 +102,7 @@ concurrency:
 env:
   EXPECTED_REPOSITORY: hatermedia/clipper
   EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+  EXPECTED_MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}
   INPUT_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
   INPUT_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}
   INPUT_SIGNATURE_HEX: ${{ github.event.inputs.signature_hex }}
@@ -115,6 +125,10 @@ jobs:
           if ($env:GITHUB_REPOSITORY -cne $env:EXPECTED_REPOSITORY) { throw "Unexpected repository '$env:GITHUB_REPOSITORY'." }
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw "release-sign-response must run on a GitHub-hosted runner, not '$env:RUNNER_ENVIRONMENT'." }
           if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full lowercase commit SHA." }
+          if ($env:GITHUB_RUN_ATTEMPT -cne '1') { throw "release-sign-response accepts only the first run attempt; this is attempt $env:GITHUB_RUN_ATTEMPT." }
+          if ($env:EXPECTED_MAINTAINER -cnotmatch '^[A-Za-z0-9-]{1,39}$') { throw "CLIPPER_RELEASE_MAINTAINER is not a configured GitHub login." }
+          if ($env:GITHUB_ACTOR -ine $env:EXPECTED_MAINTAINER) { throw "release-sign-response must be dispatched by the trusted maintainer '$env:EXPECTED_MAINTAINER', not '$env:GITHUB_ACTOR'." }
+          if ($env:GITHUB_TRIGGERING_ACTOR -ine $env:EXPECTED_MAINTAINER) { throw "The triggering actor '$env:GITHUB_TRIGGERING_ACTOR' is not the trusted maintainer '$env:EXPECTED_MAINTAINER'." }
           if ($env:INPUT_BUILD_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "build_run_id must be a positive numeric run id." }
           if ($env:INPUT_REQUEST_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw "request_sha256 must be 64 lowercase hex characters." }
           if ($env:INPUT_SIGNATURE_HEX -cnotmatch '^[0-9a-f]{128}$') { throw "signature_hex must be exactly 128 lowercase hex characters." }
@@ -218,6 +232,7 @@ jobs:
             -RequestSha256 $env:INPUT_REQUEST_SHA256 `
             -SourceCommit $env:GITHUB_SHA `
             -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -ExpectedMaintainer $env:EXPECTED_MAINTAINER `
             -RequestRoot (Join-Path $env:RUNNER_TEMP 'request') `
             -RunJsonPath (Join-Path $api 'run.json') `
             -JobsJsonPath (Join-Path $api 'jobs.json') `
@@ -775,6 +790,9 @@ jobs:
               workflow_id   = [string]$requestVerification.build_workflow_id
               workflow_path = [string]$requestVerification.build_workflow_path
               head_sha      = [string]$requestVerification.build_head_sha
+              actor         = [string]$requestVerification.build_actor
+              triggering_actor = [string]$requestVerification.build_triggering_actor
+              display_title = [string]$requestVerification.build_display_title
               sign_request_job_id = [string]$requestVerification.sign_request_job_id
               event         = 'workflow_dispatch'
               branch        = 'main'
@@ -810,6 +828,7 @@ jobs:
               can_admins_bypass     = if ($null -ne $environmentProtection) { $environmentProtection.can_admins_bypass } else { $true }
               branch_policy_name    = if ($null -ne $environmentProtection) { [string]$environmentProtection.branch_policy_name } else { '' }
               branch_policy_type    = if ($null -ne $environmentProtection) { [string]$environmentProtection.branch_policy_type } else { '' }
+              protection_rule_types = if ($null -ne $environmentProtection) { @($environmentProtection.protection_rule_types) } else { @() }
               evidence_sha256       = Get-OptionalSha (Join-Path $response 'environment-protection.json')
             }
             deployment      = [ordered]@{

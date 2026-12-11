@@ -9,6 +9,9 @@
 #     * the original build run is the first completed, successful
 #       workflow_dispatch of release-future.yml from main at exactly the
 #       dispatch commit;
+#     * it was dispatched by the trusted single maintainer (the exact actor and
+#       triggering actor) and its display title is exactly
+#       Clipper release request <32 lowercase hex>;
 #     * its protected `sign-request` job succeeded;
 #     * the small request artifact is named
 #       clipper-sign-request-<run_id>-1, is unexpired, has an exact id/API
@@ -41,9 +44,12 @@
 #       has no environment field.
 #
 #   -Stage environment
-#     * the exact protected environment exists, requires at least one reviewer,
-#       has prevent_self_review enabled, has can_admins_bypass disabled, uses a
-#       custom deployment branch policy, and that policy is exactly main.
+#     * the exact protected environment exists under the single-maintainer
+#       policy: no required reviewers, no admin bypass, and a custom main-only
+#       deployment branch policy. The live API exposes that restriction as an
+#       implicit `branch_policy` structural protection rule (verified here and
+#       via the separate branch-policies endpoint); an optional zero wait timer
+#       is tolerated. Required reviewers and every other rule type are refused.
 #
 # The output is a trusted verification record plus the plan-derived INPUT_*
 # values. The workflow exports those INPUT_* values only after the request has
@@ -67,6 +73,7 @@ param(
     [string]$RequestSha256 = '',
     [string]$SourceCommit = '',
     [string]$ExpectedPublicKey = '',
+    [string]$ExpectedMaintainer = '',
     [string]$RequestRoot = '',
     [string]$RunJsonPath = '',
     [string]$JobsJsonPath = '',
@@ -195,7 +202,7 @@ function Assert-ArtifactMetadata {
 }
 
 if ($Stage -ceq 'request') {
-    foreach ($required in @('BuildRunId', 'RequestSha256', 'SourceCommit', 'ExpectedPublicKey', 'RequestRoot', 'RunJsonPath', 'JobsJsonPath', 'ArtifactsJsonPath', 'WorkflowJsonPath')) {
+    foreach ($required in @('BuildRunId', 'RequestSha256', 'SourceCommit', 'ExpectedPublicKey', 'ExpectedMaintainer', 'RequestRoot', 'RunJsonPath', 'JobsJsonPath', 'ArtifactsJsonPath', 'WorkflowJsonPath')) {
         Assert-True ([bool](Get-Variable -Name $required -ValueOnly)) "-$required is required for -Stage request."
     }
     Assert-ReleaseContext -ForbidSigningKey
@@ -205,6 +212,7 @@ if ($Stage -ceq 'request') {
     Assert-True ($SourceCommit -ceq (Get-EnvValue 'GITHUB_SHA')) "SourceCommit must equal the trusted dispatch commit GITHUB_SHA."
     Assert-Hex64 $ExpectedPublicKey 'ExpectedPublicKey'
     $ExpectedPublicKey = $ExpectedPublicKey.ToLowerInvariant()
+    Assert-True ($ExpectedMaintainer -match '^[A-Za-z0-9-]{1,39}$') "ExpectedMaintainer is not a GitHub login."
 
     Assert-True (Test-Path -LiteralPath $RequestRoot -PathType Container) "RequestRoot is not a directory: $RequestRoot"
     foreach ($path in @($RunJsonPath, $JobsJsonPath, $ArtifactsJsonPath, $WorkflowJsonPath)) {
@@ -231,8 +239,23 @@ if ($Stage -ceq 'request') {
     Assert-True ([string]$run.status -ceq 'completed') "Original run is not completed."
     Assert-True ([string]$run.conclusion -ceq 'success') "Original run did not succeed."
     Assert-True ([string]$run.run_attempt -ceq '1') "Original run is not the first attempt."
+    Assert-True (-not [string]$run.previous_attempt_url) "Original run has a previous attempt URL; only the first attempt is trusted."
     Assert-True ([string]$run.head_branch -ceq 'main') "Original run was not dispatched from main."
     Assert-True ([string]$run.head_sha -ceq $SourceCommit) "Original run head SHA does not equal the response dispatch SHA."
+
+    # Single-maintainer authorization: only the trusted maintainer may have
+    # dispatched the original request, and its title must carry the exact
+    # Clipper release request <32 lowercase hex> dispatch nonce shape. The
+    # broker separately proves the actual local nonce against its own record;
+    # this read-only stage can only correlate the documented title shape.
+    $actor = [string]$run.actor.login
+    $triggeringActor = [string]$run.triggering_actor.login
+    Assert-True ([bool]$actor) "Original run has no actor login."
+    Assert-True ([bool]$triggeringActor) "Original run has no triggering actor login."
+    Assert-True ($actor -ieq $ExpectedMaintainer) "Original run actor '$actor' is not the trusted maintainer '$ExpectedMaintainer'."
+    Assert-True ($triggeringActor -ieq $ExpectedMaintainer) "Original run triggering actor '$triggeringActor' is not the trusted maintainer '$ExpectedMaintainer'."
+    $displayTitle = [string]$run.display_title
+    Assert-True ($displayTitle -cmatch '^Clipper release request [0-9a-f]{32}\z') "Original run display title is not exactly 'Clipper release request <32 lowercase hex>'."
 
     Assert-True ([string]$workflow.name -ceq 'release-future') "The release-future workflow metadata has an unexpected name."
     Assert-True ([string]$workflow.path -ceq '.github/workflows/release-future.yml') "The release-future workflow metadata has an unexpected path."
@@ -331,6 +354,9 @@ if ($Stage -ceq 'request') {
         build_workflow_id         = [string]$workflow.id
         build_workflow_path       = [string]$workflow.path
         build_head_sha            = $SourceCommit
+        build_actor               = $actor
+        build_triggering_actor    = $triggeringActor
+        build_display_title       = $displayTitle
         original_run_verified     = $true
         sign_request_job_verified = $true
         sign_request_job_id       = [string]$signJob.id
@@ -797,25 +823,26 @@ if ($Stage -ceq 'environment') {
     $branchPoliciesJson = Read-JsonFile $BranchPoliciesJsonPath
 
     Assert-True ([string]$environmentJson.name -ceq $ExpectedEnvironment) "The API returned a different environment name."
+    # Single-maintainer policy: the environment is branch-only. It must not
+    # require reviewers (a sole maintainer cannot approve their own deployment).
+    # The live API reports the custom main-only restriction as an implicit
+    # branch_policy structural rule, which is accepted only together with the
+    # separate exact main branch-policies endpoint below. A zero wait timer is
+    # tolerated; required reviewers and every unknown rule type are refused.
     $rules = @($environmentJson.protection_rules)
-    $reviewerRules = @($rules | Where-Object { [string]$_.type -ceq 'required_reviewers' })
-    Assert-True ($reviewerRules.Count -eq 1) "The environment must have exactly one required_reviewers protection rule."
-    $reviewerRule = $reviewerRules[0]
-    Assert-True ($reviewerRule.prevent_self_review -is [bool] -and $reviewerRule.prevent_self_review -eq $true) "prevent_self_review must be exactly true."
-    $reviewers = @($reviewerRule.reviewers)
-    Assert-True ($reviewers.Count -ge 1) "The required_reviewers rule has no reviewers."
-    foreach ($reviewer in $reviewers) {
-        Assert-True ([string]$reviewer.type -cin @('User', 'Team')) "A required reviewer is not a User or Team."
-        Assert-True ($null -ne $reviewer.reviewer) "A required reviewer has no reviewer identity."
-        Assert-True ([string]$reviewer.reviewer.id -cmatch '^[1-9][0-9]*$') "A required reviewer has no positive numeric identity."
-        $name = ''
-        foreach ($field in @('login', 'name', 'slug')) {
-            if ($null -ne $reviewer.reviewer.PSObject.Properties[$field]) {
-                $candidate = [string]$reviewer.reviewer.$field
-                if ($candidate) { $name = $candidate; break }
-            }
-        }
-        Assert-True ([bool]$name) "A required reviewer has no nonempty login, name or slug."
+    $ruleTypes = @($rules | ForEach-Object { [string]$_.type })
+    $allowedRuleTypes = @('branch_policy', 'wait_timer')
+    $unsupportedRules = @($ruleTypes | Where-Object { $allowedRuleTypes -notcontains $_ })
+    Assert-True ($unsupportedRules.Count -eq 0) "The environment must have no required reviewers and only the structural branch_policy rule plus an optional zero wait timer; found: $($unsupportedRules -join ', ')."
+    $branchRules = @($rules | Where-Object { [string]$_.type -ceq 'branch_policy' })
+    Assert-True ($branchRules.Count -le 1) "The environment reports more than one implicit branch_policy protection rule."
+    foreach ($branchRule in $branchRules) {
+        Assert-True ([string]$branchRule.id -cmatch '^[1-9][0-9]*$') "The implicit branch_policy protection rule has no positive numeric id."
+    }
+    $waitRules = @($rules | Where-Object { [string]$_.type -ceq 'wait_timer' })
+    Assert-True ($waitRules.Count -le 1) "The environment reports more than one wait_timer protection rule."
+    foreach ($waitRule in $waitRules) {
+        Assert-True ($waitRule.wait_timer -is [int] -and $waitRule.wait_timer -eq 0) "The environment wait_timer must be exactly zero."
     }
 
     Assert-True ($environmentJson.can_admins_bypass -is [bool]) "The environment API did not report can_admins_bypass; refusing to assume it is false."
@@ -835,18 +862,19 @@ if ($Stage -ceq 'environment') {
         kind                  = 'clipper-sign-request-environment-protection'
         repository            = $repo
         environment           = $ExpectedEnvironment
-        required_reviewers    = $reviewers.Count
-        prevent_self_review   = $true
+        required_reviewers    = 0
+        prevent_self_review   = $false
         can_admins_bypass     = $false
         protected_branches    = $false
         custom_branch_policies = $true
         branch_policy_name    = [string]$policies[0].name
         branch_policy_type    = [string]$policies[0].type
+        protection_rule_types = $ruleTypes
         ok                    = $true
         verified_at_utc       = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
     }
     Write-JsonFile (Join-Path $OutDir 'environment-protection.json') $verification
-    Write-Host "Verified environment ${ExpectedEnvironment}: reviewer gate, no self-review, no admin bypass, exact main policy."
+    Write-Host "Verified environment ${ExpectedEnvironment}: branch-only single-maintainer policy, no required reviewers, no admin bypass, exact main policy."
     exit 0
 }
 

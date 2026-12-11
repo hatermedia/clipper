@@ -3,6 +3,11 @@
 Status: **verification-only. Prepared and synthetically tested; never run
 against a real request, real key, real release, or real GitHub run.**
 
+This directory implements a **single-maintainer** policy: one explicit local
+approval command authorizes exactly one version+commit, with no second reviewer.
+The maintainer login and a per-request dispatch nonce replace the former
+reviewer set. The approval is still independent local data, not a request claim.
+
 This directory is data-only local tooling for the operator's signing machine.
 It is not executed by any hosted workflow, it has no inbound listener, and it
 never mutates GitHub: no upload, no dispatch, no comment, no tag/release write,
@@ -27,26 +32,33 @@ calls are deterministic GETs through `gh api` and the official
 The request is a claim. It is accepted only when every claim is independently
 reproduced:
 
-1. **Local root pin.** A local approval record (`schema=1`,
+1. **Local root pin (single maintainer).** A local approval record (`schema=1`,
    `kind=clipper-sign-request-approval`, `decision=approve`) supplies the exact
    GitHub `main` commit, version, run id and attempt, release tag, public key,
-   review environment name, the named reviewer login set, the exact request ID,
-   checksums SHA-256, unsigned artifact id/digest, and the **exact SHA-256 of the
-   reviewed producer workflow file** at that commit. The producer path itself is
-   fixed to `.github/workflows/release-future.yml`, so no approval can redirect
-   verification to a different workflow. The record must live outside the
-   repository, and its exact bytes are hashed into the report. The CLI repeats
-   the security-critical values; both copies must agree before any network call.
+   the fixed review environment name, the single `maintainer_login` and the
+   `dispatch_nonce`, the exact request ID, checksums SHA-256, unsigned artifact
+   id/digest, and the **exact SHA-256 of the reviewed producer workflow file**
+   at that commit. This record is the one-shot authorization: one explicit local
+   command approves exactly one version+commit, and no second reviewer exists.
+   The producer path itself is fixed to `.github/workflows/release-future.yml`
+   and the environment to `clipper-release-sign-request`, so no approval can
+   redirect verification. The record must live outside the repository, and its
+   exact bytes are hashed into the report. The CLI repeats the security-critical
+   values; both copies must agree before any network call.
 2. **GitHub source truth.** The pinned commit must be the current
    `repos/hatermedia/clipper/commits/main` tip. The release process deliberately
    freezes `main` between build and import for this first rollout; a moved tip is
    a refusal, not an ancestry check. At that commit the workflow file hash,
    `src/clipper/__init__.py` version, `pyproject.toml` version, release notes,
    and the single `UPDATE_PUBLIC_KEYS` entry must match the pins.
-3. **Real run.** The run is a completed, successful `workflow_dispatch` on
-   `refs/heads/main`, attempt 1, with no prior attempt, the exact head SHA and
-   workflow path. No job failed or was cancelled.
-4. **Deployment-bound review environment.** The jobs API has no environment
+3. **Real single-maintainer run.** The run is a completed, successful
+   `workflow_dispatch` on `refs/heads/main`, attempt 1, with no prior attempt,
+   the exact head SHA and workflow path. Both `actor.login` and
+   `triggering_actor.login` must equal the approved `maintainer_login`, and the
+   run's `display_title` must be exactly
+   `Clipper release request <dispatch_nonce>` with a 32-character lowercase hex
+   nonce. No job failed or was cancelled.
+4. **Single-maintainer deployment environment.** The jobs API has no environment
    field, so the proof is a real deployment record: environment name, approved
    SHA, and the deployment ref. GitHub returns the literal branch `main` for
    environment deployments (verified live); the fully qualified
@@ -54,12 +66,19 @@ reproduced:
    refused. A successful deployment status must carry the exact run URL or
    exact run/job URL (`log_url` or `target_url`); a job URL additionally
    requires that job to be completed/successful. Protection is then read from
-   the environment record: exactly one `required_reviewers` rule with exactly
-   the locally approved User login set, `prevent_self_review: true`,
-   `can_admins_bypass: false`, and an exact custom branch policy containing only
-   `main` (protected-branches mode is refused). Independently, the single
-   cryptographically verified result matching the exact `request.json` digest
-   must carry the DER leaf certificate at
+   the environment record: `can_admins_bypass: false`, an exact custom branch
+   policy containing only `main` (protected-branches mode is refused), and
+   **no** `required_reviewers` rule, because the single maintainer is the only
+   approver. The live API also returns one implicit `branch_policy` protection
+   rule for that custom policy; at most one such marker is tolerated, and only
+   because the custom policy and the exact `main` branch list are independently
+   read and verified (a marker without them, or a duplicate, is refused). A zero
+   `wait_timer` is tolerated; any other or malformed protection rule type is
+   refused as unknown/unsafe, and the observed rule types plus the observed
+   required-reviewer and branch-policy-marker counts are reported even on
+   refusal. Independently,
+   the single cryptographically verified result matching the exact
+   `request.json` digest must carry the DER leaf certificate at
    `attestation.bundle.verificationMaterial.certificate.rawBytes`; the broker
    decodes standard base64 and strictly parses DER to read Fulcio OID
    `1.3.6.1.4.1.57264.1.23`. The human summary is never used, and there is no
@@ -108,7 +127,11 @@ The producer (`release-future.yml` → `sign-request` job) runs from `main` via
 `workflow_dispatch` on a GitHub-hosted Windows runner in the protected
 `clipper-release-sign-request` environment, attests only `request.json` with
 `actions/attest-build-provenance`, and uploads only those three small data
-files. Its request run is the run ID the operator pins.
+files. Its request run is the run ID the operator pins. The separate
+orchestrator performs the existing `gh workflow run` dispatch (with the run
+title `Clipper release request <dispatch_nonce>`), so the original run's
+`actor`/`triggering_actor` are the maintainer; this broker never dispatches, and
+uses no token beyond read-only GETs.
 
 ## Operator usage
 
@@ -132,7 +155,8 @@ local IO could not be read. The report is created exclusively and never
 overwritten.
 
 Approval record example (stored outside the repository, from local secure data,
-not from GitHub):
+not from GitHub). One explicit local approval command writes this record and
+covers exactly one version+commit; there is no second reviewer:
 
 ```json
 {
@@ -150,7 +174,8 @@ not from GitHub):
   "release_tag": "v0.9.14",
   "public_key": "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
   "environment_name": "clipper-release-sign-request",
-  "reviewer_logins": ["<approved-reviewer-login>"],
+  "maintainer_login": "<approved-maintainer-login>",
+  "dispatch_nonce": "<32-hex nonce used for the exact run title>",
   "request_id": "<64-hex SHA-256 of the exact request.json>",
   "checksums_sha256": "<64-hex SHA-256 of the exact versioned sums>",
   "unsigned_artifact_id": 123456789,
@@ -162,18 +187,20 @@ not from GitHub):
 
 ## Current live state: fail closed
 
-Verification is expected to reject a live request today, and that is correct:
+Verification is expected to reject a live request until the single-maintainer
+settings exist, and that is correct:
 
-- this repository has no independently enabled environment branch policy yet;
-- the protected `clipper-release-sign-request` environment (exact reviewer set,
-  self-review prevention, admin bypass disabled, exact `main` custom policy)
-  does not exist yet, so no real producer run can produce the required
-  deployment proof;
-- no producer run/attestation has been approved by an operator yet.
+- the protected `clipper-release-sign-request` environment (custom `main`-only
+  deployment policy, admin bypass disabled, no required-reviewer rule) must
+  exist before a real producer run can produce the required deployment proof;
+- the orchestrator must dispatch one exact run with the approved run title, and
+  that run's actor/triggering actor must be the approved maintainer;
+- no producer run/attestation has been approved by the maintainer yet.
 
-Add the protected review environment with those exact settings, merge the
-reviewed producer path, and approve one exact run before expecting a live pass.
-The verifier is not a substitute for those repository settings.
+Add the protected single-maintainer environment with those exact settings,
+merge the reviewed producer path, and approve one exact run (version, commit,
+request ID, checksums, unsigned artifact, and dispatch nonce) before expecting a
+live pass. The verifier is not a substitute for those repository settings.
 
 ## Optional handoff (not executed here)
 
@@ -277,11 +304,18 @@ credential, upload, dispatch, response, or scheduled task is involved.
 
 ### Settings that remain required before a real run
 
-- Protected `clipper-release-sign-request` environment with exactly the locally
-  approved reviewer login set, `prevent_self_review` enabled, admin bypass
-  disabled, and an exact custom deployment policy containing only `main`; the
-  repository variable gate is set only after that. The environment record must
-  expose these fields or verification fails closed.
+- Protected `clipper-release-sign-request` environment with admin bypass
+  disabled, no `required_reviewers` rule (single-maintainer policy), and an exact
+  custom deployment policy containing only `main`; the API's one implicit
+  `branch_policy` rule and a zero wait timer are the only other rules tolerated,
+  and unknown rule types, duplicates, or a marker without the verified custom
+  policy are refused. The repository variable gate is set only after that. The
+  environment record must expose these fields or verification fails closed.
+- The maintainer's explicit local approval command for exactly one version,
+  commit, request ID, checksums, unsigned artifact pins, and dispatch nonce. The
+  approval replaces the reviewer set; no second reviewer is required. The
+  orchestrator must dispatch only that exact run from `main`, with the approved
+  run title, as the approved maintainer.
 - A separately created isolated config on the signing machine with the reviewed
   bridge and `dpapi.py` hashes, absolute runtime paths, and secure ACLs on
   temp/journal/outbox. The blob path is recorded only by location, never by
@@ -291,11 +325,10 @@ credential, upload, dispatch, response, or scheduled task is involved.
   `--repo-root`, which is only the read-only verification checkout.
 - An authenticated `gh` session for read-only verification (including
   deployments and environment protection records; a token that cannot read them
-  fails closed) and an independent review identity/sign-off for the exact run,
-  commit, version, request ID, checksums, and unsigned artifact pins. On this
-  public repository the three metadata APIs (environment, branch policy,
-  deployment/status) were confirmed readable anonymously; no permission
-  expansion is required or requested.
+  fails closed). On this public repository the three metadata APIs (environment,
+  branch policy, deployment/status) were confirmed readable anonymously; no
+  permission expansion is required or requested. The broker never dispatches
+  and needs no write token.
 
 ## Deliberate limits
 
@@ -317,5 +350,7 @@ credential, upload, dispatch, response, or scheduled task is involved.
 - The environment health check needs a token that can read the environment's
   `protection_rules`. A permission failure exits `3` (cannot prove health); it
   is never treated as a pass.
-- No repository hardening changes, stale branch cleanup, or new policies are
-  made here.
+- The single-maintainer proof checks the original run's dispatcher identity and
+  run title; it does not replace GitHub account security, branch protection on
+  `main`, or the maintainer's own key custody. No repository hardening changes,
+  stale branch cleanup, or new policies are made here.

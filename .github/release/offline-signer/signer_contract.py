@@ -38,11 +38,26 @@ DEPLOYMENT_REFS = ("main", "refs/heads/main")
 # SHA-256 at the approved commit; the path itself is fixed here so no approval
 # can redirect the verifier to a different workflow.
 PRODUCER_WORKFLOW_PATH = ".github/workflows/release-future.yml"
+# The one protected review environment under the single-maintainer policy. Like
+# the producer path it is fixed here so no approval can redirect the proof, and
+# the environment must be protected without required reviewers.
+SIGN_REQUEST_ENVIRONMENT = "clipper-release-sign-request"
+# A workflow_dispatch run carries the operator-chosen run title. The single
+# maintainer dispatches with this exact title carrying the approved nonce; the
+# broker only reads and compares it.
+DISPATCH_TITLE_PREFIX = "Clipper release request "
+# Protection practice for a single-maintainer environment: no required
+# reviewers, no admin bypass, custom main-only deployment policy. The live
+# environment API returns one implicit `branch_policy` protection rule for that
+# custom policy; it is tolerated (at most one) only because the policy is
+# independently read from `deployment_branch_policy` and the branch-policy list.
+# A zero wait timer is also tolerated; every other rule type is refused.
+TOLERATED_PROTECTION_RULE_TYPES = ("branch_policy", "wait_timer")
 
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-ENVIRONMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 LOGIN_RE = re.compile(r"^[A-Za-z0-9-]{1,39}$")
 DEPLOYMENT_JOB_LOG_URL_RE = re.compile(
     r"^https://github\.com/" + re.escape(REPOSITORY) + r"/actions/runs/(\d+)/job/(\d+)$"
@@ -89,7 +104,8 @@ APPROVAL_KEYS = (
     "release_tag",
     "public_key",
     "environment_name",
-    "reviewer_logins",
+    "maintainer_login",
+    "dispatch_nonce",
     "request_id",
     "checksums_sha256",
     "unsigned_artifact_id",
@@ -236,15 +252,11 @@ def validate_approval(value: Any) -> dict[str, Any]:
     _require(value["mode"] in MODES, "approval_bad_mode")
     _require(value["release_tag"] == f"v{value['version']}", "approval_bad_release_tag")
     _require(isinstance(value["public_key"], str) and bool(HEX64_RE.fullmatch(value["public_key"])), "approval_bad_public_key")
-    _require(isinstance(value["environment_name"], str) and bool(ENVIRONMENT_RE.fullmatch(value["environment_name"])), "approval_bad_environment")
-    reviewers = value["reviewer_logins"]
-    _require(isinstance(reviewers, list) and 0 < len(reviewers) <= 32, "approval_bad_reviewers")
-    assert isinstance(reviewers, list)
-    normalized = []
-    for login in reviewers:
-        _require(isinstance(login, str) and bool(LOGIN_RE.fullmatch(login)), "approval_bad_reviewer")
-        normalized.append(login.lower())
-    _require(len(set(normalized)) == len(normalized), "approval_duplicate_reviewer")
+    _require(value["environment_name"] == SIGN_REQUEST_ENVIRONMENT, "approval_bad_environment")
+    maintainer = value["maintainer_login"]
+    _require(isinstance(maintainer, str) and bool(LOGIN_RE.fullmatch(maintainer)), "approval_bad_maintainer")
+    nonce = value["dispatch_nonce"]
+    _require(isinstance(nonce, str) and bool(NONCE_RE.fullmatch(nonce)), "approval_bad_dispatch_nonce")
     _require(isinstance(value["request_id"], str) and bool(HEX64_RE.fullmatch(value["request_id"])), "approval_bad_request_id")
     _require(isinstance(value["checksums_sha256"], str) and bool(HEX64_RE.fullmatch(value["checksums_sha256"])), "approval_bad_checksums_sha256")
     _require(_is_int(value["unsigned_artifact_id"]) and value["unsigned_artifact_id"] > 0, "approval_bad_unsigned_artifact_id")
@@ -456,6 +468,16 @@ def _workflow_identity(value: Any) -> str | None:
     return text.lstrip("/")
 
 
+def _login(value: Any) -> str | None:
+    """Fold a GitHub login for comparison; GitHub logins are case-insensitive."""
+    return value.lower() if isinstance(value, str) else None
+
+
+def _nested_login(value: Any) -> str | None:
+    """Read a login from an actor object, folding case; never trust the shape."""
+    return _login(value.get("login")) if isinstance(value, dict) else None
+
+
 @dataclass
 class Findings:
     failures: list[dict[str, str]] = field(default_factory=list)
@@ -559,6 +581,25 @@ def _check_run(findings: Findings, request: dict[str, Any], pins: dict[str, Any]
     findings.check(not run.get("previous_attempt_url"), "run_rerun_detected")
     findings.equal((run.get("repository") or {}).get("full_name"), pins.get("repository"), "run_repository_mismatch")
 
+    # Single-maintainer authorization: the original run must have been dispatched
+    # by the approved maintainer (actor and triggering actor), with the exact
+    # approved dispatch nonce embedded in the run title. The broker only reads
+    # these fields; the separate orchestrator performs the dispatch.
+    maintainer = _login(pins.get("maintainer_login"))
+    findings.equal(_nested_login(run.get("actor")), maintainer, "run_actor_mismatch")
+    findings.equal(
+        _nested_login(run.get("triggering_actor")),
+        maintainer,
+        "run_triggering_actor_mismatch",
+    )
+    nonce = pins.get("dispatch_nonce")
+    expected_title = (
+        f"{DISPATCH_TITLE_PREFIX}{nonce}"
+        if isinstance(nonce, str) and NONCE_RE.fullmatch(nonce)
+        else None
+    )
+    findings.equal(run.get("display_title"), expected_title, "run_display_title_mismatch")
+
 
 def _check_environment_proof(findings: Findings, pins: dict[str, Any], obs: dict[str, Any]) -> dict[str, Any]:
     """Bind the run to a real deployment in the approved environment.
@@ -624,37 +665,72 @@ def _check_environment_proof(findings: Findings, pins: dict[str, Any], obs: dict
     environment = obs.get("environment") or {}
     findings.equal(environment.get("name"), name, "environment_name_mismatch")
     findings.check(environment.get("can_admins_bypass") is False, "environment_admin_bypass")
+
+    # Single-maintainer protection practice: no required reviewers and no other
+    # rule that could gate or bypass the maintainer approval. A zero wait timer
+    # is tolerated; any other or malformed rule type is refused. The observed
+    # rule types are reported even when the decision is a refusal.
     rules = environment.get("protection_rules")
     rules = rules if isinstance(rules, list) else []
-    reviewer_rules = [rule for rule in rules if isinstance(rule, dict) and rule.get("type") == "required_reviewers"]
-    findings.equal(len(reviewer_rules), 1, "environment_reviewer_rule")
-    rule = reviewer_rules[0] if len(reviewer_rules) == 1 else {}
-    entries = rule.get("reviewers") if isinstance(rule.get("reviewers"), list) else []
-    logins: list[str] = []
-    unsupported = False
-    for entry in entries:
-        if not isinstance(entry, dict) or entry.get("type") != "User" or not isinstance(entry.get("reviewer"), dict):
-            unsupported = True
+    observed_rule_types: list[str] = []
+    required_reviewers = False
+    blocking_wait_timer = False
+    branch_policy_rules = 0
+    unknown_rule = False
+    for rule in rules:
+        if not isinstance(rule, dict) or not isinstance(rule.get("type"), str):
+            unknown_rule = True
             continue
-        login = entry["reviewer"].get("login")
-        if not isinstance(login, str):
-            unsupported = True
-            continue
-        logins.append(login.lower())
-    findings.check(not unsupported, "environment_reviewer_type_unsupported")
-    approved_reviewers = sorted(login.lower() for login in pins.get("reviewer_logins") or [])
-    findings.check(sorted(logins) == approved_reviewers, "environment_reviewer_set_mismatch")
-    findings.check(rule.get("prevent_self_review") is True, "environment_self_review_allowed")
+        rule_type = rule["type"]
+        observed_rule_types.append(rule_type)
+        if rule_type == "required_reviewers":
+            required_reviewers = True
+        elif rule_type == "wait_timer":
+            wait_timer = rule.get("wait_timer")
+            if type(wait_timer) is not int or wait_timer != 0:
+                blocking_wait_timer = True
+        elif rule_type == "branch_policy":
+            # Implicit marker for the custom deployment policy. Its authority is
+            # the independently fetched deployment_branch_policy and branch list
+            # verified below; the marker itself is not trusted.
+            branch_policy_rules += 1
+        else:
+            unknown_rule = True
+    findings.check(
+        not required_reviewers,
+        "environment_required_reviewers",
+        "single-maintainer policy forbids required reviewers",
+    )
+    findings.check(not blocking_wait_timer, "environment_wait_timer", f"rules={sorted(set(observed_rule_types))}")
+    findings.check(
+        not unknown_rule,
+        "environment_unknown_protection_rule",
+        f"rules={sorted(set(observed_rule_types))}, tolerated={list(TOLERATED_PROTECTION_RULE_TYPES)}",
+    )
 
     policy = environment.get("deployment_branch_policy") or {}
+    custom_policy = policy.get("custom_branch_policies") is True and policy.get("protected_branches") is False
     findings.check(
-        policy.get("custom_branch_policies") is True and policy.get("protected_branches") is False,
+        custom_policy,
         "environment_branch_policy",
         f"custom={policy.get('custom_branch_policies')!r} protected={policy.get('protected_branches')!r}",
     )
     branches = obs.get("branch_policies") if isinstance(obs.get("branch_policies"), list) else []
     names = [entry.get("name") for entry in branches if isinstance(entry, dict) and entry.get("type") == "branch"]
     findings.equal(names, ["main"], "environment_branch_policy")
+
+    # At most one implicit branch_policy rule may accompany the independently
+    # verified custom main-only policy; duplicates or any other coupling fail.
+    findings.check(
+        branch_policy_rules <= 1,
+        "environment_branch_policy_rule",
+        f"count={branch_policy_rules}",
+    )
+    findings.check(
+        branch_policy_rules == 0 or (custom_policy and names == ["main"]),
+        "environment_branch_policy_unverified",
+        "implicit branch_policy rule requires the independently verified custom main-only policy",
+    )
 
     if selected is None:
         return {}
@@ -663,8 +739,10 @@ def _check_environment_proof(findings: Findings, pins: dict[str, Any], obs: dict
         "deployment_id": deployment.get("id"),
         "deployment_state": status.get("state"),
         "job_id": job_id,
-        "reviewer_logins": sorted(logins),
-        "prevent_self_review": rule.get("prevent_self_review"),
+        "maintainer_login": _login(pins.get("maintainer_login")),
+        "required_reviewers": required_reviewers,
+        "protection_rule_types": sorted(set(observed_rule_types)),
+        "branch_policy_rules": branch_policy_rules,
         "can_admins_bypass": environment.get("can_admins_bypass"),
         "branch_policies": names,
     }
@@ -825,6 +903,8 @@ def decide(
         "release_tag": pins.get("release_tag"),
         "public_key": pins.get("public_key"),
         "environment": pins.get("environment_name"),
+        "maintainer_login": _login(pins.get("maintainer_login")),
+        "dispatch_nonce": pins.get("dispatch_nonce"),
         "environment_proof": environment_proof,
         "approval_sha256": approval_sha256,
         "request_artifact": {

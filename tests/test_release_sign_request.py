@@ -8,6 +8,7 @@ for the later response wave; this file only covers the request producer.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -38,6 +39,10 @@ CANONICAL_KEYS = (
     "checksums_sha256",
 )
 
+DISPATCH_TITLE = "Clipper release request ${{ inputs.dispatch_nonce }}"
+NONCE_RE = "^[0-9a-f]{32}$"
+LOGIN_RE = "^[A-Za-z0-9]+(-[A-Za-z0-9]+)*$"
+
 
 def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
@@ -64,6 +69,25 @@ def _step_run(workflow: str, step_name: str) -> str:
     return "\n".join(body)
 
 
+def _request_map(script: str) -> str:
+    match = re.search(r"\$request = \[ordered\]@\{(.*?)\n\}", script, re.S)
+    assert match, "the request shape is not a flat ordered map"
+    return match.group(1)
+
+
+def _workflow_input_names(workflow: str) -> list[str]:
+    match = re.search(r"(?ms)^  workflow_dispatch:\n    inputs:\n(.*?)^permissions:", workflow)
+    assert match, "the workflow_dispatch inputs block is missing"
+    return re.findall(r"(?m)^      ([a-z0-9_]+):$", match.group(1))
+
+
+def _preflight_python(workflow: str) -> str:
+    step = _step_run(workflow, "Preflight the exact protected request environment metadata")
+    start = step.index("<<'PY'\n") + len("<<'PY'\n")
+    end = step.index("\nPY", start)
+    return step[start:end]
+
+
 def test_workflow_is_request_only_and_holds_no_signing_key() -> None:
     workflow = _read(FUTURE)
     assert "\n  sign:\n" not in workflow
@@ -73,8 +97,7 @@ def test_workflow_is_request_only_and_holds_no_signing_key() -> None:
     assert "sign-checksums.ps1" not in _job_block(workflow, "sign-request")
 
     request = _job_block(workflow, "sign-request")
-    assert "environment:" in request
-    assert "clipper-release-sign-request" in request
+    assert "environment:\n      name: clipper-release-sign-request" in request
     assert "contents: write" not in request
     assert "id-token: write" in request
     assert "attestations: write" in request
@@ -91,13 +114,50 @@ def test_workflow_is_request_only_and_holds_no_signing_key() -> None:
     assert "ref: ${{ github.sha }}" in build
 
 
-def test_readiness_gate_requires_exact_context_and_attempt_one() -> None:
+def test_dispatch_nonce_is_required_and_sets_the_exact_run_title() -> None:
+    workflow = _read(FUTURE)
+    assert len(re.findall(r"(?m)^run-name:", workflow)) == 1
+    assert DISPATCH_TITLE in workflow
+    assert workflow.index("run-name:") < workflow.index("\non:\n")
+
+    match = re.search(r"(?ms)^      dispatch_nonce:\n(.*?)^\npermissions:", workflow)
+    assert match, "the required dispatch_nonce input is missing"
+    input_block = match.group(1)
+    assert "required: true" in input_block
+    assert "type: string" in input_block
+    assert "32 lowercase hex" in input_block
+    assert "INPUT_DISPATCH_NONCE: ${{ github.event.inputs.dispatch_nonce }}" in workflow
+
+    # The nonce is the only title component, so the broker can correlate one
+    # exact immutable display_title rather than trusting a request self-claim.
+    assert "dispatch_nonce" not in _request_map(_read(REQUEST_SCRIPT)).lower()
+    assert "\n    run-name:" not in _job_block(workflow, "plan")
+    assert "\n    run-name:" not in _job_block(workflow, "build")
+    assert "\n    run-name:" not in _job_block(workflow, "sign-request")
+
+
+def test_authorization_gate_pins_actor_and_rejects_readiness_variable() -> None:
     workflow = _read(FUTURE)
     gate = _job_block(workflow, "sign-request-gate")
     assert "needs: trusted-source" in gate
     assert "\n    environment:" not in gate  # the gate must not auto-create an environment
-    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in gate
-    assert "clipper-release-sign-request" in gate
+    assert "ACTOR: ${{ github.actor }}" in gate
+    assert "TRIGGERING_ACTOR: ${{ github.triggering_actor }}" in gate
+    assert "MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}" in gate
+    assert "DISPATCH_NONCE: ${{ github.event.inputs.dispatch_nonce }}" in gate
+    assert NONCE_RE in gate
+    assert LOGIN_RE in gate
+    assert "tr '[:upper:]' '[:lower:]'" in gate
+    assert '"$ACTOR_LOGIN" != "$MAINTAINER_LOGIN"' in gate
+    assert '"$TRIGGERING_LOGIN" != "$MAINTAINER_LOGIN"' in gate
+    assert 'for IDENTITY in "$ACTOR" "$TRIGGERING_ACTOR"; do' in gate
+    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" not in workflow
+    # The workflow must never configure a required_reviewers rule; the separate
+    # environment preflight rejects one if it exists on GitHub.
+    assert "reviewers:" not in gate
+    assert "clipper-release-sign-request" not in gate
+
+    # The exact main/version/mode/first-attempt context guards remain.
     assert "RUN_ATTEMPT" in gate
     assert '"$RUN_ATTEMPT" != "1"' in gate
     assert "REQUESTED_COMMIT" in gate
@@ -111,10 +171,141 @@ def test_readiness_gate_requires_exact_context_and_attempt_one() -> None:
     assert "exit 1" in gate
 
     request = _job_block(workflow, "sign-request")
-    assert "vars.CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY == 'true'" in request
     assert "github.run_attempt == 1" in request
+    assert "github.event_name == 'workflow_dispatch'" in request
+    assert "vars.CLIPPER_RELEASE_MAINTAINER != ''" in request
     assert "needs: [trusted-source, sign-request-gate]" in _job_block(workflow, "plan")
     assert "signing-gate" not in workflow
+
+
+def test_workflow_dispatch_inputs_fit_the_confirmed_25_input_limit() -> None:
+    inputs = _workflow_input_names(_read(FUTURE))
+    assert inputs == [
+        "source_commit",
+        "version",
+        "mode",
+        "release_tag",
+        "base_version",
+        "base_release_tag",
+        "base_manifest_sha256",
+        "base_checksums_sha256",
+        "base_signature_sha256",
+        "base_portable_sha256",
+        "dispatch_nonce",
+    ]
+    # GitHub raised the workflow_dispatch limit from 10 to 25 top-level inputs
+    # on 2025-12-04. This workflow uses 11 and must stay within that limit.
+    assert len(inputs) == 11
+    assert len(inputs) <= 25
+
+
+def test_environment_preflight_is_anonymous_bounded_and_before_plan() -> None:
+    workflow = _read(FUTURE)
+    trusted = _job_block(workflow, "trusted-source")
+    assert "Preflight the exact protected request environment metadata" in trusted
+    assert "\n    environment:" not in trusted
+    # The actor gate itself stays free of any environment name or reference.
+    assert "clipper-release-sign-request" not in _job_block(workflow, "sign-request-gate")
+
+    step = _step_run(workflow, "Preflight the exact protected request environment metadata")
+    assert "https://api.github.com/repos/hatermedia/clipper/environments/clipper-release-sign-request" in step
+    assert (
+        "https://api.github.com/repos/hatermedia/clipper/environments/"
+        "clipper-release-sign-request/deployment-branch-policies?per_page=100"
+    ) in step
+    assert "curl --fail --silent --show-error" in step
+    for bound in (
+        "--proto '=https'",
+        "--connect-timeout 5",
+        "--max-time 15",
+        "--max-filesize 65536",
+        "--retry 1",
+    ):
+        assert bound in step, bound
+    assert "Authorization" not in step
+    assert "GH_TOKEN" not in trusted
+    assert "secrets." not in trusted
+    assert 'python3 - "$env_json" "$branch_json"' in step
+    assert 'echo "::error::The protected request environment' in step
+    assert "exit 1" in step
+
+    # The preflight runs before plan and before the first environment reference.
+    preflight = workflow.index("Preflight the exact protected request environment metadata")
+    assert preflight < workflow.index("\n  plan:\n")
+    assert preflight < workflow.index("\n    environment:\n")
+
+
+def test_environment_preflight_refuses_missing_unprotected_or_unsupported() -> None:
+    workflow = _read(FUTURE)
+    code = _preflight_python(workflow)
+    tree = ast.parse(code)
+
+    refusals: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Raise) or not isinstance(node.exc, ast.Call):
+            continue
+        if not isinstance(node.exc.func, ast.Name) or node.exc.func.id != "SystemExit":
+            continue
+        if node.exc.args and isinstance(node.exc.args[0], ast.Constant):
+            refusals.append(str(node.exc.args[0].value))
+
+    joined = "\n".join(refusals)
+    assert len(refusals) >= 10
+    for fragment in (
+        "exact protected request environment does not exist",
+        "can_admins_bypass=false",
+        "custom main-only deployment branch policy",
+        "protection rules are missing",
+        "unsupported protection rule",
+        "must not require reviewers",
+        "exactly one implicit branch_policy protection rule",
+        "branch_policy protection rule must carry a positive numeric id",
+        "exactly one deployment branch policy",
+        "exactly one deployment branch policy entry",
+        "must be the main branch",
+    ):
+        assert fragment in joined, fragment
+
+    # The live public API shape is exactly one implicit branch_policy rule with
+    # an id. Any additional reviewer, wait or unknown rule is refused because
+    # the single rule must be branch_policy. The branch policy list is exactly
+    # one branch entry named main.
+    assert "if len(rules) != 1" in code
+    assert 'rule_type == "required_reviewers"' in code
+    assert 'rule_type != "branch_policy"' in code
+    assert "type(rule_id) is not int" in code
+    assert "rule_id <= 0" in code
+    assert 'entry.get("type") != "branch"' in code
+    assert 'entry.get("name") != "main"' in code
+
+
+def test_run_metadata_binds_nonce_and_maintainer_not_the_request_claim() -> None:
+    workflow = _read(FUTURE)
+    request = _job_block(workflow, "sign-request")
+    assert "EXPECTED_DISPATCH_NONCE: ${{ github.event.inputs.dispatch_nonce }}" in request
+    assert "EXPECTED_MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}" in request
+
+    meta = _step_run(workflow, "Assert exact immutable run title and authorized maintainer")
+    assert "actions/runs/$($env:GITHUB_RUN_ID)" in meta
+    assert '$expectedTitle = "Clipper release request $nonce"' in meta
+    assert "display_title" in meta
+    assert "run.name" in meta
+    assert "run.event" in meta
+    assert "run.run_attempt" in meta
+    assert "run.previous_attempt_url" in meta
+    assert "run.head_branch" in meta
+    assert "run.head_sha" in meta
+    assert "run.repository.full_name" in meta
+    assert "run.actor.login" in meta
+    assert "run.triggering_actor.login" in meta
+    assert "OrdinalIgnoreCase" in meta
+    assert "Remove-Item Env:\\GH_TOKEN" in meta
+
+    # The metadata read happens after artifact authentication and before any
+    # request bytes are written.
+    assert workflow.index("Authenticate exact unsigned artifact ID digest and run") < workflow.index(
+        "Assert exact immutable run title and authorized maintainer"
+    ) < workflow.index("Build request-only signing request")
 
 
 def test_request_binds_exact_unsigned_artifact_upload_id_and_digest() -> None:
@@ -178,11 +369,11 @@ def test_attestation_is_pinned_and_only_small_data_is_uploaded() -> None:
 
 def test_request_script_has_the_exact_flat_schema() -> None:
     script = _read(REQUEST_SCRIPT)
-    match = re.search(r"\$request = \[ordered\]@\{(.*?)\n\}", script, re.S)
-    assert match, "the request shape is not a flat ordered map"
-    block = match.group(1)
+    block = _request_map(script)
     keys = re.findall(r"(?m)^\s{4}([a-z][a-z0-9_]*)\s+=", block)
     assert tuple(keys) == CANONICAL_KEYS, keys
+    assert len(CANONICAL_KEYS) == 18
+    assert "nonce" not in block.lower()
     assert "schema                     = 1" in block
     assert "kind                       = 'clipper-sign-request'" in block
 
@@ -214,6 +405,11 @@ def test_request_script_has_the_exact_flat_schema() -> None:
     assert '$unsignedArtifactDigest = $Matches[1]' in script
     assert '$unsignedArtifactDigest = "sha256:' not in script
     assert "$checksumsSize -ge 1 -and $checksumsSize -le 65536" in script
+
+    # The required command nonce is validated here but never enters the request.
+    assert "INPUT_DISPATCH_NONCE" in script
+    assert f"$dispatchNonce -cmatch '{NONCE_RE}'" in script
+    assert "display_title" not in script
 
 
 def test_request_script_authenticates_plan_build_manifest_and_signed_input() -> None:

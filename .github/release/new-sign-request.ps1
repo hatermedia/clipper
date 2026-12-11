@@ -10,6 +10,10 @@
 # The workflow adds the GitHub attestation bundle after this script succeeds and
 # uploads only those small data files. The request ID is the SHA-256 of the exact
 # request.json bytes; it is reported externally and deliberately not embedded.
+#
+# The dispatch nonce is deliberately absent from the request schema. It is bound
+# to the immutable GitHub run title (`Clipper release request <nonce>`), which
+# the workflow has already checked against the run API before this script runs.
 
 param(
     [Parameter(Mandatory = $true)][string]$BundleRoot,
@@ -71,6 +75,13 @@ Assert-True ($runAttempt -ceq '1') "Signing requests are produced only by run at
 $runIdNumber = [long]$runId
 $runAttemptNumber = [long]$runAttempt
 Assert-True ((Get-EnvValue 'GITHUB_WORKFLOW_REF') -ceq $expectedWorkflowRef) "The workflow is not the exact reviewed $workflowPath on refs/heads/main."
+
+# The dispatch nonce stays out of the request schema; its authoritative binding
+# is the immutable run title, which the workflow verified against the run API.
+# Re-check the input shape here so a rewired invocation cannot mint a request
+# without the explicit local-command nonce.
+$dispatchNonce = Get-EnvValue 'INPUT_DISPATCH_NONCE'
+Assert-True ($dispatchNonce -cmatch '^[0-9a-f]{32}$') "INPUT_DISPATCH_NONCE must be exactly 32 lowercase hex characters."
 
 $planSha = Get-Sha256 $PlanPath
 Assert-True ($planSha -ceq $ExpectedPlanSha256) "release-plan.json does not match the plan hash produced by the plan job."

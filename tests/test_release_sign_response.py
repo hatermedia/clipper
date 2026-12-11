@@ -43,6 +43,8 @@ FULL_MODE = "full-only"
 COMPACT_MODE = "compact"
 SEED = bytes.fromhex("5c" * 32)
 PUBLIC_KEY = signing.public_key(SEED).hex()
+MAINTAINER = "clipper-maintainer"
+DISPATCH_NONCE = "5f" * 16
 BUILD_RUN_ID = "123456789"
 WORKFLOW_ID = "777"
 REQUEST_ARTIFACT_ID = "1001"
@@ -408,6 +410,9 @@ def _build_api(root: Path, commit: str, mode: str) -> Path:
                     "run_attempt": 1,
                     "head_branch": "main",
                     "head_sha": commit,
+                    "display_title": f"Clipper release request {DISPATCH_NONCE}",
+                    "actor": {"login": MAINTAINER},
+                    "triggering_actor": {"login": MAINTAINER},
                 },
                 indent=2,
             )
@@ -529,6 +534,7 @@ def _env(fixture: Fixture, overrides: dict[str, str] | None = None) -> dict[str,
             "RUNNER_OS": "Windows",
             "RUNNER_TEMP": str(fixture.root / "runner-temp"),
             "EXPECTED_PUBLIC_KEY": PUBLIC_KEY,
+            "EXPECTED_MAINTAINER": MAINTAINER,
         }
     )
     if overrides:
@@ -568,6 +574,8 @@ def _run_request(
         fixture.commit,
         "-ExpectedPublicKey",
         PUBLIC_KEY,
+        "-ExpectedMaintainer",
+        MAINTAINER,
         "-RequestRoot",
         str(request_root),
         "-RunJsonPath",
@@ -755,18 +763,12 @@ def _run_attestation(
 
 
 def _environment_document() -> dict[str, object]:
+    # Actual single-maintainer environment: branch-only, no required reviewers.
+    # GitHub reports the custom main-only restriction as an implicit structural
+    # branch_policy protection rule in addition to the branch-policies endpoint.
     return {
         "name": "clipper-release-sign-request",
-        "protection_rules": [
-            {
-                "type": "required_reviewers",
-                "prevent_self_review": True,
-                "reviewers": [
-                    {"type": "User", "reviewer": {"id": 123, "login": "reviewer"}}
-                ],
-            },
-            {"type": "branch_policy"},
-        ],
+        "protection_rules": [{"type": "branch_policy", "id": 7654321}],
         "can_admins_bypass": False,
         "deployment_branch_policy": {
             "protected_branches": False,
@@ -1085,6 +1087,9 @@ def test_request_stage_accepts_exact_chain(
         "build_workflow_id",
         "build_workflow_path",
         "build_head_sha",
+        "build_actor",
+        "build_triggering_actor",
+        "build_display_title",
         "original_run_verified",
         "sign_request_job_verified",
         "sign_request_job_id",
@@ -1120,6 +1125,11 @@ def test_request_stage_accepts_exact_chain(
     assert verification["build_workflow_id"] == WORKFLOW_ID
     assert verification["build_workflow_path"] == ".github/workflows/release-future.yml"
     assert verification["build_head_sha"] == full_fixture.commit
+    assert verification["build_actor"] == MAINTAINER
+    assert verification["build_triggering_actor"] == MAINTAINER
+    assert verification["build_display_title"] == (
+        f"Clipper release request {DISPATCH_NONCE}"
+    )
     assert verification["original_run_verified"] is True
     assert verification["sign_request_job_verified"] is True
     assert verification["sign_request_job_id"] == "2"
@@ -1343,6 +1353,41 @@ METADATA_MUTATIONS = [
     (
         "run_path",
         lambda api: _rewrite_json(api / "run.json", lambda data: data.__setitem__("path", ".github/workflows/release.yml@refs/heads/main")),
+    ),
+    (
+        "run_actor",
+        lambda api: _rewrite_json(
+            api / "run.json",
+            lambda data: data["actor"].__setitem__("login", "other-maintainer"),
+        ),
+    ),
+    (
+        "run_triggering_actor",
+        lambda api: _rewrite_json(
+            api / "run.json",
+            lambda data: data["triggering_actor"].__setitem__("login", "other-maintainer"),
+        ),
+    ),
+    (
+        "run_display_title_prefix",
+        lambda api: _rewrite_json(
+            api / "run.json",
+            lambda data: data.__setitem__("display_title", "Clipper release " + DISPATCH_NONCE),
+        ),
+    ),
+    (
+        "run_display_title_uppercase",
+        lambda api: _rewrite_json(
+            api / "run.json",
+            lambda data: data.__setitem__("display_title", "Clipper release request " + DISPATCH_NONCE.upper()),
+        ),
+    ),
+    (
+        "run_display_title_short",
+        lambda api: _rewrite_json(
+            api / "run.json",
+            lambda data: data.__setitem__("display_title", "Clipper release request " + DISPATCH_NONCE[:30]),
+        ),
     ),
     (
         "run_workflow_id",
@@ -1631,38 +1676,93 @@ def test_environment_stage_accepts_exact_protection_rules(
     assert verification["schema"] == 1
     assert verification["kind"] == "clipper-sign-request-environment-protection"
     assert verification["environment"] == "clipper-release-sign-request"
-    assert verification["required_reviewers"] == 1
-    assert verification["prevent_self_review"] is True
+    assert verification["required_reviewers"] == 0
+    assert verification["prevent_self_review"] is False
     assert verification["can_admins_bypass"] is False
     assert verification["protected_branches"] is False
     assert verification["custom_branch_policies"] is True
     assert verification["branch_policy_name"] == "main"
     assert verification["branch_policy_type"] == "branch"
+    assert verification["protection_rule_types"] == ["branch_policy"]
     assert verification["ok"] is True
+
+
+def test_environment_stage_tolerates_the_structural_rule_and_zero_wait_timer(
+    full_fixture: Fixture, tmp_path: Path
+) -> None:
+    environment = _environment_document()
+    environment["protection_rules"] = [
+        {"type": "branch_policy", "id": 7654321},
+        {"type": "wait_timer", "wait_timer": 0},
+    ]
+    environment_path = tmp_path / "environment.json"
+    policies_path = tmp_path / "policies.json"
+    _write_json(environment_path, environment)
+    _write_json(policies_path, _branch_policies_document())
+    out = tmp_path / "out"
+    result = _run_environment(full_fixture, out, environment_path, policies_path)
+    assert result.returncode == 0, result.stdout + result.stderr
+    verification = _read_json(out / "environment-protection.json")
+    assert verification["required_reviewers"] == 0
+    assert verification["prevent_self_review"] is False
+    assert verification["protection_rule_types"] == ["branch_policy", "wait_timer"]
 
 
 ENVIRONMENT_MUTATIONS = [
     (
-        "no_reviewer_rule",
+        "required_reviewers_present",
         lambda env, pol: env.__setitem__(
-            "protection_rules", [rule for rule in env["protection_rules"] if rule["type"] != "required_reviewers"]
+            "protection_rules",
+            [
+                {
+                    "type": "required_reviewers",
+                    "prevent_self_review": True,
+                    "reviewers": [
+                        {"type": "User", "reviewer": {"id": 123, "login": "reviewer"}}
+                    ],
+                }
+            ],
         ),
         None,
     ),
     (
-        "self_review_allowed",
-        lambda env, pol: env["protection_rules"][0].__setitem__("prevent_self_review", False),
+        "unknown_protection_rule",
+        lambda env, pol: env.__setitem__(
+            "protection_rules", [{"type": "custom_rule", "id": 1}]
+        ),
         None,
     ),
     (
-        "no_reviewers",
-        lambda env, pol: env["protection_rules"][0].__setitem__("reviewers", []),
+        "duplicate_branch_policy",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [
+                {"type": "branch_policy", "id": 7654321},
+                {"type": "branch_policy", "id": 7654322},
+            ],
+        ),
         None,
     ),
     (
-        "unnamed_reviewer",
-        lambda env, pol: env["protection_rules"][0].__setitem__(
-            "reviewers", [{"type": "User", "reviewer": {"id": 123}}]
+        "branch_policy_without_id",
+        lambda env, pol: env.__setitem__(
+            "protection_rules", [{"type": "branch_policy"}]
+        ),
+        None,
+    ),
+    (
+        "nonzero_wait_timer",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer", "wait_timer": 5}],
+        ),
+        None,
+    ),
+    (
+        "missing_wait_timer_value",
+        lambda env, pol: env.__setitem__(
+            "protection_rules",
+            [{"type": "branch_policy", "id": 7654321}, {"type": "wait_timer"}],
         ),
         None,
     ),
@@ -1905,9 +2005,14 @@ def test_response_workflow_is_manual_read_only_and_exact() -> None:
     assert "schedule:" not in workflow
     assert "pull_request:" not in workflow
     assert "workflow_run:" not in workflow
+    assert (
+        "run-name: Clipper release response "
+        "${{ inputs.build_run_id }} ${{ inputs.request_sha256 }}" in workflow
+    )
     assert "permissions:\n  contents: read\n  actions: read\n  attestations: read" in workflow
     assert "contents: write" not in workflow
     assert "runs-on: windows-latest" in workflow
+    assert "EXPECTED_MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}" in workflow
     for name in ("build_run_id", "request_sha256", "signature_hex"):
         assert f"      {name}:" in workflow, name
 
@@ -1920,6 +2025,11 @@ def test_response_workflow_is_manual_read_only_and_exact() -> None:
         "^[0-9a-f]{64}$",
         "^[0-9a-f]{128}$",
         "^[1-9][0-9]*$",
+        "GITHUB_RUN_ATTEMPT",
+        "CLIPPER_RELEASE_MAINTAINER",
+        "GITHUB_ACTOR",
+        "GITHUB_TRIGGERING_ACTOR",
+        "trusted maintainer",
     ):
         assert fragment in gate, fragment
 
@@ -1996,6 +2106,7 @@ def test_response_workflow_reads_the_exact_original_run_and_artifact() -> None:
     request_step = _step_run(workflow, "Read and authenticate the sign request")
     assert "read-sign-request.ps1" in request_step
     assert "-Stage request" in request_step
+    assert "-ExpectedMaintainer $env:EXPECTED_MAINTAINER" in request_step
     assert "request-verification.json" in request_step
 
     script = _read(SCRIPT)
@@ -2003,8 +2114,13 @@ def test_response_workflow_reads_the_exact_original_run_and_artifact() -> None:
         "Original run is not completed",
         "Original run did not succeed",
         "Original run is not the first attempt",
+        "previous attempt URL",
         "Original run was not dispatched from main",
         "Original run head SHA does not equal the response dispatch SHA",
+        "Original run actor",
+        "Original run triggering actor",
+        "Clipper release request [0-9a-f]{32}",
+        "ExpectedMaintainer",
         "release-future.yml@refs/heads/main",
         ".github/workflows/release-future.yml'",
         "The protected sign-request job did not succeed",
@@ -2213,6 +2329,8 @@ def test_response_workflow_uploads_exact_outputs_and_provenance() -> None:
         "original_build",
         "run_id",
         "head_sha",
+        "triggering_actor",
+        "display_title",
         "request_id",
         "artifact_digest",
         "attestation_verified",
@@ -2287,8 +2405,14 @@ def test_validator_is_exact_schema_and_data_only() -> None:
     assert "required_reviewers" in script
     assert "prevent_self_review" in script
     assert "can_admins_bypass" in script
+    assert "protection_rule_types" in script
+    assert "allowedRuleTypes" in script
+    assert "branch_policy" in script
     assert "custom_branch_policies" in script
     assert "branch_policies" in script
+    assert "build_actor" in script
+    assert "build_triggering_actor" in script
+    assert "build_display_title" in script
     assert "attestation-verification.json" in script
     assert "environment-protection.json" in script
     assert "deployment-selection.json" in script

@@ -252,18 +252,21 @@ def test_trusted_source_gate_precedes_every_privileged_job() -> None:
 def test_signing_request_is_separate_gated_no_key_job_and_fails_closed() -> None:
     workflow = _read(FUTURE)
     gate = _job_block(workflow, "sign-request-gate")
-    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in gate
-    assert "clipper-release-sign-request" in gate
+    assert "CLIPPER_RELEASE_MAINTAINER" in gate
+    assert "DISPATCH_NONCE" in gate
+    assert "ACTOR" in gate
+    assert "TRIGGERING_ACTOR" in gate
+    assert "clipper-release-sign-request" not in gate
     assert "RUN_ATTEMPT" in gate
     assert "exit 1" in gate
-    assert "configure a protected environment" in gate.lower()
+    assert "approved maintainer" in gate
     assert "needs: [plan, sign-request-gate]" in _job_block(workflow, "build")
 
     request = _job_block(workflow, "sign-request")
     assert "needs: [plan, build]" in request
     assert "environment:" in request
     assert "clipper-release-sign-request" in request
-    assert "vars.CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY == 'true'" in request
+    assert "vars.CLIPPER_RELEASE_MAINTAINER != ''" in request
     assert "github.run_attempt == 1" in request
     assert "secrets." not in request
     assert "CLIPPER_SIGNING_KEY" not in request
@@ -458,6 +461,10 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
 
     gate = _job_block(workflow, "publication-gate")
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in gate
+    assert "EXPECTED_MAINTAINER" in gate
+    assert "GITHUB_ACTOR" in gate
+    assert "GITHUB_TRIGGERING_ACTOR" in gate
+    assert "trusted maintainer" in gate
     assert "exit 1" in gate
     assert "configure a protected publication environment" in gate.lower()
     assert "response_run_id must be a positive numeric run id" in gate
@@ -490,6 +497,12 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
         "head_sha",
         "head_branch",
         "run_attempt",
+        "previous_attempt_url",
+        "actor.login",
+        "triggering_actor.login",
+        "display_title",
+        "Clipper release response $env:INPUT_BUILD_RUN_ID $env:INPUT_REQUEST_SHA256",
+        "Clipper release request [0-9a-f]{32}",
         "actions/runs/$env:INPUT_RESPONSE_RUN_ID/jobs?per_page=100",
         "actions/runs/$env:INPUT_RESPONSE_RUN_ID/artifacts?per_page=100",
         "workflow_run.id",
@@ -524,6 +537,9 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "qa-static-report.json" in script
     assert "qa-packaged-report.json" in script
     assert "response-provenance.json" in script
+    assert "EXPECTED_MAINTAINER" in script
+    assert "The publication dispatch actor is not the trusted maintainer." in script
+    assert "The publication triggering actor is not the trusted maintainer." in script
     assert "payload_parity" in script
     assert "installer_sha256" in script
     assert "portable_sha256" in script
@@ -691,6 +707,10 @@ def test_publication_requires_verified_response_provenance_and_separate_runs() -
         "response-provenance.json.deployment",
         "$provenance.status -ceq 'verified'",
         "$provenance.original_build.run_id -ceq $BuildRunId",
+        "$provenance.original_build.actor",
+        "$provenance.original_build.triggering_actor",
+        "$provenance.original_build.display_title",
+        "$responseRun.display_title -ceq $expectedResponseTitle",
         "$provenance.original_build.sign_request_job_id",
         "$provenance.request.request_id -ceq $RequestSha256",
         "$provenance.request.archive_digest_verified",
@@ -758,13 +778,16 @@ def test_publication_requires_all_response_checks_attestation_and_deployment() -
         "$provenance.attestation.build_signer_digest",
         "$provenance.attestation.source_repository_ref",
         "$provenance.attestation.evidence_sha256",
-        "$environmentProtection.required_reviewers -ge 1",
+        "$environmentProtection.required_reviewers -eq 0",
         "$environmentProtection.prevent_self_review",
         "$environmentProtection.can_admins_bypass",
         "$environmentProtection.protected_branches",
         "$environmentProtection.custom_branch_policies",
         "$environmentProtection.branch_policy_name -ceq 'main'",
         "$environmentProtection.branch_policy_type -ceq 'branch'",
+        "$environmentProtection.protection_rule_types",
+        "branch-only single-maintainer policy",
+        "$allowedRuleTypes = @('branch_policy', 'wait_timer')",
         "environment-protection.json",
         "$provenance.environment_protection.verified",
         "$provenance.environment_protection.evidence_sha256",
@@ -834,6 +857,35 @@ def test_publisher_allowlists_track_actual_writer_shapes() -> None:
     ):
         assert key in attestation_writer
 
+    environment_writer = _ordered_map_keys(
+        validator,
+        "$verification = [ordered]@{",
+        start=validator.index("if ($Stage -ceq 'environment')"),
+    )
+    environment_reader = _quoted_list(
+        publisher, "Assert-ExactFields $environmentProtection @("
+    )
+    assert sorted(environment_reader) == sorted(environment_writer)
+    assert "protection_rule_types" in environment_writer
+
+    for writer_marker, reader_marker, must_include in (
+        (
+            "original_build  = [ordered]@{",
+            "Assert-ExactFields $provenance.original_build @(",
+            ("actor", "triggering_actor", "display_title"),
+        ),
+        (
+            "environment_protection = [ordered]@{",
+            "Assert-ExactFields $provenance.environment_protection @(",
+            ("protection_rule_types",),
+        ),
+    ):
+        written = _ordered_map_keys(response, writer_marker)
+        required = _quoted_list(publisher, reader_marker)
+        assert sorted(required) == sorted(written)
+        for key in must_include:
+            assert key in written, key
+
 
 def test_publication_binds_request_checksum_plan_build_signature_and_manifest_digests() -> None:
     script = _read(RELEASE_DIR / "publish-release.ps1")
@@ -883,6 +935,8 @@ def test_publication_proves_read_only_response_permissions_from_trusted_source()
     for fragment in (
         "release-sign-response.yml",
         "The release-sign-response workflow at the trusted source is not exactly read-only.",
+        "deterministic response run title",
+        "run-name: Clipper release response ${{ inputs.build_run_id }} ${{ inputs.request_sha256 }}",
         "contents: read",
         "actions: read",
         "attestations: read",
@@ -1021,7 +1075,7 @@ def test_existing_release_and_manual_paths_are_preserved() -> None:
     assert "not release-ready" in docs
     assert "release.yml" in docs
     assert "E2E_0.9.10.md" in docs
-    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in docs
+    assert "CLIPPER_RELEASE_MAINTAINER" in docs
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in docs
     assert "CLIPPER_SIGNING_ENVIRONMENT_READY" not in docs
     assert "auto-creat" in docs
@@ -1043,7 +1097,11 @@ def test_workflow_inputs_are_env_only_inside_scripts() -> None:
 
 def test_unprovisioned_environment_cannot_be_used_without_admin_gate() -> None:
     future = _read(FUTURE)
-    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in _job_block(future, "sign-request")
+    gate = _job_block(future, "sign-request-gate")
+    assert "CLIPPER_RELEASE_MAINTAINER" in gate
+    assert "DISPATCH_NONCE" in gate
+    request = _job_block(future, "sign-request")
+    assert "vars.CLIPPER_RELEASE_MAINTAINER != ''" in request
     publish = _read(PUBLISH)
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in _job_block(publish, "publish")
     # The workflow must not claim that an environment name is itself protection.

@@ -27,8 +27,15 @@ name: release-publish
 #   * a read-only release-sign-response workflow at the trusted source commit;
 #   * the admin-controlled repository variable
 #     CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true';
-#   * the clipper-release-publication environment (provision it with required
-#     reviewers before setting the variable).
+#   * the clipper-release-publication environment (provision it with a custom
+#     main-only deployment branch policy; the single-maintainer mode has no
+#     required reviewers).
+#
+# The pipeline is single-maintainer. Both this dispatch and the response
+# dispatch must come from the trusted CLIPPER_RELEASE_MAINTAINER (GITHUB_ACTOR
+# and GITHUB_TRIGGERING_ACTOR), and the original request and response runs must
+# carry the exact documented display titles. This is a traceable authorization
+# binding, not cryptographic proof of repository settings.
 #
 # Publication re-verifies every request/checksum/plan/build/signing/manifest
 # digest, the exact signed report and every strict QA flag before it creates a
@@ -110,6 +117,7 @@ concurrency:
 env:
   EXPECTED_REPOSITORY: hatermedia/clipper
   EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+  EXPECTED_MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}
   INPUT_RESPONSE_RUN_ID: ${{ github.event.inputs.response_run_id }}
   INPUT_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
   INPUT_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}
@@ -162,6 +170,21 @@ jobs:
             echo "::error::release-publish must run from refs/heads/main, not '$EVENT_REF'."
             exit 1
           fi
+          if ! printf '%s' "$EXPECTED_MAINTAINER" | grep -Eq '^[A-Za-z0-9-]{1,39}$'; then
+            echo "::error::CLIPPER_RELEASE_MAINTAINER is not a configured GitHub login."
+            exit 1
+          fi
+          maintainer_lc=$(printf '%s' "$EXPECTED_MAINTAINER" | tr '[:upper:]' '[:lower:]')
+          actor_lc=$(printf '%s' "$GITHUB_ACTOR" | tr '[:upper:]' '[:lower:]')
+          triggering_lc=$(printf '%s' "$GITHUB_TRIGGERING_ACTOR" | tr '[:upper:]' '[:lower:]')
+          if [ "$actor_lc" != "$maintainer_lc" ]; then
+            echo "::error::release-publish must be dispatched by the trusted maintainer, not '$GITHUB_ACTOR'."
+            exit 1
+          fi
+          if [ "$triggering_lc" != "$maintainer_lc" ]; then
+            echo "::error::The triggering actor '$GITHUB_TRIGGERING_ACTOR' is not the trusted maintainer."
+            exit 1
+          fi
           if ! printf '%s' "$REQUESTED_SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
             echo "::error::source_commit must be a full 40-character lowercase commit SHA."
             exit 1
@@ -208,6 +231,9 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw "release-publish must run on a GitHub-hosted runner." }
           if ($env:INPUT_SOURCE_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw "source_commit must be exactly 40 lowercase hex characters." }
           if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full commit SHA." }
+          if ($env:EXPECTED_MAINTAINER -cnotmatch '^[A-Za-z0-9-]{1,39}$') { throw "CLIPPER_RELEASE_MAINTAINER is not a configured GitHub login." }
+          if ($env:GITHUB_ACTOR -ine $env:EXPECTED_MAINTAINER) { throw "release-publish must be dispatched by the trusted maintainer '$env:EXPECTED_MAINTAINER', not '$env:GITHUB_ACTOR'." }
+          if ($env:GITHUB_TRIGGERING_ACTOR -ine $env:EXPECTED_MAINTAINER) { throw "The triggering actor '$env:GITHUB_TRIGGERING_ACTOR' is not the trusted maintainer '$env:EXPECTED_MAINTAINER'." }
           if ($env:INPUT_SOURCE_COMMIT -cne $env:GITHUB_SHA) { throw "source_commit must equal the trusted dispatch commit github.sha." }
           if ($env:INPUT_RESPONSE_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "response_run_id must be a positive numeric run id." }
           if ($env:INPUT_BUILD_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "build_run_id must be a positive numeric run id." }
@@ -276,9 +302,14 @@ jobs:
           if ([string]$run.status -cne 'completed') { throw "The response run is not completed." }
           if ([string]$run.conclusion -cne 'success') { throw "The response run did not succeed; refusing to publish." }
           if ([string]$run.run_attempt -cne '1') { throw "The response run is not the first attempt." }
+          if ([string]$run.previous_attempt_url) { throw "The response run has a previous attempt URL; only the first attempt is trusted." }
           if ([string]$run.head_branch -cne 'main') { throw "The response run was not dispatched from main." }
           if ([string]$run.head_sha -cne $env:INPUT_SOURCE_COMMIT) { throw "The response run head SHA does not match source_commit." }
           if ([string]$run.head_sha -cne $env:GITHUB_SHA) { throw "The response run head SHA does not match the trusted dispatch commit." }
+          if ([string]$run.actor.login -ine $env:EXPECTED_MAINTAINER) { throw "The response run actor is not the trusted maintainer." }
+          if ([string]$run.triggering_actor.login -ine $env:EXPECTED_MAINTAINER) { throw "The response run triggering actor is not the trusted maintainer." }
+          $expectedResponseTitle = "Clipper release response $env:INPUT_BUILD_RUN_ID $env:INPUT_REQUEST_SHA256"
+          if ([string]$run.display_title -cne $expectedResponseTitle) { throw "The response run display title is not exactly '$expectedResponseTitle'." }
 
           $jobs = Get-Content (Join-Path $api 'response-jobs.json') -Raw | ConvertFrom-Json
           if ([int]$jobs.total_count -gt 100) { throw "The response run has more jobs than this workflow can enumerate." }
@@ -297,8 +328,12 @@ jobs:
           if ([string]$build.status -cne 'completed') { throw "The original build run is not completed." }
           if ([string]$build.conclusion -cne 'success') { throw "The original build run did not succeed." }
           if ([string]$build.run_attempt -cne '1') { throw "The original build run is not the first attempt." }
+          if ([string]$build.previous_attempt_url) { throw "The original build run has a previous attempt URL; only the first attempt is trusted." }
           if ([string]$build.head_branch -cne 'main') { throw "The original build run was not dispatched from main." }
           if ([string]$build.head_sha -cne $env:INPUT_SOURCE_COMMIT) { throw "The original build run head SHA does not match source_commit." }
+          if ([string]$build.actor.login -ine $env:EXPECTED_MAINTAINER) { throw "The original build run actor is not the trusted maintainer." }
+          if ([string]$build.triggering_actor.login -ine $env:EXPECTED_MAINTAINER) { throw "The original build run triggering actor is not the trusted maintainer." }
+          if ([string]$build.display_title -cnotmatch '^Clipper release request [0-9a-f]{32}$') { throw "The original build run display title is not exactly 'Clipper release request <32 lowercase hex>'." }
 
           $tag = "$env:INPUT_VERSION-$env:INPUT_MODE"
           $required = @(
