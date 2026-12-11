@@ -160,6 +160,12 @@ function Phase-B1 {
         Add-Result 'B1-compact-apply' 'base' 'FAIL' ('expected 0.9.12 baseline, found ' + $before)
         return
     }
+    # The installer can still be finalizing its tree right after BUILD_INFO flips.
+    $ready = Wait-ForCondition -TimeoutSeconds 120 -Probe {
+        return (Test-Path -LiteralPath (Join-Path $script:Install '_internal\clipper\__init__.py'))
+    }
+    Add-Result 'B1-compact-apply' 'install_tree_ready' $(if ($ready) { 'PASS' } else { 'FAIL' }) 'installed _internal package present before the driver import'
+    if (-not $ready) { return }
     $stagedRun = Stage-Compact -EvidenceName 'b1-staged.json'
     if ($stagedRun.exit -ne 0 -or -not $stagedRun.json -or -not $stagedRun.staged_ok) {
         Add-Result 'B1-compact-apply' 'stage' 'FAIL' ('exit=' + $stagedRun.exit + ' pinned_staged_projection=' + [bool]$stagedRun.staged_ok + ' ' + [string]$stagedRun.stderr)
@@ -191,7 +197,7 @@ function Phase-B1 {
     $clipStop = Join-Path $script:DetailDir 'b1-clipper.stop'
     $clip = Start-ProbeProcess -Script (Join-Path $script:Tools 'process_watch.ps1') -Tag 'b1-clipper-process' -Arguments @(
         '-OutFile', ('"{0}"' -f (Join-Path $script:DetailDir 'b1-clipper-process.json')),
-        '-NamePattern', "'^Clipper\.exe$'",
+        '-NamePattern', '^Clipper\.exe$',
         '-DurationSeconds', '1200',
         '-StopFile', ('"{0}"' -f $clipStop)
     )
@@ -284,6 +290,11 @@ function Phase-B2 {
     }
     if ($reinstall.exit -ne 0) { Add-Result 'B2-forced-refusal' 'reinstall_baseline' 'FAIL' ('exit=' + $reinstall.exit); return }
     Add-Result 'B2-forced-refusal' 'reinstall_baseline' 'PASS' '0.9.12 restored from signed bridge installer'
+    $ready = Wait-ForCondition -TimeoutSeconds 120 -Probe {
+        return (Test-Path -LiteralPath (Join-Path $script:Install '_internal\clipper\__init__.py'))
+    }
+    Add-Result 'B2-forced-refusal' 'install_tree_ready' $(if ($ready) { 'PASS' } else { 'FAIL' }) 'installed _internal package present before the driver import'
+    if (-not $ready) { return }
     $defaultRoot = Join-Path $env:LOCALAPPDATA 'Clipper'
     $rootOk = ([IO.Path]::GetFullPath($script:Txn).TrimEnd('\') -ieq [IO.Path]::GetFullPath($defaultRoot).TrimEnd('\'))
     Add-Result 'B2-forced-refusal' 'state_root_matches_app' $(if ($rootOk) { 'PASS' } else { 'FAIL' }) ('launcher=' + $script:Txn + ' app_default=' + $defaultRoot)
@@ -336,7 +347,7 @@ function Phase-B2 {
     $script:B2SetupStop = Join-Path $script:DetailDir 'b2-setup.stop'
     $script:B2SetupWatch = Start-ProbeProcess -Script (Join-Path $script:Tools 'process_watch.ps1') -Tag 'b2-setup-process' -Arguments @(
         '-OutFile', ('"{0}"' -f (Join-Path $script:DetailDir 'b2-setup-process.json')),
-        '-NamePattern', "'^ClipperSetup'",
+        '-NamePattern', '^ClipperSetup',
         '-DurationSeconds', '1800',
         '-StopFile', ('"{0}"' -f $script:B2SetupStop)
     )
@@ -351,7 +362,7 @@ function Phase-B2 {
     $script:B2ClipperStop = Join-Path $script:DetailDir 'b2-clipper.stop'
     $script:B2ClipperWatch = Start-ProbeProcess -Script (Join-Path $script:Tools 'process_watch.ps1') -Tag 'b2-clipper-process' -Arguments @(
         '-OutFile', ('"{0}"' -f (Join-Path $script:DetailDir 'b2-clipper-process.json')),
-        '-NamePattern', "'^Clipper\.exe$'",
+        '-NamePattern', '^Clipper\.exe$',
         '-DurationSeconds', '1800',
         '-StopFile', ('"{0}"' -f $script:B2ClipperStop)
     )

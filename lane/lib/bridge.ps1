@@ -88,13 +88,13 @@ function Phase-A2 {
     $script:WindowStop = Join-Path $script:DetailDir 'stage-a-window.stop'
     $script:SetupWatch = Start-ProbeProcess -Script (Join-Path $script:Tools 'process_watch.ps1') -Tag 'stage-a-setup-process' -Arguments @(
         '-OutFile', ('"{0}"' -f (Join-Path $script:DetailDir 'stage-a-setup-process.json')),
-        '-NamePattern', "'^ClipperSetup'",
+        '-NamePattern', '^ClipperSetup',
         '-DurationSeconds', '1200',
         '-StopFile', ('"{0}"' -f $script:SetupStop)
     )
     $script:ClipperWatch = Start-ProbeProcess -Script (Join-Path $script:Tools 'process_watch.ps1') -Tag 'stage-a-clipper-process' -Arguments @(
         '-OutFile', ('"{0}"' -f (Join-Path $script:DetailDir 'stage-a-clipper-process.json')),
-        '-NamePattern', "'^Clipper\.exe$'",
+        '-NamePattern', '^Clipper\.exe$',
         '-DurationSeconds', '1200',
         '-StopFile', ('"{0}"' -f $script:ClipperStop)
     )
@@ -171,6 +171,12 @@ function Phase-A3 {
     }
     if (-not $done) { Add-Result 'A3-helper-setup' 'setup_finished' 'FAIL' '0.9.12 did not appear within 20 min' }
     else { Add-Result 'A3-helper-setup' 'setup_finished' 'PASS' 'BUILD_INFO=0.9.12' }
+    # BUILD_INFO flips before Setup has finished copying/cleaning the tree.
+    $setupGone = Wait-ForCondition -TimeoutSeconds 300 -Probe {
+        $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -match '^ClipperSetup' })
+        return ($procs.Count -eq 0)
+    }
+    Add-Result 'A3-helper-setup' 'setup_exited' $(if ($setupGone) { 'PASS' } else { 'FAIL' }) 'no ClipperSetup process remains'
     Start-Sleep -Seconds 2
     try { [IO.File]::WriteAllText($script:SetupStop, 'stop') } catch { }
     try { [IO.File]::WriteAllText($script:WindowStop, 'stop') } catch { }
