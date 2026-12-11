@@ -138,6 +138,30 @@ jobs:
       contents: write
       actions: read
     steps:
+      # Resolved from the existing v4 tags (no major upgrade):
+      # checkout v4.4.0 11d5960a326750d5838078e36cf38b85af677262
+      # download-artifact v4.3.0 d3f86a106a0bac45b974a628896c90dbdf5c8093
+      # upload-artifact v4.6.2 ea165f8d65b6e75b540449e92b4886f43607fa02
+      # This gate runs before any source checkout or source script. It binds
+      # only the requested commit; environment protection remains external.
+      - name: Enforce main dispatch and exact trusted source commit
+        shell: pwsh
+        env:
+          DISPATCH_EVENT: ${{ github.event_name }}
+          DISPATCH_REF: ${{ github.ref }}
+          DISPATCH_REPOSITORY: ${{ github.repository }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:DISPATCH_EVENT -cne 'workflow_dispatch') { throw "release-publish is manual-dispatch only." }
+          if ($env:DISPATCH_REF -cne 'refs/heads/main') { throw "release-publish must run from refs/heads/main." }
+          if ($env:DISPATCH_REPOSITORY -cne 'hatermedia/clipper') { throw "release-publish must run in hatermedia/clipper." }
+          if ($env:INPUT_SOURCE_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw "source_commit must be exactly 40 lowercase hex characters." }
+          if ($env:DISPATCH_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full commit SHA." }
+          if ($env:INPUT_SOURCE_COMMIT -cne $env:DISPATCH_SHA) { throw "source_commit must equal the trusted dispatch commit github.sha." }
+          if ($env:INPUT_RUN_ID -cnotmatch '^[0-9]+$') { throw "run_id must be numeric." }
+          exit 0
+
       - name: Disable CRLF conversion
         shell: pwsh
         run: |
@@ -145,10 +169,10 @@ jobs:
           git config --global core.autocrlf false
           exit 0
 
-      - name: Checkout exact source commit
-        uses: actions/checkout@v4
+      - name: Checkout trusted dispatch commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          ref: ${{ github.event.inputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -158,7 +182,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           . (Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1')
           Assert-ReleaseContext -ForbidSigningKey
-          Assert-FullCommit ((Get-EnvValue 'INPUT_SOURCE_COMMIT').ToLowerInvariant()) 'INPUT_SOURCE_COMMIT'
+          Assert-FullCommit (Get-EnvValue 'INPUT_SOURCE_COMMIT') 'INPUT_SOURCE_COMMIT'
           Assert-True ((Get-EnvValue 'INPUT_RUN_ID') -cmatch '^[0-9]+$') "run_id must be numeric."
           Assert-True ((Get-EnvValue 'INPUT_RELEASE_TAG') -ceq "v$(Get-EnvValue 'INPUT_VERSION')") "release_tag must be v<version>."
           exit 0
@@ -167,9 +191,10 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          TRUSTED_DISPATCH_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $run = (& gh run view $env:INPUT_RUN_ID --repo $env:EXPECTED_REPOSITORY --json status,conclusion,event,workflowName,headBranch 2>$null | Out-String).Trim()
+          $run = (& gh run view $env:INPUT_RUN_ID --repo $env:EXPECTED_REPOSITORY --json status,conclusion,event,workflowName,headBranch,headSha 2>$null | Out-String).Trim()
           if ($LASTEXITCODE -ne 0 -or -not $run) { throw "Could not read workflow run $env:INPUT_RUN_ID ($LASTEXITCODE)." }
           $json = $run | ConvertFrom-Json
           if ([string]$json.status -cne 'completed') { throw "Run $env:INPUT_RUN_ID is not completed." }
@@ -177,11 +202,21 @@ jobs:
           if ([string]$json.event -cne 'workflow_dispatch') { throw "Run $env:INPUT_RUN_ID is not a manual release run." }
           if ([string]$json.workflowName -cne 'release-future') { throw "Run $env:INPUT_RUN_ID is not a release-future build." }
           if ([string]$json.headBranch -cne 'main') { throw "Run $env:INPUT_RUN_ID was not dispatched from main." }
-          Write-Host "Referenced run $env:INPUT_RUN_ID completed successfully."
+          if ([string]$json.headSha -cne $env:INPUT_SOURCE_COMMIT) { throw "Run $env:INPUT_RUN_ID head SHA '$($json.headSha)' does not match source_commit '$env:INPUT_SOURCE_COMMIT'." }
+          if ([string]$json.headSha -cne $env:TRUSTED_DISPATCH_SHA) { throw "Run $env:INPUT_RUN_ID head SHA '$($json.headSha)' does not match the trusted dispatch commit '$env:TRUSTED_DISPATCH_SHA'." }
+          Write-Host "Referenced run $env:INPUT_RUN_ID completed successfully from $($json.headSha)."
           exit 0
 
+      - name: Download immutable release plan
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: clipper-release-plan
+          run-id: ${{ github.event.inputs.run_id }}
+          path: ${{ runner.temp }}/release-plan
+          github-token: ${{ github.token }}
+
       - name: Download signed release artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-signed
           run-id: ${{ github.event.inputs.run_id }}
@@ -189,7 +224,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Download signed static QA report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa
           run-id: ${{ github.event.inputs.run_id }}
@@ -197,7 +232,7 @@ jobs:
           github-token: ${{ github.token }}
 
       - name: Download packaged QA report
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa-packaged
           run-id: ${{ github.event.inputs.run_id }}
@@ -213,6 +248,7 @@ jobs:
           & (Join-Path $env:GITHUB_WORKSPACE '.github\release\publish-release.ps1') `
             -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
             -QaDir (Join-Path $env:RUNNER_TEMP 'qa') `
+            -PlanArtifactPath (Join-Path $env:RUNNER_TEMP 'release-plan\release-plan.json') `
             -Version $env:INPUT_VERSION `
             -Mode $env:INPUT_MODE `
             -BaseVersion $env:INPUT_BASE_VERSION `
@@ -225,7 +261,7 @@ jobs:
           exit 0
 
       - name: Upload publication record
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-publication-record
           path: ${{ runner.temp }}/publish-out

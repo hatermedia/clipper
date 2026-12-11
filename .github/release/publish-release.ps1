@@ -5,8 +5,10 @@
 # tag, never overwrites an asset, and never publishes without:
 #   * the exact signed artifact from the referenced successful run;
 #   * a passed signed-static QA report;
-#   * a passed packaged QA report with install, smoke-test, uninstall and
-#     payload-parity results;
+#   * a passed packaged QA report proving install, smoke-test, uninstall,
+#     payload/launcher/portable parity and user sentinels (plus the compact
+#     apply/relaunch/fallback runtime checks in compact mode), all as strict
+#     booleans, bound to the signed evidence;
 #   * a remote tag that still resolves to the exact source commit.
 #
 # It uploads a draft first, re-downloads and hashes every asset, and only then
@@ -15,6 +17,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$SignedRoot,
     [Parameter(Mandatory = $true)][string]$QaDir,
+    [Parameter(Mandatory = $true)][string]$PlanArtifactPath,
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$Mode,
     [string]$BaseVersion = '',
@@ -56,6 +59,25 @@ $planSha = Get-Sha256 $planPath
 $buildReportSha = Get-Sha256 $buildReportPath
 $signingReportSha = Get-Sha256 $reportPath
 
+# A check must be present and be the JSON boolean `true`.  A missing property,
+# null, a string such as "true", or the number 1 all stay blocked.
+function Assert-StrictTrue {
+    param($Value, [string]$Message)
+    Assert-True ($Value -is [bool] -and $Value -eq $true) $Message
+}
+
+function Assert-PackagedCheck {
+    param($Report, [string]$Name)
+    Assert-True ($null -ne $Report.checks) "Packaged QA report has no checks; publication stays blocked."
+    $property = $Report.checks.PSObject.Properties[$Name]
+    Assert-True ($null -ne $property) "Packaged QA report is missing the '$Name' check; publication stays blocked."
+    Assert-StrictTrue $property.Value "Packaged QA did not prove '$Name' (a strict boolean true is required)."
+}
+
+# The signed evidence must carry the same plan that the accepted build run
+# uploaded separately; do not trust a plan reconstructed from the bundle.
+Assert-True ((Get-Sha256 $PlanArtifactPath) -ceq $planSha) "The signed release plan does not match the immutable release-plan artifact from the accepted build run."
+
 Assert-PlanMatchesInputs -Plan $plan
 Assert-SourceTree `
     -SourceRoot $SourceRoot `
@@ -63,15 +85,17 @@ Assert-SourceTree `
     -Version $Version `
     -Mode $Mode `
     -ExpectedPublicKey $ExpectedPublicKey
+Assert-True ((Get-EnvValue 'GITHUB_SHA').ToLowerInvariant() -ceq $SourceCommit) "SourceCommit must equal the trusted dispatch commit GITHUB_SHA."
 Assert-True ([string]$plan.source_commit -ceq $SourceCommit) "The signed artifact was built from a different source commit."
+Assert-True ([string]$plan.main_dispatch_sha -ceq $SourceCommit) "The signed plan was not dispatched from the exact source commit."
 Assert-True ([string]$plan.version -ceq $Version) "The signed artifact has a different version."
 Assert-True ([string]$plan.mode -ceq $Mode) "The signed artifact has a different mode."
 Assert-True ([string]$plan.release_tag -ceq $ReleaseTag) "The signed artifact has a different release tag."
 Assert-True ([string]$plan.public_key -ceq $ExpectedPublicKey) "The signed artifact has a different pinned key."
+Assert-True ([string]$plan.workflow_ref -ceq "$repo/.github/workflows/release-future.yml@refs/heads/main") "The signed plan was not produced by release-future on main."
 $requestedRunId = Get-EnvValue 'INPUT_RUN_ID'
-if ($requestedRunId) {
-    Assert-True ([string]$plan.run_id -ceq $requestedRunId) "The signed artifact was produced by run '$($plan.run_id)', not the requested run '$requestedRunId'."
-}
+Assert-True ($requestedRunId -cmatch '^[0-9]+$') "INPUT_RUN_ID must be numeric."
+Assert-True ([string]$plan.run_id -ceq $requestedRunId) "The signed artifact was produced by run '$($plan.run_id)', not the requested run '$requestedRunId'."
 
 Assert-True ([string]$staticQa.kind -ceq 'clipper-signed-static-qa') "Not a signed static QA report."
 Assert-True ($staticQa.passed -eq $true) "Signed static QA did not pass."
@@ -84,15 +108,74 @@ Assert-True ([string]$staticQa.build_report_sha256 -ceq $buildReportSha) "Signed
 Assert-True ([string]$staticQa.signing_report_sha256 -ceq $signingReportSha) "Signed static QA is not bound to this signature."
 
 Assert-True ([string]$packagedQa.kind -ceq 'clipper-packaged-qa') "No packaged QA report is present; publication stays blocked."
-Assert-True ($packagedQa.passed -eq $true) "Packaged QA did not pass; publication stays blocked."
+Assert-StrictTrue $packagedQa.passed "Packaged QA did not pass; publication stays blocked."
+Assert-True ([string]$packagedQa.repository -ceq $repo) "Packaged QA report is for a different repository."
 Assert-True ([string]$packagedQa.source_commit -ceq $SourceCommit) "Packaged QA is for a different source commit."
 Assert-True ([string]$packagedQa.version -ceq $Version) "Packaged QA is for a different version."
 Assert-True ([string]$packagedQa.mode -ceq $Mode) "Packaged QA is for a different mode."
 Assert-True ([string]$packagedQa.release_tag -ceq $ReleaseTag) "Packaged QA is for a different release tag."
-Assert-True ($null -ne $packagedQa.checks) "Packaged QA report has no checks."
-foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity')) {
-    $record = $packagedQa.checks.PSObject.Properties[$check].Value
-    Assert-True ($record -eq $true) "Packaged QA did not prove '$check'."
+Assert-True ([string]$packagedQa.public_key -ceq $ExpectedPublicKey) "Packaged QA was measured against a different pinned key."
+
+# Every mode must carry the full packaged proof, including launcher/portable
+# parity and user sentinels, not only the install/smoke/uninstall subset.
+$fullPackagedChecks = @(
+    'install',
+    'smoke_test',
+    'uninstall',
+    'payload_parity',
+    'launcher_parity',
+    'portable_parity',
+    'sentinels_preserved'
+)
+foreach ($check in $fullPackagedChecks) {
+    Assert-PackagedCheck -Report $packagedQa -Name $check
+}
+
+# Compact publication additionally needs the runtime proof that static checks
+# cannot substitute for.  A missing or non-true field blocks publication even
+# when the full-only checks passed.
+if ($Mode -ceq 'compact') {
+    foreach ($check in @(
+        'base_authenticated',
+        'compact_runtime',
+        'compact_apply_relaunch',
+        'automatic_full_fallback',
+        'fallback_once',
+        'fallback_no_manual_restart'
+    )) {
+        Assert-PackagedCheck -Report $packagedQa -Name $check
+    }
+    Assert-True ([string]$packagedQa.base_version -ceq $BaseVersion) "Packaged QA authenticated a different compact base version."
+    Assert-True ([string]$packagedQa.base_version -ceq [string]$plan.base.version) "Packaged QA base version does not match the signed plan."
+
+    # Every base pin that the immutable plan carries must be reproduced exactly.
+    # The plan schema (resolve-release-plan.ps1) carries version, release_tag,
+    # manifest, checksums, signature and portable pins; it has no installer pin.
+    Assert-True ([string]$packagedQa.base_manifest_sha256 -ceq [string]$plan.base.manifest_sha256) "Packaged QA base manifest pin does not match the signed plan."
+    Assert-True ([string]$packagedQa.base_checksums_sha256 -ceq [string]$plan.base.checksums_sha256) "Packaged QA base checksums pin does not match the signed plan."
+    Assert-True ([string]$packagedQa.base_signature_sha256 -ceq [string]$plan.base.signature_sha256) "Packaged QA base signature pin does not match the signed plan."
+    Assert-True ([string]$packagedQa.base_portable_sha256 -ceq [string]$plan.base.portable_sha256) "Packaged QA base portable pin does not match the signed plan."
+
+    # The plan does not pin the base installer digest.  Join it to the exact
+    # base-authentication evidence written while verify_base_assets.py parsed
+    # the signed base checksums: that report records the installer digest it
+    # checked against the authenticated sums.  Its four plan-pinned inputs are
+    # re-checked here, and its installer digest must equal the packaged report.
+    # Publication does not re-download the base sums (they are not in the signed
+    # target bundle), so this is a QA-evidence join, not an independent hash.
+    Assert-Hex64 ([string]$packagedQa.base_installer_sha256) 'Packaged QA base_installer_sha256'
+    $baseAuth = Read-JsonFile (Join-Path $QaDir 'base-authenticate.json')
+    Assert-StrictTrue $baseAuth.ok "Compact base authentication did not report ok."
+    Assert-StrictTrue $baseAuth.authenticated "Compact base checksums were not authenticated."
+    Assert-True ([string]$baseAuth.base_version -ceq $BaseVersion) "Compact base authentication is for a different base version."
+    Assert-True ([string]$baseAuth.manifest_sha256 -ceq [string]$plan.base.manifest_sha256) "Compact base authentication manifest pin does not match the signed plan."
+    Assert-True ([string]$baseAuth.checksums_sha256 -ceq [string]$plan.base.checksums_sha256) "Compact base authentication checksums pin does not match the signed plan."
+    Assert-True ([string]$baseAuth.signature_sha256 -ceq [string]$plan.base.signature_sha256) "Compact base authentication signature pin does not match the signed plan."
+    Assert-True ([string]$baseAuth.portable_sha256 -ceq [string]$plan.base.portable_sha256) "Compact base authentication portable pin does not match the signed plan."
+    Assert-True ([string]$baseAuth.installer_sha256 -ceq [string]$packagedQa.base_installer_sha256) "Packaged QA base installer digest does not match the authenticated base evidence."
+}
+else {
+    Assert-True (-not [string]$packagedQa.base_version) "Full-only packaged QA must not claim a compact base version."
 }
 
 # Re-run the signed-artifact gate on this runner before any remote write.
@@ -122,6 +205,32 @@ $installer = "ClipperSetup-$Version.exe"
 $portable = "clipper-$Version-windows-x64-native.zip"
 Assert-True ([string]$packagedQa.installer_sha256 -ceq $artifactRecords[$installer].sha256) "Packaged QA installer hash does not match the signed artifact."
 Assert-True ([string]$packagedQa.portable_sha256 -ceq $artifactRecords[$portable].sha256) "Packaged QA portable hash does not match the signed artifact."
+
+# The packaged report is written by the unprivileged QA job, not by the release
+# key.  It must nevertheless carry the exact signed-envelope digests.  These are
+# required (not optional): a report that omits or rewrites them cannot pass.
+$envelopeBindings = [ordered]@{
+    plan_sha256           = $planSha
+    build_report_sha256   = $buildReportSha
+    signing_report_sha256 = $signingReportSha
+}
+foreach ($field in $envelopeBindings.Keys) {
+    $property = $packagedQa.PSObject.Properties[$field]
+    Assert-True ($null -ne $property) "Packaged QA report is missing the signed-envelope binding '$field'."
+    Assert-True ([string]$property.Value -ceq $envelopeBindings[$field]) "Packaged QA report '$field' is not bound to the exact signed envelope."
+}
+
+# Target manifest/payload/envelope evidence must also describe the exact signed
+# bytes, not merely a matching version string.
+Assert-True ([string]$packagedQa.manifest_sha256 -ceq $artifactRecords["ClipperManifest-$Version.json"].sha256) "Packaged QA target manifest digest does not match the signed artifact."
+if ($Mode -ceq 'compact') {
+    # The signed target bundle does carry the base manifest.  Bind the actual
+    # signed bytes to the immutable plan base pin here, independently of the
+    # QA report.
+    Assert-True ($artifactRecords["ClipperManifest-$BaseVersion.json"].sha256 -ceq [string]$plan.base.manifest_sha256) "The signed base manifest does not match the signed plan base pin."
+    Assert-True ([string]$packagedQa.payload_sha256 -ceq $artifactRecords["ClipperPayload-$Version.zip"].sha256) "Packaged QA compact payload digest does not match the signed artifact."
+    Assert-True ([string]$packagedQa.envelope_sha256 -ceq $artifactRecords["ClipperPayload-$Version.json"].sha256) "Packaged QA compact envelope digest does not match the signed artifact."
+}
 
 # The tag must already exist and still resolve to the exact source commit.
 function Assert-RemoteTagCommit {

@@ -5,7 +5,9 @@ name: release-future
 #
 # Flow:
 #   plan -> unsigned hosted Windows build -> protected signing job ->
-#   unprivileged signed-artifact QA + packaged-QA hook (fail closed)
+#   unprivileged signed-artifact QA + packaged install/smoke/uninstall QA
+#   (+ packaged compact apply/relaunch, forced refusal and automatic full
+#   fallback when mode is compact)
 #
 # Publication is a separate manual workflow (release-publish.yml) behind its own
 # admin-controlled repository variable and environment. This workflow has
@@ -89,10 +91,56 @@ env:
   INPUT_BASE_PORTABLE_SHA256: ${{ github.event.inputs.base_portable_sha256 }}
 
 jobs:
+  # The dispatch workflow YAML itself comes from refs/heads/main. Everything
+  # privileged checks out `github.sha`, never the requested input directly, so a
+  # release commit cannot substitute its own validation scripts. This gate runs
+  # before plan, build, sign and QA; a diff between the requested commit and the
+  # dispatch commit fails closed.
+  trusted-source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Require main and the exact dispatch commit
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_REF: ${{ github.ref }}
+          REPOSITORY: ${{ github.repository }}
+          DISPATCH_SHA: ${{ github.sha }}
+          REQUESTED_COMMIT: ${{ github.event.inputs.source_commit }}
+        run: |
+          if [ "$REPOSITORY" != "hatermedia/clipper" ]; then
+            echo "::error::Unexpected repository '$REPOSITORY'."
+            exit 1
+          fi
+          if [ "$RUNNER_ENVIRONMENT" != "github-hosted" ]; then
+            echo "::error::release-future must run on a GitHub-hosted runner, not '$RUNNER_ENVIRONMENT'."
+            exit 1
+          fi
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::release-future is manual-dispatch only, not '$EVENT_NAME'."
+            exit 1
+          fi
+          if [ "$EVENT_REF" != "refs/heads/main" ]; then
+            echo "::error::release-future must run from refs/heads/main, not '$EVENT_REF'."
+            exit 1
+          fi
+          if ! printf '%s' "$REQUESTED_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::source_commit must be a full 40-character lowercase commit SHA."
+            exit 1
+          fi
+          if [ "$REQUESTED_COMMIT" != "$DISPATCH_SHA" ]; then
+            echo "::error::source_commit must equal the dispatch commit $DISPATCH_SHA on refs/heads/main, not '$REQUESTED_COMMIT'. A release commit may not supply the trusted validation scripts."
+            exit 1
+          fi
+
   # Fail the run before any build or environment reference when the admin has
   # not explicitly provisioned the protected signing environment. A skipped job
   # would look green; this gate makes the unprovisioned state an error.
   signing-gate:
+    needs: trusted-source
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -101,6 +149,7 @@ jobs:
       - name: Require main and an explicitly provisioned signing environment
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
           REPOSITORY: ${{ github.repository }}
           SIGNING_ENVIRONMENT_READY: ${{ vars.CLIPPER_SIGNING_ENVIRONMENT_READY }}
@@ -113,6 +162,10 @@ jobs:
             echo "::error::release-future must run on a GitHub-hosted runner, not '$RUNNER_ENVIRONMENT'."
             exit 1
           fi
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::release-future is manual-dispatch only, not '$EVENT_NAME'."
+            exit 1
+          fi
           if [ "$EVENT_REF" != "refs/heads/main" ]; then
             echo "::error::release-future must run from refs/heads/main, not '$EVENT_REF'."
             exit 1
@@ -123,7 +176,7 @@ jobs:
           fi
 
   plan:
-    needs: signing-gate
+    needs: [trusted-source, signing-gate]
     if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
     timeout-minutes: 10
@@ -145,23 +198,46 @@ jobs:
           exit 0
 
       - name: Checkout exact source commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ github.event.inputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      # Pure executable data-shape contracts for the packaged compact harness.
+      # They use synthetic temp files and stubs only: no product import, installer,
+      # app, UI, activation, build, dependency install, key or private material.
+      # This is the unprivileged preflight job; the signer never runs them.
+      - name: Run pure compact QA contract shape tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-packaged\qa_tools'
+          python -m unittest discover -s $tools -p 'test_contract_shapes.py' -v
+          if ($LASTEXITCODE -ne 0) { throw "Compact QA Python shape contracts failed ($LASTEXITCODE)." }
+          & (Join-Path $tools 'Test-CompactContract.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Compact QA PowerShell shape contracts failed ($LASTEXITCODE)." }
+          exit 0
 
       - name: Resolve and validate release plan
         id: plan
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:INPUT_SOURCE_COMMIT -cne $env:GITHUB_SHA) {
+            throw "The requested source commit does not equal the trusted dispatch commit."
+          }
           & (Join-Path $env:GITHUB_WORKSPACE '.github\release\resolve-release-plan.ps1')
           if ($LASTEXITCODE -ne 0) { throw "Release plan validation failed ($LASTEXITCODE)." }
           exit 0
 
       - name: Upload release plan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
@@ -196,15 +272,15 @@ jobs:
           exit 0
 
       - name: Download release plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
 
       - name: Checkout exact source commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -212,12 +288,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_COMMIT -cne $env:GITHUB_SHA) {
+            throw "The plan does not bind the trusted dispatch commit; refusing to build."
+          }
           & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
           if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
           exit 0
 
       - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
 
@@ -536,7 +615,7 @@ jobs:
           exit 0
 
       - name: Upload unsigned build and evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-unsigned
           path: ${{ runner.temp }}/bundle
@@ -577,14 +656,16 @@ jobs:
       EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
       EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
     steps:
+      # The unsigned upload is data only. This job invokes scripts exclusively
+      # from the trusted github.sha checkout and never executes an artifact file.
       - name: Download unsigned build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-unsigned
           path: ${{ runner.temp }}/signed
 
       - name: Download release plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
@@ -597,14 +678,14 @@ jobs:
           exit 0
 
       - name: Checkout exact reviewed source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
 
@@ -612,6 +693,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_COMMIT -cne $env:GITHUB_SHA) {
+            throw "The plan does not bind the trusted dispatch commit; refusing to sign."
+          }
           & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
           if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
           exit 0
@@ -634,7 +718,7 @@ jobs:
           exit 0
 
       - name: Upload signed build and signing evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-signed
           path: ${{ runner.temp }}/signed
@@ -656,7 +740,10 @@ jobs:
     needs: [plan, build, sign]
     if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
-    timeout-minutes: 60
+    # Full-only install/smoke/parity/uninstall plus the compact runtime proof:
+    # base install, real apply/relaunch, forced refusal, automatic full fallback
+    # and a second install/uninstall pass. Keep the disposable runner guard.
+    timeout-minutes: 120
     permissions:
       contents: read
       actions: read
@@ -670,13 +757,13 @@ jobs:
       EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
     steps:
       - name: Download signed build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-signed
           path: ${{ runner.temp }}/signed
 
       - name: Download release plan
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: clipper-release-plan
           path: ${{ runner.temp }}/release-plan
@@ -689,14 +776,14 @@ jobs:
           exit 0
 
       - name: Checkout exact reviewed source
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          ref: ${{ needs.plan.outputs.source_commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
       - name: Setup Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13"
 
@@ -704,6 +791,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:SOURCE_COMMIT -cne $env:GITHUB_SHA) {
+            throw "The plan does not bind the trusted dispatch commit; refusing packaged QA."
+          }
           & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
           if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
           exit 0
@@ -731,26 +821,77 @@ jobs:
           exit 0
 
       - name: Upload signed static QA report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-qa
           path: ${{ runner.temp }}/qa
           if-no-files-found: error
           retention-days: 14
 
-      # The pipeline intentionally fails closed here until a full packaged
-      # install/smoke/uninstall harness is committed and reviewed. Static
-      # signature checks are not proof that the installer works.
-      - name: Run packaged QA harness (fail closed if absent)
+      # The packaged harness is real install/smoke/uninstall QA. In compact mode
+      # it additionally exercises the exact packaged apply/relaunch, a forced
+      # first-rename refusal with the signed base intact, and the one automatic
+      # signed full-installer fallback. Static checks never substitute for it.
+      - name: Download exact public compact base assets for packaged QA
+        if: needs.plan.outputs.mode == 'compact'
+        shell: pwsh
+        env:
+          # gh release download authenticates with the workflow token; the
+          # token is scoped to this download and dropped before any packaged
+          # executable runs. The harness refuses to run with it present.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseVersion = $env:BASE_VERSION
+          if ($baseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Packaged QA needs an exact BASE_VERSION, not '$baseVersion'." }
+          $baseTag = "v$baseVersion"
+          $baseDir = Join-Path $env:RUNNER_TEMP 'qa-base-assets'
+          Remove-Item -LiteralPath $baseDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $baseDir | Out-Null
+
+          $view = (& gh release view $baseTag --repo $env:GITHUB_REPOSITORY --json isDraft,isPrerelease,tagName 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $view) { throw "Could not read the base release $baseTag ($LASTEXITCODE)." }
+          $viewJson = $view | ConvertFrom-Json
+          if ($viewJson.isDraft -ne $false -or $viewJson.isPrerelease -ne $false) {
+            throw "Base release $baseTag is a draft or prerelease."
+          }
+          if ([string]$viewJson.tagName -cne $baseTag) { throw 'The base release tag does not match the plan.' }
+
+          & gh release download $baseTag --repo $env:GITHUB_REPOSITORY --dir $baseDir `
+            --pattern "ClipperSetup-$baseVersion.exe" `
+            --pattern "ClipperManifest-$baseVersion.json" `
+            --pattern "SHA256SUMS-$baseVersion.txt" `
+            --pattern "SHA256SUMS-$baseVersion.txt.sig" `
+            --pattern "clipper-$baseVersion-windows-x64-native.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact public base assets ($LASTEXITCODE)." }
+          Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+
+          foreach ($name in @(
+            "ClipperSetup-$baseVersion.exe",
+            "ClipperManifest-$baseVersion.json",
+            "SHA256SUMS-$baseVersion.txt",
+            "SHA256SUMS-$baseVersion.txt.sig",
+            "clipper-$baseVersion-windows-x64-native.zip"
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $baseDir $name) -PathType Leaf)) {
+              throw "Base asset is missing after download: $name"
+            }
+          }
+          Write-Host "Downloaded read-only compact base assets for $baseTag into $baseDir"
+          exit 0
+
+      - name: Run packaged QA harness
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $harness = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-packaged\run.ps1'
           if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) {
-            throw "No packaged QA harness is committed at .github/release/qa-packaged/run.ps1. Signed static QA passed, but publication stays blocked until the packaged install/smoke/uninstall harness exists."
+            throw "No packaged QA harness is committed at .github/release/qa-packaged/run.ps1. Publication stays blocked."
           }
           $qaOut = Join-Path $env:RUNNER_TEMP 'qa-packaged'
           New-Item -ItemType Directory -Force $qaOut | Out-Null
+          $baseRoot = ''
+          if ($env:MODE -ceq 'compact') { $baseRoot = Join-Path $env:RUNNER_TEMP 'qa-base-assets' }
           & $harness `
             -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
             -Version $env:VERSION `
@@ -759,31 +900,61 @@ jobs:
             -SourceCommit $env:SOURCE_COMMIT `
             -ReleaseTag $env:RELEASE_TAG `
             -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
-            -OutDir $qaOut
+            -OutDir $qaOut `
+            -BaseAssetsRoot $baseRoot `
+            -StaticQaReport (Join-Path $env:RUNNER_TEMP 'qa\qa-static-report.json')
           if ($LASTEXITCODE -ne 0) { throw "Packaged QA harness failed ($LASTEXITCODE)." }
           $reportPath = Join-Path $qaOut 'qa-packaged-report.json'
           if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw "Packaged QA harness wrote no report." }
           $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
-          if ($report.passed -ne $true) { throw "Packaged QA did not pass." }
+          if ($report.passed -ne $true) { throw "Packaged QA did not pass: $($report.reason)" }
           if ([string]$report.version -cne $env:VERSION -or [string]$report.source_commit -cne $env:SOURCE_COMMIT) {
             throw "Packaged QA report does not describe this exact release."
           }
           if ([string]$report.mode -cne $env:MODE -or [string]$report.release_tag -cne $env:RELEASE_TAG) {
             throw "Packaged QA report does not describe this exact mode/tag."
           }
-          foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity')) {
+          foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity', 'launcher_parity', 'portable_parity', 'sentinels_preserved')) {
             if ($report.checks.PSObject.Properties[$check].Value -ne $true) {
               throw "Packaged QA did not prove '$check'."
+            }
+          }
+          if ($env:MODE -ceq 'compact') {
+            foreach ($check in @(
+              'base_authenticated',
+              'compact_runtime',
+              'compact_apply_relaunch',
+              'automatic_full_fallback',
+              'fallback_once',
+              'fallback_no_manual_restart'
+            )) {
+              if ($report.checks.PSObject.Properties[$check].Value -ne $true) {
+                throw "Packaged QA did not prove the compact check '$check'."
+              }
+            }
+            if ([string]$report.base_version -cne $env:BASE_VERSION) {
+              throw "Packaged QA authenticated a different compact base version."
+            }
+            foreach ($field in @('base_manifest_sha256', 'base_installer_sha256', 'base_checksums_sha256', 'base_signature_sha256', 'base_portable_sha256')) {
+              if ([string]$report.$field -notmatch '^[0-9a-f]{64}$') {
+                throw "Packaged QA did not report the compact base pin '$field'."
+              }
+            }
+          }
+          foreach ($field in @('plan_sha256', 'build_report_sha256', 'signing_report_sha256')) {
+            if ([string]$report.$field -notmatch '^[0-9a-f]{64}$') {
+              throw "Packaged QA did not carry the signed envelope binding '$field'."
             }
           }
           exit 0
 
       - name: Upload packaged QA report
-        uses: actions/upload-artifact@v4
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-qa-packaged
           path: ${{ runner.temp }}/qa-packaged
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 14
 
       - name: Summarize signed QA
@@ -793,5 +964,12 @@ jobs:
           Add-Content $env:GITHUB_STEP_SUMMARY "## Signed QA"
           Add-Content $env:GITHUB_STEP_SUMMARY "- Version: $($report.version) ($($report.mode))"
           Add-Content $env:GITHUB_STEP_SUMMARY "- Signature/public key: verified"
-          Add-Content $env:GITHUB_STEP_SUMMARY "- Packaged QA: required separately; this step fails closed until the harness exists"
+          $packagedPath = Join-Path $env:RUNNER_TEMP 'qa-packaged\qa-packaged-report.json'
+          if (Test-Path -LiteralPath $packagedPath -PathType Leaf) {
+            $packaged = Get-Content -LiteralPath $packagedPath -Raw | ConvertFrom-Json
+            Add-Content $env:GITHUB_STEP_SUMMARY "- Packaged QA: passed=$($packaged.passed); reason=$($packaged.reason)"
+          }
+          else {
+            Add-Content $env:GITHUB_STEP_SUMMARY "- Packaged QA: no report was written"
+          }
           exit 0
