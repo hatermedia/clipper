@@ -4,6 +4,22 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## [0.9.14] - 2026-12-12
+
+Unpublished full-installer acceptance candidate. This is not a public release
+and it is not published, tagged or offered to any install.
+
+- Version-only successor to 0.9.13 for full-only release and install automation
+  acceptance. The existing compact-capable client is retained unchanged, but
+  no compact payload, envelope or base manifest is produced.
+- No functional, UI, detection, preset, asset, dependency or PowerShell changes
+  are included. The application payload is the 0.9.13 tree apart from the
+  version metadata.
+- No public download links, website changes or release announcement are part of
+  this candidate.
+
+Release notes: `docs/RELEASE_NOTES_v0.9.14.md`.
+
 ## [0.9.13] - 2026-12-11
 
 The compact successor for the exact 0.9.12 base. An install of exactly 0.9.12
