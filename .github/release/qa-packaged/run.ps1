@@ -107,7 +107,20 @@ function Test-BuildInfoLine {
 function Invoke-SilentInstaller {
     param([string]$Path, [string]$Label)
     Write-QaLog "Running ${Label} silently: $Path /S"
-    $proc = Start-Process -FilePath $Path -ArgumentList '/S' -PassThru
+    # In compact mode the verified in-box Windows Desktop module path is scoped
+    # only around installer creation so the installed app tree inherits it. In
+    # full-only mode the compact preflight never ran and this is a no-op.
+    $savedModulePath = $null
+    if ($script:CompactCleanPSModulePath) {
+        $savedModulePath = $env:PSModulePath
+        $env:PSModulePath = [string]$script:CompactCleanPSModulePath
+    }
+    try {
+        $proc = Start-Process -FilePath $Path -ArgumentList '/S' -PassThru
+    }
+    finally {
+        if ($null -ne $savedModulePath) { $env:PSModulePath = $savedModulePath }
+    }
     Wait-ForExit $proc 900 $Label
     if ($proc.ExitCode -ne 0) { throw "$Label exited with code $($proc.ExitCode)." }
     Write-QaLog "$Label exit code 0"
@@ -399,6 +412,10 @@ $script:InstallerSha256 = $null
 $script:PortableSha256 = $null
 $script:RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\..'))
 $script:Python = $null
+# Set only by the compact runtime proof after the Windows PowerShell 5.1
+# preflight proves the inherited pwsh module path needs a scoped in-box Desktop
+# replacement; remains $null for full-only mode and for an already-clean host.
+$script:CompactCleanPSModulePath = $null
 
 try {
     # --- Guard: hosted, read-only context, no credentials, clean profile ----

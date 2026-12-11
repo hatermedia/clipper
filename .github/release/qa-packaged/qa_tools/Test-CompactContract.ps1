@@ -134,6 +134,19 @@ try {
     [IO.File]::WriteAllText($partial, '{"a":', $utf8)
     Assert-Test ($null -eq (Get-CompactJsonOrNull $partial)) 'partial JSON is null, not a throw'
 
+    $txnRoot = Join-Path $work 'txn'
+    New-Item -ItemType Directory -Force -Path $txnRoot | Out-Null
+    [IO.File]::WriteAllText((Join-Path $txnRoot 'ClipperPayload-9.8.7.json'), '{"signed":true}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $txnRoot 'ClipperManifest-9.8.6.json'), '{}', $utf8)
+    [IO.File]::WriteAllText((Join-Path $txnRoot 'SHA256SUMS-9.8.7.txt'), 'sums', $utf8)
+    [IO.File]::WriteAllText((Join-Path $txnRoot 'unrelated.txt'), 'x', $utf8)
+    $envelopePath = Join-Path $txnRoot 'ClipperPayload-9.8.7.json'
+    $envelopeEvidence = Get-CompactEnvelopeEvidence -Root $txnRoot -Expected $envelopePath
+    Assert-Test $envelopeEvidence.expected_exists 'staged envelope evidence detects the exact expected file'
+    Assert-Test (@($envelopeEvidence.matching_files).Count -eq 3) 'staged envelope evidence lists only signed-chain candidates'
+    Assert-Test (@($envelopeEvidence.matching_files | Where-Object { $_.name -eq 'unrelated.txt' }).Count -eq 0) 'staged envelope evidence ignores unrelated files'
+    Assert-Test (-not $envelopeEvidence.staged_dir) 'staged envelope evidence reports a missing staged directory'
+
     Expect-Throw 'Wait-Compact propagates a programming error' {
         Wait-Compact -TimeoutSeconds 2 -IntervalMs 50 -Probe { throw 'synthetic programming error' }
     }

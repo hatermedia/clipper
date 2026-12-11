@@ -280,6 +280,58 @@ def test_pure_contract_shape_tests_run_unprivileged_not_in_signer() -> None:
         assert forbidden not in shapes, forbidden
 
 
+def test_compact_harness_reproduces_pwsh_module_path_before_product_processes() -> None:
+    qa = RELEASE_DIR / "qa-packaged"
+    preflight_path = qa / "qa_tools" / "ps51_preflight.py"
+    assert preflight_path.is_file(), "The QA-only PowerShell preflight must be committed."
+    preflight = _read(preflight_path)
+    for fragment in (
+        "WindowsPowerShell",
+        "assert_system_host",
+        "Get-FileHash",
+        "PSModulePath",
+        "pwsh_module_path_detected",
+        "inherited_psmodulepath",
+        "corrected",
+        "hash_identity",
+    ):
+        assert fragment in preflight, fragment
+    # It must remain QA-only: no wrapper/shim install and no TLS bypass.
+    for forbidden in ("CERT_NONE", "verify=False", "--insecure",
+                      "NODE_TLS_REJECT_UNAUTHORIZED"):
+        assert forbidden not in preflight, forbidden
+
+    compact = _read(qa / "compact.ps1")
+    assert "Initialize-CompactPowerShellEnvironment" in compact
+    assert "Assert-CompactStagedEnvelopeEnvironment" in compact
+    assert "ps51_preflight.py" in compact
+    assert "$env:PSModulePath = [string]$script:CompactCleanPSModulePath" in compact
+    assert "$env:PSModulePath = $savedModulePath" in compact
+    assert "powershell-preflight.json" in compact
+    assert "staged-powershell-preflight.json" in compact
+    assert "staged-envelope-evidence.json" in compact
+    assert "ClipperPayload-$script:CompactVersion.json" in compact
+    for forbidden in ("CERT_NONE", "verify=False", "--insecure",
+                      "NODE_TLS_REJECT_UNAUTHORIZED"):
+        assert forbidden not in compact, forbidden
+    # The verified environment is established before any packaged process starts.
+    runtime = compact[compact.index("function Invoke-CompactRuntimeProof") :]
+    assert runtime.index("Initialize-CompactPowerShellEnvironment") < runtime.index(
+        "Invoke-SilentInstaller"
+    )
+
+    harness = _read(qa / "run.ps1")
+    assert "CompactCleanPSModulePath" in harness
+    assert harness.index("$savedModulePath = $env:PSModulePath") < harness.index(
+        "$proc = Start-Process -FilePath $Path"
+    )
+
+    contract = _read(qa / "CONTRACT.md")
+    assert "Windows PowerShell 5.1 preflight" in contract
+    assert "staged-envelope-evidence.json" in contract
+    assert "no product file, wrapper" in contract.lower()
+
+
 def test_signed_qa_is_unprivileged_and_runs_real_packaged_qa() -> None:
     workflow = _read(FUTURE)
     qa = _job_block(workflow, "signed-qa")

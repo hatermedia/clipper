@@ -156,11 +156,17 @@ runs the packaged runtime proof on the disposable hosted runner: base install,
 app-side stage/consent, real launcher apply/relaunch, a forced first-rename
 refusal with the signed base intact, the launcher relaunching the prior app, one
 automatic signed full-installer handoff, and the final target app with payload
-parity and user sentinels. The transport fixture trusts a per-process temporary
-CA only, never a runner trust store, and never disables TLS or the product's
-Ed25519 check. No static report is accepted as a substitute. Every reachable
-outcome writes `qa-packaged-report.json`, and any failure or inconclusive check
-exits non-zero.
+parity and user sentinels. Before any packaged process starts, a bounded Windows
+PowerShell 5.1 preflight records the inherited `pwsh` module-path contamination
+and a clean in-box Desktop-module control run, and proves the exact staged
+envelope digest in that product-inherited environment. Only the verified module
+root is scoped, only around product process creation (installer, launcher,
+Python driver, uninstaller), and the harness keeps its own `pwsh` path; no
+product file, wrapper, shim, TLS bypass or signature bypass is introduced. The
+transport fixture trusts a per-process temporary CA only, never a runner trust
+store, and never disables TLS or the product's Ed25519 check. No static report is
+accepted as a substitute. Every reachable outcome writes
+`qa-packaged-report.json`, and any failure or inconclusive check exits non-zero.
 
 `compact` publication requires all six compact runtime checks
 (`base_authenticated`, `compact_runtime`, `compact_apply_relaunch`,

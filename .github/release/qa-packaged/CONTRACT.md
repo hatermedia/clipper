@@ -65,6 +65,51 @@ The compact fixture additionally refuses unless `RUNNER_TEMP` is a non-reparse
 directory containing `OutDir`. Any guard failure exits non-zero without touching
 `SignedRoot`.
 
+## Windows PowerShell 5.1 preflight and scoped product environment
+
+The hosted harness runs under `pwsh`. The installed product generates its
+automatic-Setup helper with the absolute in-box
+`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, and that helper
+inherits the app/lane environment. A GitHub `pwsh` module path therefore makes
+the 5.1 child resolve `Get-FileHash` from the wrong Utility layer, so the
+product helper logs `signed envelope unreadable` before Setup even though the
+signed envelope and pinned key are unchanged. This was proved on the external
+QA lane (runs `48618598071`, `48625812582`, `48627379683` and the later signed
+two-hop lane) and is an environment defect, not a signature defect.
+
+The signed two-hop acceptance for that external QA ref passed on run
+`48722396935` at QA commit `6a28975`. This module ports only the proven host
+preflight and the scoped product environment from that ref; it makes no new
+hosted-run or release-acceptance claim of its own.
+
+`qa_tools/ps51_preflight.py` reproduces that inheritance before any packaged
+process starts: it runs the exact absolute system 5.1 host (never a `PATH` hit,
+never a wrapper, shim or copied binary) with the inherited environment and
+records `PSVersion`, `PSEdition`, `$PSHOME`, the actual child executable,
+`Get-Command Get-FileHash` type/module/version or the exact error, and
+`Get-FileHash -LiteralPath <path> -Algorithm SHA256` for the frozen release
+envelope and the expected app-default state-root envelope path. When the
+inherited `PSModulePath` contains a PowerShell 7 root, the same probe runs again
+with only the verified in-box Desktop module root (`$PSHOME\Modules`).
+
+The report `powershell-preflight.json` retains both the original and clean
+(control) probes, `pwsh_module_path_detected`, `corrected`, the exact envelope
+digests and the hygiene flags. Only when the clean run proves the real
+`Get-FileHash` is the harness allowed to set `PSModulePath` to that verified
+module root, and only around product process creation: the silent installer,
+the packaged launcher, the Python driver that calls the installed product
+module, and the uninstaller. The harness restores its own `pwsh` module path in
+`finally` after each `Start-Process`. No product file, wrapper directory, PATH
+entry, alternate host, TLS bypass or signature bypass is introduced.
+
+After staging, the same probe runs against the actual staged envelope
+`<transaction_root>\ClipperPayload-<version>.json` in the product-inherited
+environment and requires its SHA-256 to equal both the signed envelope digest
+and the staged summary digest. A bounded wait covers a slow file publish; if the
+path is still absent or does not match, `staged-envelope-evidence.json` records
+the transaction-root candidates, the `staged/` flag, the expected digest and the
+full preflight, and the run fails closed.
+
 ## Report
 
 On every reachable outcome the harness writes `<OutDir>/qa-packaged-report.json`
@@ -209,6 +254,14 @@ public bytes.
    stores. The runner-only hosts mapping is restored in `finally`. TLS
    verification is never disabled and the product's Ed25519 check and pinned key
    are unchanged.
+10. **Windows PowerShell 5.1 environment.** Before any packaged process starts,
+    the absolute in-box 5.1 host proves the inherited `Get-FileHash` outcome and
+    a clean Desktop-module control run; after staging, the actual
+    `<transaction_root>\ClipperPayload-<version>.json` must hash to the signed
+    envelope digest in that product-inherited environment. Both reports
+    (`powershell-preflight.json`, `staged-powershell-preflight.json`) and the
+    staged evidence are retained. Only the verified module root is scoped, only
+    around product process creation; the harness keeps its own `pwsh` path.
 
 ## Explicit non-claims
 
@@ -220,4 +273,7 @@ public bytes.
   the public release endpoint was exercised.
 - The signing custodian signs offline. QA holds no private key and claims only
   checksum-bound provenance and signature validity.
+- The PowerShell 5.1 preflight is QA-only environment evidence. It never
+  patches, wraps or emulates the product helper, and it exposes no alternate
+  host, TLS bypass or signature bypass.
 - No release is published, tagged, drafted or promoted by this harness.

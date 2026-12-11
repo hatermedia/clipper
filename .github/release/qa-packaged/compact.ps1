@@ -16,13 +16,21 @@
 # The harness never starts Clipper for the fallback path and never writes an
 # outcome, verdict, claim or consent member itself. A path that cannot be made
 # measurable fails closed.
+#
+# Before any packaged process starts, a bounded Windows PowerShell 5.1 preflight
+# reproduces the environment the installed app and its generated helper inherit
+# (the GitHub-hosted harness itself runs under pwsh). It records the original
+# inherited run and a clean in-box Desktop module run, proves the exact staged
+# envelope digest, and only then scopes PSModulePath around product process
+# creation. No product file, wrapper, shim, TLS or signature behavior is touched.
 
 function Invoke-CompactBounded {
     param(
         [string]$File,
         [string]$ArgStr = '',
         [int]$TimeoutSec = 300,
-        [switch]$KillOnTimeout
+        [switch]$KillOnTimeout,
+        [switch]$CleanProductEnvironment
     )
     $leaf = [IO.Path]::GetFileNameWithoutExtension($File)
     $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -36,7 +44,21 @@ function Invoke-CompactBounded {
         RedirectStandardError  = $err
     }
     if ($ArgStr) { $sp['ArgumentList'] = $ArgStr }
-    $p = Start-Process @sp
+    # Scoped only around CreateProcess: the product process tree inherits the
+    # verified in-box Windows Desktop module path, while this pwsh harness keeps
+    # its own module path. The child environment block is fixed at creation, so
+    # restoring the harness value immediately afterwards is safe.
+    $savedModulePath = $null
+    if ($CleanProductEnvironment -and $script:CompactCleanPSModulePath) {
+        $savedModulePath = $env:PSModulePath
+        $env:PSModulePath = [string]$script:CompactCleanPSModulePath
+    }
+    try {
+        $p = Start-Process @sp
+    }
+    finally {
+        if ($null -ne $savedModulePath) { $env:PSModulePath = $savedModulePath }
+    }
     $exited = $p.WaitForExit($TimeoutSec * 1000)
     if (-not $exited -and $KillOnTimeout) {
         try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { try { $p.Kill() } catch { } }
@@ -61,6 +83,111 @@ function Invoke-CompactPython {
     param([string]$Script, [string[]]$Arguments = @(), [int]$TimeoutSec = 600)
     $argStr = '"{0}" {1}' -f $Script, ($Arguments -join ' ')
     return Invoke-CompactBounded -File $script:CompactPython -ArgStr $argStr -TimeoutSec $TimeoutSec
+}
+
+function Invoke-CompactPs51Preflight {
+    param(
+        [string]$Label,
+        [string]$OutFile,
+        [string[]]$Paths = @(),
+        [switch]$ProductEnvironment,
+        [int]$TimeoutSec = 120
+    )
+    $argv = @(
+        ('"{0}"' -f (Join-Path $script:CompactTools 'ps51_preflight.py')),
+        '--label', ('"{0}"' -f $Label),
+        '--out', ('"{0}"' -f $OutFile),
+        '--expected-sha256', ('"{0}"' -f $script:CompactEnvelopeSha256)
+    )
+    foreach ($path in @($Paths)) {
+        $argv += @('--path', ('"{0}"' -f $path))
+    }
+    $run = Invoke-CompactBounded -File $script:CompactPython -ArgStr ($argv -join ' ') -TimeoutSec $TimeoutSec -CleanProductEnvironment:$ProductEnvironment
+    $report = $null
+    try { $report = Get-CompactJsonOrNull $OutFile } catch { }
+    return [pscustomobject]@{
+        exit = $run.exit
+        timed_out = $run.timed_out
+        report = $report
+        stdout = $run.stdout
+        stderr = $run.stderr
+    }
+}
+
+function Get-CompactDefaultTxnRoot {
+    return [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Clipper')).TrimEnd('\')
+}
+
+function Get-CompactEnvelopeEvidence {
+    param([string]$Root, [string]$Expected)
+    $items = @()
+    try {
+        $items = @(Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(ClipperPayload-.*\.json|ClipperManifest-.*\.json|SHA256SUMS-.*\.txt(\.sig)?)$' } |
+            ForEach-Object {
+                [ordered]@{
+                    name = $_.Name
+                    bytes = [int64]$_.Length
+                    sha256 = (Get-Sha256 $_.FullName)
+                }
+            })
+    } catch { }
+    return [ordered]@{
+        root = $Root
+        expected = $Expected
+        expected_exists = [bool](Test-Path -LiteralPath $Expected -PathType Leaf)
+        staged_dir = [bool](Test-Path -LiteralPath (Join-Path $Root 'staged'))
+        matching_files = @($items)
+    }
+}
+
+function Initialize-CompactPowerShellEnvironment {
+    # Reproduce the exact inheritance chain used on the hosted runner
+    # (pwsh harness -> python preflight -> absolute in-box 5.1). The preflight
+    # hashes the frozen envelope and the expected app-default state-root path
+    # with the genuine Get-FileHash before any installer or launcher runs.
+    $script:CompactCleanPSModulePath = $null
+    $script:CompactPowerShellPreflight = $null
+    $inherited = [string]$env:PSModulePath
+    $paths = @(
+        (Join-Path $script:CompactReleaseDir ("ClipperPayload-$script:CompactVersion.json")),
+        (Join-Path (Get-CompactDefaultTxnRoot) ("ClipperPayload-$script:CompactVersion.json"))
+    )
+    $out = Join-Path $script:CompactWorkDir 'powershell-preflight.json'
+    $pre = Invoke-CompactPs51Preflight -Label 'inherited' -OutFile $out -Paths $paths
+    Assert-True ($pre.report -and $pre.report.ok) ('The Windows PowerShell 5.1 preflight failed: exit=' + [string]$pre.exit + ' ' + [string]$pre.stderr)
+    $original = $pre.report.original
+    $clean = $pre.report.clean.probe
+    $control = [ordered]@{
+        inherited_psmodulepath = $inherited
+        product_psmodulepath = $inherited
+        corrected = [bool]$pre.report.corrected
+        reason = [string]$pre.report.reason
+        executable = [string]$pre.report.executable
+        original = $original
+        clean = $clean
+        product_preflight = $null
+        scope = 'PSModulePath only, and only for product process creation; the pwsh harness keeps its own module path'
+    }
+    if ($pre.report.corrected) {
+        $script:CompactCleanPSModulePath = [string]$pre.report.clean.configured_module_path
+        Assert-True ([bool]$script:CompactCleanPSModulePath) 'The Windows PowerShell 5.1 preflight did not prove a clean in-box Desktop module path.'
+        $postOut = Join-Path $script:CompactWorkDir 'powershell-preflight-product.json'
+        $post = Invoke-CompactPs51Preflight -Label 'product-environment' -OutFile $postOut -Paths $paths -ProductEnvironment
+        Assert-True ($post.report -and $post.report.ok) ('The scoped product PowerShell environment did not verify: exit=' + [string]$post.exit + ' ' + [string]$post.stderr)
+        Assert-True (-not [bool]$post.report.pwsh_module_path_detected) 'The scoped product PowerShell environment still inherits a pwsh module path.'
+        $control.product_psmodulepath = [string]$script:CompactCleanPSModulePath
+        $control.product_preflight = $post.report
+        Write-QaLog ('PowerShell 5.1 preflight: reason=' + [string]$pre.report.reason + '; scoped PSModulePath=' + [string]$script:CompactCleanPSModulePath + '; verified Get-FileHash=' + [string]$post.report.original.info.command_module)
+    }
+    else {
+        # original.ok already proves the inherited environment resolves the
+        # in-box Utility module and hashes the envelope, so nothing is scoped.
+        Assert-True ([bool]$original.ok) 'The inherited PowerShell 5.1 environment is unusable and no clean environment was proved.'
+        Write-QaLog 'PowerShell 5.1 preflight: inherited environment already clean; no scoped PSModulePath'
+    }
+    $script:CompactPowerShellPreflight = $control
+    $script:CompactEvidence.powershell = $control
 }
 
 function Get-CompactJsonOrNull {
@@ -248,7 +375,7 @@ function Get-CompactLauncherConfig {
 function Invoke-CompactLauncher {
     param([string]$AttemptId, [int]$TimeoutSec = 1800)
     $argStr = '--config "{0}" --json apply --wait-pid 0 --relaunch --progress --attempt-id {1}' -f (Get-CompactLauncherConfig), $AttemptId
-    return Invoke-CompactBounded -File (Get-CompactLauncherExe) -ArgStr $argStr -TimeoutSec $TimeoutSec
+    return Invoke-CompactBounded -File (Get-CompactLauncherExe) -ArgStr $argStr -TimeoutSec $TimeoutSec -CleanProductEnvironment
 }
 
 function Start-CompactLauncher {
@@ -256,7 +383,17 @@ function Start-CompactLauncher {
     $out = Join-Path $script:CompactLogDir 'b2-launcher.out.txt'
     $err = Join-Path $script:CompactLogDir 'b2-launcher.err.txt'
     $argStr = '--config "{0}" --json apply --wait-pid 0 --relaunch --progress --attempt-id {1}' -f (Get-CompactLauncherConfig), $AttemptId
-    $proc = Start-Process -FilePath (Get-CompactLauncherExe) -ArgumentList $argStr -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+    $savedModulePath = $null
+    if ($script:CompactCleanPSModulePath) {
+        $savedModulePath = $env:PSModulePath
+        $env:PSModulePath = [string]$script:CompactCleanPSModulePath
+    }
+    try {
+        $proc = Start-Process -FilePath (Get-CompactLauncherExe) -ArgumentList $argStr -PassThru -NoNewWindow -RedirectStandardOutput $out -RedirectStandardError $err
+    }
+    finally {
+        if ($null -ne $savedModulePath) { $env:PSModulePath = $savedModulePath }
+    }
     return [pscustomobject]@{ proc = $proc; stdout = $out; stderr = $err; started_utc = (Get-Date).ToUniversalTime().ToString('o') }
 }
 
@@ -277,7 +414,7 @@ function Invoke-CompactDriver {
         '--expected-base-manifest-sha256', $script:CompactBaseManifestSha256
     )
     $args += $Extra
-    $run = Invoke-CompactBounded -File $script:CompactPython -ArgStr ($args -join ' ') -TimeoutSec $TimeoutSec
+    $run = Invoke-CompactBounded -File $script:CompactPython -ArgStr ($args -join ' ') -TimeoutSec $TimeoutSec -CleanProductEnvironment
     $json = $null
     try { $json = ($run.stdout | ConvertFrom-Json) } catch { }
     return [pscustomobject]@{ exit = $run.exit; timed_out = $run.timed_out; json = $json; stdout = $run.stdout; stderr = $run.stderr }
@@ -558,6 +695,50 @@ function Select-CompactStagedSummary {
     return $staged
 }
 
+function Assert-CompactStagedEnvelopeEnvironment {
+    param([object]$Staged)
+    # The installed app writes this exact file while staging, before the driver
+    # returns. A bounded wait keeps a slow publish from becoming a false
+    # missing-envelope failure; it never substitutes a different path or digest.
+    $root = $script:CompactTxnRoot
+    $envelope = Join-Path $root ("ClipperPayload-$script:CompactVersion.json")
+    $deadline = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path -LiteralPath $envelope -PathType Leaf) -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
+    $assetEnvelope = Join-Path $script:CompactReleaseDir ("ClipperPayload-$script:CompactVersion.json")
+    $out = Join-Path $script:CompactWorkDir 'staged-powershell-preflight.json'
+    $pre = Invoke-CompactPs51Preflight -Label 'staged-envelope' -OutFile $out -Paths @($envelope, $assetEnvelope) -ProductEnvironment
+    $evidence = Get-CompactEnvelopeEvidence -Root $root -Expected $envelope
+    $evidence['schema'] = 1
+    $evidence['kind'] = 'compact-staged-envelope-evidence'
+    $evidence['observed_at'] = (Get-Date).ToUniversalTime().ToString('o')
+    $evidence['staged_version'] = [string]$Staged.version
+    $evidence['staged_base_version'] = [string]$Staged.base_version
+    $evidence['staged_envelope_digest'] = [string]$Staged.envelope_digest
+    $evidence['expected_envelope_sha256'] = [string]$script:CompactEnvelopeSha256
+    $evidence['preflight'] = $pre.report
+    if (-not $pre.report -or -not $pre.report.ok) {
+        Write-JsonFile (Join-Path $script:CompactWorkDir 'staged-envelope-evidence.json') $evidence
+        throw ('The staged signed envelope did not verify in the product PowerShell 5.1 environment: exit=' + [string]$pre.exit + ' ' + [string]$pre.stderr)
+    }
+    $identity = $null
+    if ($pre.report.hash_identity -and $pre.report.hash_identity.PSObject.Properties[$envelope]) {
+        $identity = $pre.report.hash_identity.PSObject.Properties[$envelope].Value
+    }
+    Assert-True ($identity -and [bool]$identity.exists) "The staged signed envelope is missing: $envelope"
+    Assert-True ([string]$identity.sha256 -ceq ([string]$script:CompactEnvelopeSha256).ToLowerInvariant()) 'The staged signed envelope does not hash to the signed envelope digest.'
+    Assert-True ([string]$identity.sha256 -ceq ([string]$Staged.envelope_digest).ToLowerInvariant()) 'The staged summary and the staged envelope digest disagree.'
+    $script:CompactEvidence.staged_envelope = [ordered]@{
+        path = $envelope
+        sha256 = [string]$identity.sha256
+        expected_sha256 = [string]$script:CompactEnvelopeSha256
+        staged_digest = [string]$Staged.envelope_digest
+        preflight = $pre.report
+    }
+    Write-QaLog ('Staged envelope verified under Windows PowerShell 5.1: ' + [string]$identity.sha256)
+}
+
 function Stage-CompactTarget {
     $run = Invoke-CompactDriver -Mode 'stage' -TimeoutSec ([int]$script:CompactContract.timeouts.stage_seconds)
     Assert-True ($run.exit -eq 0 -and $run.json) ('Compact staging failed: exit=' + $run.exit + ' ' + [string]$run.stderr + ' ' + [string]$run.stdout)
@@ -575,6 +756,7 @@ function Stage-CompactTarget {
     Assert-True ($contract.target_version_ok -eq $true -and $contract.base_version_ok -eq $true) 'The staged chain does not describe this exact target/base.'
     Assert-True ($contract.complete -eq $true -and [int]$contract.verified_files -gt 0) 'The staged tree is incomplete.'
     $staged = Select-CompactStagedSummary -Response $run.json -TargetVersion $script:CompactVersion -BaseVersion $script:CompactBaseVersion -EnvelopeSha256 $script:CompactEnvelopeSha256
+    Assert-CompactStagedEnvelopeEnvironment -Staged $staged
     $stagedPath = Join-Path $script:CompactWorkDir 'staged.json'
     $responsePath = Join-Path $script:CompactWorkDir 'stage-response.json'
     $run.json | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $responsePath -Encoding utf8NoBOM
@@ -672,7 +854,7 @@ function Invoke-CompactForcedFallback {
     Resolve-CompactPaths
     $uninstaller = Join-Path $script:CompactInstallDir 'Uninstall.exe'
     Assert-True (Test-Path -LiteralPath $uninstaller -PathType Leaf) 'The compact target has no uninstaller.'
-    $uninstall = Invoke-CompactBounded -File $uninstaller -ArgStr '/S' -TimeoutSec 900
+    $uninstall = Invoke-CompactBounded -File $uninstaller -ArgStr '/S' -TimeoutSec 900 -CleanProductEnvironment
     $gone = Wait-Compact -TimeoutSeconds 180 -Probe { -not (Test-Path -LiteralPath (Join-Path $script:CompactInstallDir 'Clipper.exe')) }
     Assert-True ($gone) ('The compact target did not uninstall: exit=' + $uninstall.exit)
     $null = Wait-Compact -TimeoutSeconds 180 -Probe { -not @(Get-Process -Name 'Uninstall', 'Au_*' -ErrorAction SilentlyContinue).Count }
@@ -999,6 +1181,8 @@ function Invoke-CompactRuntimeProof {
     $script:CompactLoopStateDir = $null
     $script:CompactLoopState = $null
     $script:CompactSavedEnv = $null
+    $script:CompactCleanPSModulePath = $null
+    $script:CompactPowerShellPreflight = $null
     $script:CompactWatchers = New-Object System.Collections.ArrayList
     foreach ($name in @('compact_runtime', 'compact_apply_relaunch', 'automatic_full_fallback', 'fallback_once', 'fallback_no_manual_restart')) {
         $script:Checks[$name] = $false
@@ -1016,6 +1200,7 @@ function Invoke-CompactRuntimeProof {
         $signingReport = Read-JsonFile (Join-Path $EvidenceDir 'signing-report.json')
         Assert-CompactTargetAssets -ReleaseDir $ReleaseDir -StaticQa $StaticQa -SigningReport $signingReport
         Assert-True ([string]$script:BaseManifestSha256 -ceq $script:CompactBaseManifestSha256) 'The signed base manifest digest differs between the run binder and the compact proof.'
+        Initialize-CompactPowerShellEnvironment
         $baseAssets = Assert-CompactBaseAssets -BaseAssetsRoot $BaseAssetsRoot -BaseReport $BaseReport -PlanBase $PlanBase
         Assert-True ([string]$BaseReport.base_version -ceq $BaseVersion) 'The base authentication report is for a different base version.'
         Reset-CompactDisposableProfile
