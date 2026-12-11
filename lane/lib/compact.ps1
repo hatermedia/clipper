@@ -274,14 +274,11 @@ function Phase-B2 {
     $script:B2TimingOk = $false
     $script:B2PriorApp = $null
     $script:B2ReleaseAtUtc = $null
-    $uninstall = Join-Path $script:Install 'Uninstall.exe'
-    if (Test-Path -LiteralPath $uninstall) {
-        $u = Invoke-Bounded -File $uninstall -ArgStr '/S' -TimeoutSec 900
-        $gone = Wait-ForCondition -TimeoutSeconds 180 -Probe {
-            return (-not (Test-Path -LiteralPath (Join-Path $script:Install 'Clipper.exe')))
-        }
-        Add-Result 'B2-forced-refusal' 'uninstall_prior' $(if ($u.exit -eq 0 -and $gone) { 'PASS' } else { 'FAIL' }) ('exit=' + $u.exit + ' gone=' + [bool]$gone)
-    }
+    # The 0.9.12 full-only installer must run over the live 0.9.13 tree: the
+    # product uninstaller deliberately preserves user files, so an uninstalled
+    # folder is no longer a confirmed Clipper install and Setup refuses it (exit 3).
+    $previousVersion = Get-BuildInfoVersion $script:Install
+    Add-Result 'B2-forced-refusal' 'previous_tree' 'INFO' ('version=' + [string]$previousVersion)
     Stop-ClipperAll
     $launcherGone = Wait-ForCondition -TimeoutSeconds 60 -Probe {
         $p = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'ClipperLauncher' })
