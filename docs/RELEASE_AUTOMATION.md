@@ -189,12 +189,12 @@ permissions and never writes to GitHub.
 
 It uploads:
 
-- `clipper-<version>-<mode>-signed` — the exact signed release bundle and
+- `clipper-<version>-<mode>-signed`: the exact signed release bundle and
   evidence;
-- `clipper-<version>-<mode>-qa` — the signed static QA report;
-- `clipper-<version>-<mode>-qa-packaged` — the strict packaged QA report;
-- `clipper-release-plan` — the immutable plan for the publisher;
-- `clipper-sign-response-<build_run_id>-1` — `response-provenance.json` plus
+- `clipper-<version>-<mode>-qa`: the signed static QA report;
+- `clipper-<version>-<mode>-qa-packaged`: the strict packaged QA report;
+- `clipper-release-plan`: the immutable plan for the publisher;
+- `clipper-sign-response-<build_run_id>-1`: `response-provenance.json` plus
   the request, unsigned, request-archive, attestation, deployment and protected
   environment evidence.
 

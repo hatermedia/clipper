@@ -97,11 +97,11 @@ material.
 The producer publishes exactly one artifact named
 `clipper-sign-request-<run_id>-<run_attempt>` containing:
 
-- `request.json` — the flat schema in `request.schema.json`;
-- `SHA256SUMS-<version>.txt` — the exact versioned checksum bytes to be signed
+- `request.json`: the flat schema in `request.schema.json`;
+- `SHA256SUMS-<version>.txt`: the exact versioned checksum bytes to be signed
   (`<lowercase sha256>␠␠<name>` lines, no self-reference, installer entry
   required);
-- `request.attestation.jsonl` — the GitHub attestation bundle whose subject is
+- `request.attestation.jsonl`: the GitHub attestation bundle whose subject is
   the exact `request.json` bytes.
 
 The producer (`release-future.yml` → `sign-request` job) runs from `main` via
@@ -131,8 +131,8 @@ written when the refusal happened after collection), `3` means GitHub data or
 local IO could not be read. The report is created exclusively and never
 overwritten.
 
-Approval record example (stored outside the repository, from local secure data
-— not from GitHub):
+Approval record example (stored outside the repository, from local secure data,
+not from GitHub):
 
 ```json
 {
@@ -182,8 +182,8 @@ memory-only DPAPI bridge. It re-checks the report SHA-256, approval SHA-256,
 report/approval pins, clean checkout at the pinned commit, exact checksum bytes,
 and a pinned bridge file SHA-256. It then creates, create-exclusively:
 
-- `journal/<request_id>.json` — one use per request ID; a second call refuses;
-- `outbox/<version>-<request_id>.json` — the exact bridge argument list with an
+- `journal/<request_id>.json`: one use per request ID; a second call refuses;
+- `outbox/<version>-<request_id>.json`: the exact bridge argument list with an
   `<operator-supplied-currentuser-dpapi-blob>` placeholder.
 
 It never reads a key, imports the bridge, or executes it. Executing the
@@ -223,7 +223,7 @@ any workflow. Its ordering is deliberate:
    run, jobs, protected environment, artifact digest, attestation, version/tag
    state) using the same approval record and explicit pins as `verify.py`.
 3. Independently binds the operator-carried request zip to the freshly fetched
-   artifact — full zip bytes, request bytes, checksum bytes, and bundle bytes —
+   artifact (full zip bytes, request bytes, checksum bytes, and bundle bytes)
    plus the request ID, version, checksums SHA-256/size, source commit, run, and
    approval pins.
 4. Reserves create-exclusive `version`, `request-<id>`, and `sums-<sha>`
