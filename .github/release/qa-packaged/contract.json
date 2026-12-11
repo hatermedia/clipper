@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "kind": "clipper-compact-runtime-contract",
+  "setup_interlock_protocol": 1,
+  "first_rename_attempts": 5,
+  "transient_winerrors": [5, 32, 33],
+  "quotas": {
+    "compact_payload_gets": 1,
+    "apply_installer_gets": 0,
+    "apply_payload_gets": 0,
+    "fallback_installer_gets": 1,
+    "fallback_payload_gets": 0,
+    "setup_processes_per_consent": 1,
+    "prior_app_spawns_per_launcher": 1,
+    "final_app_spawns": 1
+  },
+  "timeouts": {
+    "stage_seconds": 1800,
+    "launcher_seconds": 1800,
+    "refusal_seconds": 300,
+    "prior_app_seconds": 60,
+    "fallback_install_seconds": 1500,
+    "fallback_result_seconds": 180,
+    "final_app_seconds": 120
+  }
+}
