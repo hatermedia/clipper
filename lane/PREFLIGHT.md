@@ -49,8 +49,12 @@ own `ConvertFrom-Json`/`Get-FileHash` code is unaffected.
 
 B3 repeats the probe against the **actual staged envelope**
 (`<transaction_root>\ClipperPayload-0.9.13.json`) in the product-inherited
-environment and records `b3-powershell-preflight.json`. A failure there is an
-immediate B3 FAIL/BLOCKED, not a 25-minute wait.
+environment and records `b3-powershell-preflight.json`. It waits at most 30 s
+for the prior app to publish that exact file, and if it is still absent it
+records `b3-envelope-evidence.json` (matching `ClipperPayload-*`,
+`ClipperManifest-*`, checksums and the `staged/` flag) before returning a hard
+FAIL. A known helper refusal during that wait is recorded immediately; a
+failure there is not a 25-minute wait.
 
 ## Hygiene
 

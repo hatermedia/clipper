@@ -582,6 +582,46 @@ function Get-HelperTerminalLog {
     }
 }
 
+function Write-B3TerminalEvidence {
+    param([object]$Terminal, [double]$Elapsed, [string]$AttemptId)
+    $status = if ($script:B2TimingOk) { 'FAIL' } else { 'BLOCKED' }
+    Add-Result 'B3-signed-fallback' 'helper_terminal' $status ('elapsed=' + $Elapsed + 's lines=' + ($Terminal.lines -join ' || ')) -Data @{ lines = @($Terminal.lines); tail = @($Terminal.tail) }
+    Write-Json (Join-Path $script:DetailDir 'b3-helper-terminal.json') ([ordered]@{
+        schema = 1
+        kind = 'b3-helper-terminal-refusal'
+        observed_at = (Now-Utc)
+        elapsed_seconds = $Elapsed
+        attempt_id = $AttemptId
+        update_log = $script:B2UpdateLog
+        offset = [int64]$script:B2UpdateLogOffset
+        lines = @($Terminal.lines)
+        tail = @($Terminal.tail)
+    })
+}
+
+function Get-EnvelopeEvidence {
+    param([string]$Root, [string]$Expected)
+    $items = @()
+    try {
+        $items = @(Get-ChildItem -LiteralPath $Root -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match '^(ClipperPayload-.*\.json|ClipperManifest-.*\.json|SHA256SUMS-.*\.txt(\.sig)?)$' } |
+            ForEach-Object {
+                [ordered]@{
+                    name = $_.Name
+                    bytes = [int64]$_.Length
+                    sha256 = (Get-Sha256 $_.FullName)
+                }
+            })
+    } catch { }
+    return [ordered]@{
+        root = $Root
+        expected = $Expected
+        expected_exists = [bool](Test-Path -LiteralPath $Expected)
+        staged_dir = [bool](Test-Path -LiteralPath (Join-Path $Root 'staged'))
+        matching_files = @($items)
+    }
+}
+
 function Phase-B3 {
     $null = Resolve-InstallPaths
     if (-not $script:B2LauncherPid -or -not $script:B2Refusal) {
@@ -598,8 +638,27 @@ function Phase-B3 {
     # not usable; it never converts a failure into a pass.
     $actualEnvelope = Join-Path $script:Txn ([string]$script:Pins.stage_b.envelope.name)
     $assetEnvelope = Join-Path $script:AssetDir ([string]$script:Pins.stage_b.envelope.name)
+    # The prior app can be a few hundred milliseconds behind the launcher. Wait
+    # only for the actual staged envelope, and stop immediately on a terminal
+    # helper refusal instead of turning a missing path into a long wait.
+    $envelopeWaitStarted = Get-Date
+    $envelopeTerminal = $null
+    $envelopeDeadline = (Get-Date).AddSeconds(30)
+    while (-not (Test-Path -LiteralPath $actualEnvelope) -and (Get-Date) -lt $envelopeDeadline) {
+        $envelopeTerminal = Get-HelperTerminalLog -UpdateLog $script:B2UpdateLog -Offset $script:B2UpdateLogOffset
+        if ($envelopeTerminal) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($envelopeTerminal) {
+        $envelopeElapsed = [math]::Round(((Get-Date) - $envelopeWaitStarted).TotalSeconds, 1)
+        Write-B3TerminalEvidence -Terminal $envelopeTerminal -Elapsed $envelopeElapsed -AttemptId $attemptId
+        Stop-B3Watchers
+        return
+    }
     $b3Preflight = Invoke-Ps51Preflight -Label 'b3-actual-envelope' -OutFile (Join-Path $script:DetailDir 'b3-powershell-preflight.json') -Paths @($actualEnvelope, $assetEnvelope) -ProductEnvironment
     if (-not $b3Preflight.report -or -not $b3Preflight.report.ok) {
+        $envEvidence = Get-EnvelopeEvidence -Root $script:Txn -Expected $actualEnvelope
+        Write-Json (Join-Path $script:DetailDir 'b3-envelope-evidence.json') $envEvidence
         Add-Result 'B3-signed-fallback' 'powershell_env' 'FAIL' ('exit=' + [string]$b3Preflight.exit + ' ' + [string]$b3Preflight.stderr)
         Stop-B3Watchers
         return
@@ -619,16 +678,27 @@ function Phase-B3 {
             break
         }
     }
-    Add-Result 'B3-signed-fallback' 'envelope_identity' $(if ($actualIdentity -and $actualIdentity.exists -and $actualIdentity.ok) { 'PASS' } else { 'FAIL' }) (
+    if (-not $actualIdentity -or -not $actualIdentity.exists -or -not $actualIdentity.ok) {
+        $envEvidence = Get-EnvelopeEvidence -Root $script:Txn -Expected $actualEnvelope
+        Write-Json (Join-Path $script:DetailDir 'b3-envelope-evidence.json') $envEvidence
+        $foundNames = @($envEvidence.matching_files | ForEach-Object { [string]$_.name })
+        Add-Result 'B3-signed-fallback' 'envelope_identity' 'FAIL' (
+            'path=' + $actualEnvelope +
+            ' exists=' + [bool]($actualIdentity -and $actualIdentity.exists) +
+            ' sha256=' + [string]$actualIdentity.sha256 +
+            ' expected=' + [string]$script:Pins.stage_b.envelope.sha256 +
+            ' staged_dir=' + [bool]$envEvidence.staged_dir +
+            ' found=' + ($foundNames -join ',')
+        )
+        Stop-B3Watchers
+        return
+    }
+    Add-Result 'B3-signed-fallback' 'envelope_identity' 'PASS' (
         'path=' + $actualEnvelope +
         ' exists=' + [bool]$actualIdentity.exists +
         ' sha256=' + [string]$actualIdentity.sha256 +
         ' expected=' + [string]$script:Pins.stage_b.envelope.sha256
     )
-    if (-not $actualIdentity -or -not $actualIdentity.exists -or -not $actualIdentity.ok) {
-        Stop-B3Watchers
-        return
-    }
 
     # Wait for the automatic fallback to install 0.9.13; the harness never starts Clipper.
     # A known terminal helper refusal stops the wait immediately and is recorded
@@ -655,19 +725,7 @@ function Phase-B3 {
     }
     $terminalElapsed = [math]::Round(((Get-Date) - $b3WaitStarted).TotalSeconds, 1)
     if ($helperTerminal) {
-        $termStatus = if ($script:B2TimingOk) { 'FAIL' } else { 'BLOCKED' }
-        Add-Result 'B3-signed-fallback' 'helper_terminal' $termStatus ('elapsed=' + $terminalElapsed + 's lines=' + ($helperTerminal.lines -join ' || ')) -Data @{ lines = @($helperTerminal.lines); tail = @($helperTerminal.tail) }
-        Write-Json (Join-Path $script:DetailDir 'b3-helper-terminal.json') ([ordered]@{
-            schema = 1
-            kind = 'b3-helper-terminal-refusal'
-            observed_at = (Now-Utc)
-            elapsed_seconds = $terminalElapsed
-            attempt_id = $attemptId
-            update_log = $script:B2UpdateLog
-            offset = [int64]$script:B2UpdateLogOffset
-            lines = @($helperTerminal.lines)
-            tail = @($helperTerminal.tail)
-        })
+        Write-B3TerminalEvidence -Terminal $helperTerminal -Elapsed $terminalElapsed -AttemptId $attemptId
     } elseif ($installed) {
         Add-Result 'B3-signed-fallback' 'helper_terminal' 'PASS' ('no known terminal refusal; elapsed=' + $terminalElapsed + 's')
     } else {

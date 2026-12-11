@@ -58,10 +58,11 @@ try {
 $listPath = [string]$env:CLIPPER_PS51_PATH_LIST
 $paths = @()
 if ($listPath -and (Test-Path -LiteralPath $listPath)) {
-  try { $paths = @(Get-Content -LiteralPath $listPath -Raw | ConvertFrom-Json) } catch { $paths = @() }
+  try { $paths = @(Get-Content -LiteralPath $listPath) } catch { $paths = @() }
 }
 foreach ($item in $paths) {
   $p = [string]$item
+  if (-not $p) { continue }
   $entry = [ordered]@{ path = $p; exists = [bool](Test-Path -LiteralPath $p) }
   if ($entry.exists) {
     try { $entry.bytes = [int64](Get-Item -LiteralPath $p -Force).Length } catch { $entry.bytes = -1 }
@@ -184,9 +185,11 @@ def _run_probe(
     timeout: int = 60,
 ) -> dict:
     with tempfile.NamedTemporaryFile(
-        "w", encoding="utf-8", suffix=".json", delete=False
+        "w", encoding="utf-8", suffix=".txt", delete=False
     ) as handle:
-        json.dump(paths, handle)
+        if paths:
+            handle.write("\n".join(paths))
+            handle.write("\n")
         list_path = handle.name
     child_env = dict(env)
     child_env["CLIPPER_PS51_PATH_LIST"] = list_path

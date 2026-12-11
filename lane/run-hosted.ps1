@@ -464,8 +464,11 @@ Add-Result 'P0-powershell-preflight' 'clean_identity' $cleanStatus (
 )
 foreach ($entry in @($pre.report.hash_identity.PSObject.Properties)) {
     $id = $entry.Value
-    Add-Result 'P0-powershell-preflight' ('envelope_' + [IO.Path]::GetFileName([string]$entry.Name)) $(if ($id.ok) { 'PASS' } else { 'FAIL' }) (
+    $isAssetEnvelope = [string]::Equals([string]$entry.Name, [string]$preflightPaths[0], [StringComparison]::OrdinalIgnoreCase)
+    $envelopeStatus = if ($id.ok) { if ($id.exists -or $isAssetEnvelope) { 'PASS' } else { 'INFO' } } else { 'FAIL' }
+    Add-Result 'P0-powershell-preflight' ('envelope_' + [IO.Path]::GetFileName([string]$entry.Name)) $envelopeStatus (
         'path=' + [string]$entry.Name +
+        ' asset=' + [bool]$isAssetEnvelope +
         ' exists=' + [bool]$id.exists +
         ' sha256=' + [string]$id.sha256 +
         ' expected=' + [string]$id.expected_sha256 +
