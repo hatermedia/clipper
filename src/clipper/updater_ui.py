@@ -325,6 +325,18 @@ def layout(state: ViewState, scale: float = 1.0) -> CardLayout:
 # --------------------------------------------------------------------------- #
 _IS_WINDOWS = os.name == "nt"
 
+# DrawText format flags. These are plain integers, and ``_text`` uses them in a
+# default argument that Python evaluates when this module is imported, so they
+# must exist on every platform rather than only where the Win32 libraries load.
+DT_LEFT = 0x00000000
+DT_CENTER = 0x00000001
+DT_RIGHT = 0x00000002
+DT_VCENTER = 0x00000004
+DT_SINGLELINE = 0x00000020
+DT_WORDBREAK = 0x00000010
+DT_END_ELLIPSIS = 0x00008000
+DT_NOPREFIX = 0x00000800
+
 
 def _console_is_ours(process_count: int, has_console: bool) -> bool:
     """True only when this process is the sole owner of the console.
@@ -477,14 +489,6 @@ if _IS_WINDOWS:  # pragma: no cover - exercised on Windows only
     # layer marshals through.
     S_OK = 0
     S_FALSE = 1
-    DT_LEFT = 0x00000000
-    DT_CENTER = 0x00000001
-    DT_RIGHT = 0x00000002
-    DT_VCENTER = 0x00000004
-    DT_SINGLELINE = 0x00000020
-    DT_WORDBREAK = 0x00000010
-    DT_END_ELLIPSIS = 0x00008000
-    DT_NOPREFIX = 0x00000800
     TRANSPARENT = 1
     NULL_BRUSH = 5
     NULL_PEN = 8
