@@ -121,8 +121,9 @@ Test-SumsMetadataExcluded 'baseline' ([string]$pins.baseline.checksums.name) $ba
 Test-SumsMetadataExcluded 'stage_a' ([string]$pins.stage_a.checksums.name) $stageASums
 Test-SumsMetadataExcluded 'stage_b' ([string]$pins.stage_b.checksums.name) $stageBSums
 
-# Full-only bridge shape: the 0.9.12 set must not carry a compact trio.
-foreach ($name in @('ClipperPayload-0.9.12.zip', 'ClipperPayload-0.9.12.json', 'ClipperManifest-0.9.11.json')) {
+# Full-only bridge shape: the 0.9.12 set must not carry a compact trio. The
+# public 0.9.11 baseline manifest is a legitimate fetched asset and is allowed.
+foreach ($name in @('ClipperPayload-0.9.12.zip', 'ClipperPayload-0.9.12.json')) {
     if (Test-Path -LiteralPath (Join-Path $dir $name)) { Add-Fail ('full-only bridge must not contain ' + $name) }
 }
 if ($stageASums) {
