@@ -16,7 +16,7 @@ name: packaged-0912-bridge-0913-compact
 on:
   push:
     branches:
-      - 'qa/packaged-0912-bridge-0913-*'
+      - 'qa/packaged-0912-bridge-0913-20261211T023802Z'
   workflow_dispatch:
     inputs:
       qa_ref:

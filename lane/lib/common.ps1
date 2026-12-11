@@ -5,6 +5,7 @@ $script:DetailDir = if ($env:RUNNER_TEMP) { Join-Path $env:RUNNER_TEMP 'clipper-
 $script:OutDir    = $script:DetailDir
 $script:LogDir    = Join-Path $script:DetailDir 'logs'
 $script:WorkDir   = $null
+$script:CleanPSModulePath = $null
 $script:RunId     = 'unknown'
 $script:Results   = New-Object System.Collections.ArrayList
 $script:Failures  = New-Object System.Collections.ArrayList
@@ -113,7 +114,8 @@ function Invoke-Bounded {
         [string]$ArgStr = '',
         [int]$TimeoutSec = 300,
         [string]$Cwd = $null,
-        [switch]$KillOnTimeout
+        [switch]$KillOnTimeout,
+        [switch]$CleanProductEnvironment
     )
     $leaf = [IO.Path]::GetFileNameWithoutExtension($File)
     $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
@@ -129,7 +131,18 @@ function Invoke-Bounded {
     if ($ArgStr) { $sp['ArgumentList'] = $ArgStr }
     if (-not $Cwd -and $script:WorkDir -and (Test-Path -LiteralPath $script:WorkDir)) { $Cwd = $script:WorkDir }
     if ($Cwd)    { $sp['WorkingDirectory'] = $Cwd }
-    $p = Start-Process @sp
+    # Scoped only around CreateProcess: the product tree inherits the verified
+    # Windows Desktop module path, while the pwsh harness keeps its own path.
+    $savedModulePath = $null
+    if ($CleanProductEnvironment -and $script:CleanPSModulePath) {
+        $savedModulePath = $env:PSModulePath
+        $env:PSModulePath = [string]$script:CleanPSModulePath
+    }
+    try {
+        $p = Start-Process @sp
+    } finally {
+        if ($null -ne $savedModulePath) { $env:PSModulePath = $savedModulePath }
+    }
     $exited = $p.WaitForExit($TimeoutSec * 1000)
     if (-not $exited -and $KillOnTimeout) {
         try { & taskkill.exe /PID $p.Id /T /F | Out-Null } catch { try { $p.Kill() } catch { } }

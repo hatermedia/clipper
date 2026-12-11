@@ -395,6 +395,13 @@ function Phase-B2 {
     $script:B2Refusal = $null
 
     # The actual packaged launcher applies with its normal attended + relaunch path.
+    # Record the exact log offset before the prior app can spawn the helper, so B3
+    # reads only this attempt's lines and can stop early on a known terminal state.
+    $script:B2UpdateLog = Join-Path $env:LOCALAPPDATA 'Clipper\update.log'
+    $script:B2UpdateLogOffset = 0
+    if (Test-Path -LiteralPath $script:B2UpdateLog) {
+        $script:B2UpdateLogOffset = [int64](Get-Item -LiteralPath $script:B2UpdateLog).Length
+    }
     $launcherArg = @(
         '--config', ('"{0}"' -f (Get-LauncherConfig)),
         '--json', 'apply',
@@ -405,7 +412,16 @@ function Phase-B2 {
     ) -join ' '
     $launcherOut = Join-Path $script:LogDir 'b2-launcher.out.txt'
     $launcherErr = Join-Path $script:LogDir 'b2-launcher.err.txt'
-    $launcherProc = Start-Process -FilePath (Get-LauncherExe) -ArgumentList $launcherArg -PassThru -NoNewWindow -RedirectStandardOutput $launcherOut -RedirectStandardError $launcherErr
+    $savedModulePath = $null
+    if ($script:CleanPSModulePath) {
+        $savedModulePath = $env:PSModulePath
+        $env:PSModulePath = [string]$script:CleanPSModulePath
+    }
+    try {
+        $launcherProc = Start-Process -FilePath (Get-LauncherExe) -ArgumentList $launcherArg -PassThru -NoNewWindow -RedirectStandardOutput $launcherOut -RedirectStandardError $launcherErr
+    } finally {
+        if ($null -ne $savedModulePath) { $env:PSModulePath = $savedModulePath }
+    }
     $launcherStarted = Get-Date
     $script:B2LauncherPid = [int]$launcherProc.Id
     $script:B2LauncherStartUtc = $launcherStarted.ToUniversalTime().ToString('o')
@@ -520,6 +536,52 @@ function Phase-B2 {
     # Setup/claim/clipper watchers stay live for B3; B3 stops them after the final state.
 }
 
+function Stop-B3Watchers {
+    if ($script:B2SetupWatch) { Stop-ToolProcess -Probe $script:B2SetupWatch -StopFile $script:B2SetupStop }
+    if ($script:B2ClaimWatch) { Stop-ToolProcess -Probe $script:B2ClaimWatch -StopFile $script:B2ClaimStop }
+    if ($script:B2ClipperWatch) { Stop-ToolProcess -Probe $script:B2ClipperWatch -StopFile $script:B2ClipperStop }
+}
+
+function Get-HelperTerminalLog {
+    # Read only the bytes this attempt wrote. These are exact product refusal
+    # lines: a known terminal helper state must stop the wait immediately and be
+    # recorded verbatim, not converted into a pass or a longer blind retry.
+    param([string]$UpdateLog, [int64]$Offset = 0)
+    if (-not $UpdateLog -or -not (Test-Path -LiteralPath $UpdateLog)) { return $null }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($UpdateLog)
+        if ($Offset -gt 0 -and $Offset -le $bytes.Length) {
+            $text = [Text.Encoding]::UTF8.GetString($bytes, [int]$Offset, [int]($bytes.Length - $Offset))
+        } else {
+            $text = [Text.Encoding]::UTF8.GetString($bytes)
+        }
+    } catch { return $null }
+    $patterns = @(
+        'refusing automatic Setup',
+        'refusing to run Setup',
+        'setup marker could not be written',
+        'setup claim could not be written',
+        'could not start Setup'
+    )
+    $hits = @()
+    $lines = @($text -split "`r?`n")
+    foreach ($line in $lines) {
+        $trimmed = $line.Trim()
+        if (-not $trimmed) { continue }
+        foreach ($pattern in $patterns) {
+            if ($trimmed.IndexOf($pattern, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                $hits += $trimmed
+                break
+            }
+        }
+    }
+    if ($hits.Count -eq 0) { return $null }
+    return [pscustomobject]@{
+        lines = @($hits)
+        tail = @($lines | Where-Object { $_.Trim() } | Select-Object -Last 40)
+    }
+}
+
 function Phase-B3 {
     $null = Resolve-InstallPaths
     if (-not $script:B2LauncherPid -or -not $script:B2Refusal) {
@@ -530,19 +592,96 @@ function Phase-B3 {
     $consentPath = Join-Path $script:Txn ('fallback\attempt-' + $attemptId + '.json')
     Add-Result 'B3-signed-fallback' 'release_gate' $(if ($script:B2TimingOk) { 'PASS' } else { 'BLOCKED' }) 'the hold must be released before the automatic fallback reaches Setup'
 
+    # B3 preflight: prove the exact helper environment and the actual staged
+    # envelope identity before waiting. This runs in the product-inherited
+    # (scoped) environment and aborts early if Get-FileHash or the envelope is
+    # not usable; it never converts a failure into a pass.
+    $actualEnvelope = Join-Path $script:Txn ([string]$script:Pins.stage_b.envelope.name)
+    $assetEnvelope = Join-Path $script:AssetDir ([string]$script:Pins.stage_b.envelope.name)
+    $b3Preflight = Invoke-Ps51Preflight -Label 'b3-actual-envelope' -OutFile (Join-Path $script:DetailDir 'b3-powershell-preflight.json') -Paths @($actualEnvelope, $assetEnvelope) -ProductEnvironment
+    if (-not $b3Preflight.report -or -not $b3Preflight.report.ok) {
+        Add-Result 'B3-signed-fallback' 'powershell_env' 'FAIL' ('exit=' + [string]$b3Preflight.exit + ' ' + [string]$b3Preflight.stderr)
+        Stop-B3Watchers
+        return
+    }
+    $b3IdentityProbe = if ($b3Preflight.report.original.ok) { $b3Preflight.report.original } else { $b3Preflight.report.clean.probe }
+    Add-Result 'B3-signed-fallback' 'powershell_env' 'PASS' (
+        'exe=' + [string]($b3IdentityProbe.info.process_path) +
+        ' edition=' + [string]($b3IdentityProbe.info.ps_edition) +
+        ' version=' + [string]($b3IdentityProbe.info.ps_version) +
+        ' module=' + [string]($b3IdentityProbe.info.module_path) +
+        ' Get-FileHash=' + [string]($b3IdentityProbe.info.command_type) + '/' + [string]($b3IdentityProbe.info.command_module)
+    )
+    $actualIdentity = $null
+    foreach ($prop in @($b3Preflight.report.hash_identity.PSObject.Properties)) {
+        if ([string]::Equals([string]$prop.Name, $actualEnvelope, [StringComparison]::OrdinalIgnoreCase)) {
+            $actualIdentity = $prop.Value
+            break
+        }
+    }
+    Add-Result 'B3-signed-fallback' 'envelope_identity' $(if ($actualIdentity -and $actualIdentity.exists -and $actualIdentity.ok) { 'PASS' } else { 'FAIL' }) (
+        'path=' + $actualEnvelope +
+        ' exists=' + [bool]$actualIdentity.exists +
+        ' sha256=' + [string]$actualIdentity.sha256 +
+        ' expected=' + [string]$script:Pins.stage_b.envelope.sha256
+    )
+    if (-not $actualIdentity -or -not $actualIdentity.exists -or -not $actualIdentity.ok) {
+        Stop-B3Watchers
+        return
+    }
+
     # Wait for the automatic fallback to install 0.9.13; the harness never starts Clipper.
-    # A failed release-before-Setup gate gets a short observation window only, so it
+    # A known terminal helper refusal stops the wait immediately and is recorded
+    # verbatim. A failed release-before-Setup gate gets a short window only, so it
     # stays BLOCKED instead of burning the stage watchdog.
     $waitSeconds = if ($script:B2TimingOk) { 1500 } else { 180 }
-    $installed = Wait-ForCondition -TimeoutSeconds $waitSeconds -Probe {
-        $b = Get-BuildInfoVersion $script:Install
-        return ($b -eq [string]$script:Pins.stage_b.version)
+    $b3WaitStarted = Get-Date
+    $installed = $false
+    $helperTerminal = $null
+    $deadline = (Get-Date).AddSeconds($waitSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if ((Get-BuildInfoVersion $script:Install) -eq [string]$script:Pins.stage_b.version) {
+            $installed = $true
+            break
+        }
+        $helperTerminal = Get-HelperTerminalLog -UpdateLog $script:B2UpdateLog -Offset $script:B2UpdateLogOffset
+        if ($helperTerminal) {
+            # Give the parent's exact follow-up line time to land, then re-read.
+            Start-Sleep -Milliseconds 800
+            $helperTerminal = Get-HelperTerminalLog -UpdateLog $script:B2UpdateLog -Offset $script:B2UpdateLogOffset
+            break
+        }
+        Start-Sleep -Milliseconds 250
     }
+    $terminalElapsed = [math]::Round(((Get-Date) - $b3WaitStarted).TotalSeconds, 1)
+    if ($helperTerminal) {
+        $termStatus = if ($script:B2TimingOk) { 'FAIL' } else { 'BLOCKED' }
+        Add-Result 'B3-signed-fallback' 'helper_terminal' $termStatus ('elapsed=' + $terminalElapsed + 's lines=' + ($helperTerminal.lines -join ' || ')) -Data @{ lines = @($helperTerminal.lines); tail = @($helperTerminal.tail) }
+        Write-Json (Join-Path $script:DetailDir 'b3-helper-terminal.json') ([ordered]@{
+            schema = 1
+            kind = 'b3-helper-terminal-refusal'
+            observed_at = (Now-Utc)
+            elapsed_seconds = $terminalElapsed
+            attempt_id = $attemptId
+            update_log = $script:B2UpdateLog
+            offset = [int64]$script:B2UpdateLogOffset
+            lines = @($helperTerminal.lines)
+            tail = @($helperTerminal.tail)
+        })
+    } elseif ($installed) {
+        Add-Result 'B3-signed-fallback' 'helper_terminal' 'PASS' ('no known terminal refusal; elapsed=' + $terminalElapsed + 's')
+    } else {
+        Add-Result 'B3-signed-fallback' 'helper_terminal' 'INFO' ('no known terminal refusal within ' + $waitSeconds + 's')
+    }
+
     $expectedKey = ([string]$script:Pins.stage_b.version + ':v' + [string]$script:Pins.stage_b.version)
-    $fallbackResult = Wait-ForCondition -TimeoutSeconds 180 -Probe {
-        $r = Read-Json (Join-Path $env:LOCALAPPDATA 'Clipper\update-result.json')
-        if ($r -and ([string]$r.outcome -eq 'installed') -and ([string]$r.key -eq $expectedKey)) { return $r }
-        return $null
+    $fallbackResult = $null
+    if (-not $helperTerminal -and $installed) {
+        $fallbackResult = Wait-ForCondition -TimeoutSeconds 180 -Probe {
+            $r = Read-Json (Join-Path $env:LOCALAPPDATA 'Clipper\update-result.json')
+            if ($r -and ([string]$r.outcome -eq 'installed') -and ([string]$r.key -eq $expectedKey)) { return $r }
+            return $null
+        }
     }
     $automaticApplied = [bool]($installed) -and [bool]$fallbackResult
 
@@ -556,15 +695,17 @@ function Phase-B3 {
 
     # Wait for the final app the signed Setup helper starts; the harness never starts it.
     $finalApp = $null
-    $finalDeadline = (Get-Date).AddSeconds(120)
-    while ((Get-Date) -lt $finalDeadline) {
-        $ids = @(Get-ClipperIdentity)
-        $candidate = @($ids | Where-Object {
-            $_.pid -ne [int]$script:B2PriorApp.pid -and
-            ($null -eq $setupCreation -or [string]::IsNullOrWhiteSpace($setupCreation) -or [string]$_.creation_utc -gt $setupCreation)
-        })
-        if ($candidate.Count -ge 1) { $finalApp = $candidate[0]; break }
-        Start-Sleep -Milliseconds 200
+    if (-not $helperTerminal -and $installed) {
+        $finalDeadline = (Get-Date).AddSeconds(120)
+        while ((Get-Date) -lt $finalDeadline) {
+            $ids = @(Get-ClipperIdentity)
+            $candidate = @($ids | Where-Object {
+                $_.pid -ne [int]$script:B2PriorApp.pid -and
+                ($null -eq $setupCreation -or [string]::IsNullOrWhiteSpace($setupCreation) -or [string]$_.creation_utc -gt $setupCreation)
+            })
+            if ($candidate.Count -ge 1) { $finalApp = $candidate[0]; break }
+            Start-Sleep -Milliseconds 200
+        }
     }
 
     Stop-ToolProcess -Probe $script:B2ClaimWatch -StopFile $script:B2ClaimStop
@@ -577,7 +718,9 @@ function Phase-B3 {
         Add-Result 'B3-signed-fallback' 'fallback_result' 'PASS' ('outcome=' + [string]$fallbackResult.outcome + ' key=' + [string]$fallbackResult.key + ' attempt=' + [string]$fallbackResult.attempt)
     } else {
         $automaticStatus = if ($script:B2TimingOk) { 'FAIL' } else { 'BLOCKED' }
-        Add-Result 'B3-signed-fallback' 'automatic_path' $automaticStatus ('0.9.13 not installed by the automatic app path; consent_pending=' + (Test-Path -LiteralPath $consentPath))
+        $automaticDetail = '0.9.13 not installed by the automatic app path; consent_pending=' + (Test-Path -LiteralPath $consentPath)
+        if ($helperTerminal) { $automaticDetail += '; helper_terminal=' + ($helperTerminal.lines -join ' | ') }
+        Add-Result 'B3-signed-fallback' 'automatic_path' $automaticStatus $automaticDetail
     }
     Add-Result 'B3-signed-fallback' 'consent_consumed' $(if (-not (Test-Path -LiteralPath $consentPath) -and (Test-Path -LiteralPath ($consentPath + '.used'))) { 'PASS' } else { 'FAIL' }) ''
     # Release-before-Setup is proven from the independent watcher timestamps,
