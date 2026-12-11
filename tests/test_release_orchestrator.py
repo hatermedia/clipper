@@ -88,11 +88,20 @@ def _zip_with_request(request_bytes: bytes) -> bytes:
     import io
     import zipfile
 
+    # Fixed timestamps keep the synthetic archive byte-for-byte deterministic.
+    # Passing a plain name to `writestr` stamps the wall clock with 2-second DOS
+    # resolution, so the world's artifact digest and the fake signer's re-hash
+    # could disagree whenever the two builds straddled a tick.
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("request.json", request_bytes)
-        archive.writestr(SUMS_NAME, SUMS)
-        archive.writestr("request.attestation.jsonl", BUNDLE)
+        for name, payload in (
+            ("request.json", request_bytes),
+            (SUMS_NAME, SUMS),
+            ("request.attestation.jsonl", BUNDLE),
+        ):
+            info = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, payload)
     return buffer.getvalue()
 
 
@@ -1083,6 +1092,39 @@ def test_request_zip_digest_mismatch_is_refused(tmp_path: Path) -> None:
     runner, calls = fake_signer()
     _expect_refusal("request_zip_digest_mismatch", lambda: driver.run(args, gh=driver.Gh(world.runner), deps=world.deps(), signer_runner=runner))
     assert calls == []
+
+
+def test_fake_request_zip_bytes_are_byte_deterministic(monkeypatch) -> None:
+    """The synthetic archive must not depend on the wall clock.
+
+    A regression to `writestr(<name>, ...)` asks `time.localtime` for every
+    member, so advancing that clock between two builds would change the bytes.
+    This proves determinism without any real sleep, and the later drift checks
+    still exercise a genuinely changed archive.
+    """
+    import time as time_module
+
+    tick = {"seconds": 0}
+
+    def advancing_localtime(*args, **kwargs):
+        tick["seconds"] += 3
+        return time_module.struct_time((2026, 12, 12, 0, 0, tick["seconds"], 0, 0, -1))
+
+    monkeypatch.setattr(time_module, "localtime", advancing_localtime)
+    first = _zip_bytes()
+    second = _zip_bytes()
+    assert first == second
+    assert sorted(_zip_members_for_test(first)) == sorted(
+        ["request.json", SUMS_NAME, "request.attestation.jsonl"]
+    )
+
+
+def _zip_members_for_test(raw: bytes) -> list[str]:
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        return [info.filename for info in archive.infolist()]
 
 
 def test_main_advance_after_build_blocks_signing_and_response(tmp_path: Path) -> None:
