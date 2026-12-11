@@ -263,7 +263,25 @@ function Invoke-BaselineInstall {
     param([string]$Installer, [string]$Version)
     $path = Join-Path $script:AssetDir $Installer
     if (-not (Test-Path -LiteralPath $path)) { throw ('installer missing: ' + $path) }
-    $run = Invoke-Bounded -File $path -ArgStr '/S' -TimeoutSec 1800
+    $tag = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $out = Join-Path $script:LogDir ('baseline-' + $Version + '-' + $tag + '.out.txt')
+    $err = Join-Path $script:LogDir ('baseline-' + $Version + '-' + $tag + '.err.txt')
+    $proc = Start-Process -FilePath $path -ArgumentList '/S' -PassThru -NoNewWindow `
+        -RedirectStandardOutput $out -RedirectStandardError $err
+    $exit = $null
+    $deadline = (Get-Date).AddSeconds(900)
+    while ((Get-Date) -lt $deadline) {
+        $proc.Refresh()
+        if ($proc.HasExited) { $exit = [int]$proc.ExitCode; break }
+        Start-Sleep -Seconds 2
+    }
+    if ($null -eq $exit) {
+        try { & taskkill.exe /PID $proc.Id /T /F | Out-Null } catch { try { $proc.Kill() } catch { } }
+        throw ('installer did not exit within 900 s: ' + $Installer)
+    }
+    if ($exit -ne 0) {
+        throw ('installer exited ' + $exit + ': ' + $Installer)
+    }
     $deadline = (Get-Date).AddSeconds(300)
     while ((Get-Date) -lt $deadline) {
         if (Resolve-InstallPaths) {
@@ -271,8 +289,8 @@ function Invoke-BaselineInstall {
         }
         Start-Sleep -Seconds 2
     }
-    if (-not (Resolve-InstallPaths)) { throw 'install paths did not resolve after Setup' }
-    return [pscustomobject]@{ exit = $run.exit; timed_out = $run.timed_out; install = $script:Install; txn = $script:Txn; stable = $script:StableDir }
+    if (-not (Resolve-InstallPaths)) { throw ('install paths did not resolve after Setup (exit ' + $exit + ')') }
+    return [pscustomobject]@{ exit = $exit; timed_out = $false; install = $script:Install; txn = $script:Txn; stable = $script:StableDir }
 }
 
 # ------------------------------------------------------------------ gate

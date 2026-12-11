@@ -282,6 +282,15 @@ function Phase-B2 {
         }
         Add-Result 'B2-forced-refusal' 'uninstall_prior' $(if ($u.exit -eq 0 -and $gone) { 'PASS' } else { 'FAIL' }) ('exit=' + $u.exit + ' gone=' + [bool]$gone)
     }
+    Stop-ClipperAll
+    $launcherGone = Wait-ForCondition -TimeoutSeconds 60 -Probe {
+        $p = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -eq 'ClipperLauncher' })
+        return ($p.Count -eq 0)
+    }
+    $stableExists = Test-Path -LiteralPath $script:StableDir
+    $stableFiles = @()
+    if ($stableExists) { $stableFiles = @(Get-ChildItem -LiteralPath $script:StableDir -Force -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }) }
+    Add-Result 'B2-forced-refusal' 'pre_reinstall_state' $(if ($launcherGone) { 'PASS' } else { 'FAIL' }) ('launcher_gone=' + [bool]$launcherGone + ' stable=' + [bool]$stableExists + ' files=' + ($stableFiles -join ',') + ' install_exe=' + [bool](Test-Path -LiteralPath (Join-Path $script:Install 'Clipper.exe')))
     try {
         $reinstall = Invoke-BaselineInstall -Installer ([string]$script:Pins.stage_a.installer.name) -Version ([string]$script:Pins.stage_a.version)
     } catch {
