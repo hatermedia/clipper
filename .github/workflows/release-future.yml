@@ -1,0 +1,734 @@
+name: release-future
+
+# Future-only, manual release build. It does NOT replace release.yml, tag
+# pushes, the historical manual recovery path, or docs/E2E_0.9.10.md.
+#
+# Flow:
+#   plan -> unsigned hosted Windows build -> protected signing job ->
+#   unprivileged signed-artifact QA + packaged-QA hook (fail closed)
+#
+# Publication is a separate manual workflow (release-publish.yml) behind its own
+# admin-controlled repository variable and environment. This workflow has
+# read-only permissions and cannot publish anything.
+#
+# Environment names are not a protection boundary: GitHub creates a referenced
+# environment without rules if it does not exist. The signing job therefore
+# runs only when the admin-controlled repository variable
+# CLIPPER_SIGNING_ENVIRONMENT_READY is exactly 'true'. Set that variable only
+# after a protected environment with required reviewers and the environment
+# secret CLIPPER_SIGNING_KEY exist. The workflow cannot verify those GitHub
+# settings; see docs/RELEASE_AUTOMATION.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        description: 'Full 40-character commit on main to build and verify'
+        required: true
+        type: string
+      version:
+        description: 'Exact release version (MAJOR.MINOR.PATCH)'
+        required: true
+        type: string
+      mode:
+        description: 'Release mode (future only)'
+        required: true
+        type: choice
+        options:
+          - full-only
+          - compact
+      release_tag:
+        description: 'Exact tag to publish later (vMAJOR.MINOR.PATCH)'
+        required: true
+        type: string
+      base_version:
+        description: 'Compact base version (empty for full-only)'
+        required: false
+        type: string
+      base_release_tag:
+        description: 'Published base release tag (vMAJOR.MINOR.PATCH; compact only)'
+        required: false
+        type: string
+      base_manifest_sha256:
+        description: 'SHA-256 of the base ClipperManifest-<base>.json (compact only)'
+        required: false
+        type: string
+      base_checksums_sha256:
+        description: 'SHA-256 of the base SHA256SUMS-<base>.txt (compact only)'
+        required: false
+        type: string
+      base_signature_sha256:
+        description: 'SHA-256 of the base SHA256SUMS-<base>.txt.sig (compact only)'
+        required: false
+        type: string
+      base_portable_sha256:
+        description: 'SHA-256 of the base clipper-<base>-windows-x64-native.zip (compact only)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: release-future-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPOSITORY: hatermedia/clipper
+  EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+  INPUT_SOURCE_COMMIT: ${{ github.event.inputs.source_commit }}
+  INPUT_VERSION: ${{ github.event.inputs.version }}
+  INPUT_MODE: ${{ github.event.inputs.mode }}
+  INPUT_RELEASE_TAG: ${{ github.event.inputs.release_tag }}
+  INPUT_BASE_VERSION: ${{ github.event.inputs.base_version }}
+  INPUT_BASE_RELEASE_TAG: ${{ github.event.inputs.base_release_tag }}
+  INPUT_BASE_MANIFEST_SHA256: ${{ github.event.inputs.base_manifest_sha256 }}
+  INPUT_BASE_CHECKSUMS_SHA256: ${{ github.event.inputs.base_checksums_sha256 }}
+  INPUT_BASE_SIGNATURE_SHA256: ${{ github.event.inputs.base_signature_sha256 }}
+  INPUT_BASE_PORTABLE_SHA256: ${{ github.event.inputs.base_portable_sha256 }}
+
+jobs:
+  plan:
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      source_commit: ${{ steps.plan.outputs.source_commit }}
+      version: ${{ steps.plan.outputs.version }}
+      mode: ${{ steps.plan.outputs.mode }}
+      release_tag: ${{ steps.plan.outputs.release_tag }}
+      base_version: ${{ steps.plan.outputs.base_version }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
+    steps:
+      - name: Checkout exact source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve and validate release plan
+        id: plan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\resolve-release-plan.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Release plan validation failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Upload release plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-release-plan
+          path: ${{ runner.temp }}/release-plan
+          if-no-files-found: error
+          retention-days: 14
+
+  build:
+    needs: plan
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    env:
+      QT_QPA_PLATFORM: offscreen
+      CLIPPER_FFMPEG_DIR: ${{ github.workspace }}\tools\ffmpeg\bin
+      SOURCE_COMMIT: ${{ needs.plan.outputs.source_commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+      EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+    steps:
+      # packaging\build_desktop.ps1 and build_installer.ps1 refuse a dirty tree.
+      # A CRLF-rewriting checkout would leave every text file modified.
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
+      - name: Download release plan
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      - name: Checkout exact source commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Assert hosted builder, exact plan and clean source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # build_desktop.ps1 and build_installer.ps1 hardcode
+      # <repo>\.venv\Scripts\python.exe. These versions are the validated
+      # toolchain from the 0.9.12/0.9.13 golden build lanes.
+      - name: Create build venv
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          New-Item -ItemType Directory -Force $evidence | Out-Null
+          python -m venv .venv
+          if ($LASTEXITCODE -ne 0) { throw "python -m venv failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip install --upgrade pip
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip install -e ".[dev,desktop]" "pyinstaller==6.22.3" "PySide6==6.12.0"
+          if ($LASTEXITCODE -ne 0) { throw "dependency install failed ($LASTEXITCODE)" }
+          .\.venv\Scripts\python.exe -m pip freeze | Set-Content (Join-Path $evidence 'pip-freeze.txt')
+          exit 0
+
+      - name: Install NSIS 3.11
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $expected = 'c7d27f780ddb6cffb4730138cd1591e841f4b7edb155856901cdf5f214394fa1'
+          $url = 'https://phoenixnap.dl.sourceforge.net/project/nsis/NSIS%203/3.11/nsis-3.11.zip?viasf=1'
+          $zip = Join-Path $env:RUNNER_TEMP 'nsis-3.11.zip'
+          $target = Join-Path $env:USERPROFILE 'tools\nsis'
+          & curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "curl failed to download NSIS ($LASTEXITCODE)." }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for NSIS: expected $expected, got $actual." }
+          Remove-Item -Recurse -Force $target -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $target | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $target -Force
+          $makensis = Join-Path $target 'nsis-3.11\makensis.exe'
+          if (-not (Test-Path $makensis)) { throw "makensis.exe not found at $makensis." }
+          Write-Host "NSIS ready: $makensis"
+          exit 0
+
+      - name: Stage pinned FFmpeg binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          $expected = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+          $work = Join-Path $env:RUNNER_TEMP 'ffmpeg-release'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-essentials_build.zip'
+          Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $work | Out-Null
+          & curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "curl failed to download FFmpeg ($LASTEXITCODE)." }
+          $actual = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA-256 mismatch for the FFmpeg archive: expected $expected, got $actual." }
+          Expand-Archive -Path $zip -DestinationPath $work -Force
+          $binDir = $env:CLIPPER_FFMPEG_DIR
+          New-Item -ItemType Directory -Force $binDir | Out-Null
+          $manifest = Get-Content 'packaging\FFMPEG_SOURCE_MANIFEST.txt' -Raw
+          $names = [regex]::Matches($manifest, '(?m)^[ \t]*((?:ffmpeg|ffprobe)\.exe)[ \t]+SHA-256:') |
+            ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+          foreach ($name in $names) {
+            $found = Get-ChildItem -Path $work -Recurse -File -Filter $name | Select-Object -First 1
+            if (-not $found) { throw "Could not find $name in the downloaded FFmpeg archive." }
+            Copy-Item $found.FullName (Join-Path $binDir $name) -Force
+          }
+          $exclude = Join-Path $env:GITHUB_WORKSPACE '.git\info\exclude'
+          if ((Test-Path $exclude) -and -not (Select-String -Path $exclude -Pattern '^/?tools/?$' -Quiet)) {
+            Add-Content -Path $exclude -Value 'tools/'
+          }
+          exit 0
+
+      - name: Verify pinned FFmpeg and export CLIPPER_FFMPEG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pinned = @(& .\packaging\verify_ffmpeg.ps1 -BinDir $env:CLIPPER_FFMPEG_DIR)
+          if ($pinned.Count -lt 2) { throw "verify_ffmpeg.ps1 returned no verification records." }
+          foreach ($record in $pinned) { Write-Host "Pinned $($record.Name) $($record.Sha256)" }
+          Add-Content -Path $env:GITHUB_ENV -Value "CLIPPER_FFMPEG=$env:CLIPPER_FFMPEG_DIR"
+          exit 0
+
+      # release_checksums.py refuses to build without the pinned GPL
+      # corresponding-source tarballs. They are immutable public assets of the
+      # 0.9.10 bootstrap release and are authenticated against the same pins.
+      - name: Stage pinned GPL corresponding sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $pins = [ordered]@{
+            'ffmpeg-74e4393595.tar.gz' = '4ae3618b0d38a14bb8f86a6b90de63c4b6b55d4de8e812a4900d07d2188b54de'
+            'x264-0480cb05.tar.gz'     = 'd0967a1348c85dfde363bb52610403be898171493100561efa0dd05d5fd1ae50'
+            'x265-0aa41217.tar.gz'     = '9cedb0f96543d44857e9a92a221fc8906b9cc8a335a19d7eb19d5127993c78ac'
+          }
+          $target = Join-Path $env:GITHUB_WORKSPACE 'packaging\release\ffmpeg-source'
+          New-Item -ItemType Directory -Force $target | Out-Null
+          foreach ($name in $pins.Keys) {
+            $url = "https://github.com/hatermedia/clipper/releases/download/v0.9.10/$name"
+            $out = Join-Path $target $name
+            & curl.exe -fsSL --retry 3 -o $out $url
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $name ($LASTEXITCODE)." }
+            $actual = (Get-FileHash $out -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $pins[$name]) { throw "SHA-256 mismatch for $name : expected $($pins[$name]), got $actual." }
+            Write-Host "Verified GPL source $name ($actual)"
+          }
+          exit 0
+
+      - name: Run approved source suite
+        shell: pwsh
+        env:
+          CLIPPER_E2E: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          $junit = Join-Path $evidence 'pytest.xml'
+          .\.venv\Scripts\python.exe -m pytest -q --junitxml=$junit 2>&1 |
+            Tee-Object -FilePath (Join-Path $evidence 'pytest.log')
+          if ($LASTEXITCODE -ne 0) { throw "pytest failed ($LASTEXITCODE)" }
+          exit 0
+
+      - name: Build stable launcher
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          $launcher = .\packaging\launcher\build_launcher.ps1
+          if (-not $launcher -or -not (Test-Path -LiteralPath $launcher.BundleDir -PathType Container)) {
+            throw "build_launcher.ps1 did not return a usable bundle."
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "LAUNCHER_BUNDLE_DIR=$($launcher.BundleDir)"
+          Add-Content -Path $env:GITHUB_ENV -Value "LAUNCHER_METADATA=$($launcher.Metadata)"
+          Copy-Item -LiteralPath $launcher.Metadata -Destination (Join-Path $evidence 'ClipperLauncher.build.json') -Force
+          Write-Host "Launcher bundle: $($launcher.BundleDir) ($($launcher.SizeMB) MB)"
+          exit 0
+
+      - name: Build desktop payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          .\packaging\build_desktop.ps1 2>&1 |
+            Tee-Object -FilePath (Join-Path $evidence 'build_desktop.log')
+          $dist = Join-Path $env:GITHUB_WORKSPACE 'packaging\desktop-dist\Clipper'
+          if (-not (Test-Path -LiteralPath (Join-Path $dist 'Clipper.exe') -PathType Leaf)) {
+            throw "build_desktop.ps1 produced no Clipper.exe."
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $dist 'BUILD_INFO.txt') -PathType Leaf)) {
+            throw "build_desktop.ps1 produced no BUILD_INFO.txt."
+          }
+          exit 0
+
+      # Launch-aware unsigned installer: the stable launcher is provisioned,
+      # recovery and the Setup interlock are enabled, and the manifest is
+      # emitted from the exact NSIS payload tree. No -SigningKey by design.
+      - name: Build unsigned installer with same-build manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          $launcherDir = $env:LAUNCHER_BUNDLE_DIR
+          if (-not $launcherDir) { throw "Launcher bundle directory is missing." }
+          .\packaging\build_installer.ps1 -SkipBuild `
+            -EmitCompactManifest `
+            -StableLauncherSource $launcherDir `
+            -LauncherSubdir ClipperLauncher `
+            -TransactionRoot '$LOCALAPPDATA\Clipper' `
+            -EnableRecovery `
+            -SetupInterlock 2>&1 |
+            Tee-Object -FilePath (Join-Path $evidence 'build_installer.log')
+          $release = Join-Path $env:GITHUB_WORKSPACE 'packaging\release'
+          foreach ($required in @("ClipperSetup-$($env:VERSION).exe", "clipper-$($env:VERSION)-windows-x64-native.zip", "ClipperManifest-$($env:VERSION).json", "SHA256SUMS-$($env:VERSION).txt", 'SHA256SUMS.txt')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $release $required) -PathType Leaf)) {
+              throw "build_installer.ps1 produced no $required."
+            }
+          }
+          if (Test-Path -LiteralPath (Join-Path $release "SHA256SUMS-$($env:VERSION).txt.sig")) {
+            throw "The build produced a signature; it must be unsigned."
+          }
+          if ($env:MODE -ceq 'full-only') {
+            $compact = @(Get-ChildItem -LiteralPath $release -File -Filter 'ClipperPayload-*')
+            if ($compact.Count -ne 0) { throw "full-only mode produced compact payload assets." }
+            $baseManifests = @(Get-ChildItem -LiteralPath $release -File -Filter 'ClipperManifest-*.json' |
+              Where-Object { $_.Name -ne "ClipperManifest-$($env:VERSION).json" })
+            if ($baseManifests.Count -ne 0) { throw "full-only mode produced a base manifest." }
+          }
+          exit 0
+
+      # Compact metadata is derived only from the exact published base release
+      # named by the dispatch inputs. Every downloaded byte is authenticated
+      # against its pin and the base checksum list before extraction.
+      - name: Download pinned compact base assets
+        if: needs.plan.outputs.mode == 'compact'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . (Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1')
+          $plan = Read-JsonFile (Join-Path $env:RUNNER_TEMP 'release-plan\release-plan.json')
+          $base = $plan.base
+          $baseDir = Join-Path $env:RUNNER_TEMP 'base-release'
+          $basePayload = Join-Path $env:RUNNER_TEMP 'base-payload'
+          Remove-Item -Recurse -Force $baseDir, $basePayload -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $baseDir | Out-Null
+          New-Item -ItemType Directory -Force $basePayload | Out-Null
+
+          $view = (& gh release view $base.release_tag --repo $env:EXPECTED_REPOSITORY --json isDraft,isPrerelease,tagName 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $view) { throw "Could not read the base release $($base.release_tag) ($LASTEXITCODE)." }
+          $viewJson = $view | ConvertFrom-Json
+          if ($viewJson.isDraft -ne $false -or $viewJson.isPrerelease -ne $false) {
+            throw "Base release $($base.release_tag) is a draft or prerelease."
+          }
+          if ([string]$viewJson.tagName -cne [string]$base.release_tag) {
+            throw "Base release tag does not match the plan."
+          }
+
+          & gh release download $base.release_tag --repo $env:EXPECTED_REPOSITORY --dir $baseDir `
+            --pattern "ClipperManifest-$($base.version).json" `
+            --pattern "SHA256SUMS-$($base.version).txt" `
+            --pattern "SHA256SUMS-$($base.version).txt.sig" `
+            --pattern "clipper-$($base.version)-windows-x64-native.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the pinned base assets ($LASTEXITCODE)." }
+
+          $pins = [ordered]@{
+            "ClipperManifest-$($base.version).json" = $base.manifest_sha256
+            "SHA256SUMS-$($base.version).txt" = $base.checksums_sha256
+            "SHA256SUMS-$($base.version).txt.sig" = $base.signature_sha256
+            "clipper-$($base.version)-windows-x64-native.zip" = $base.portable_sha256
+          }
+          foreach ($name in $pins.Keys) {
+            $path = Join-Path $baseDir $name
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Base asset is missing: $name" }
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -cne $pins[$name]) { throw "SHA-256 mismatch for base asset $name : expected $($pins[$name]), got $actual." }
+          }
+
+          $baseSums = Read-ChecksumMap (Join-Path $baseDir "SHA256SUMS-$($base.version).txt")
+          if ($baseSums["ClipperManifest-$($base.version).json"] -cne $base.manifest_sha256) {
+            throw "The base checksum file does not list the pinned manifest digest."
+          }
+          if ($baseSums["clipper-$($base.version)-windows-x64-native.zip"] -cne $base.portable_sha256) {
+            throw "The base checksum file does not list the pinned portable digest."
+          }
+
+          Expand-Archive -LiteralPath (Join-Path $baseDir "clipper-$($base.version)-windows-x64-native.zip") -DestinationPath $basePayload -Force
+          Add-Content -Path $env:GITHUB_ENV -Value "BASE_RELEASE_DIR=$baseDir"
+          Add-Content -Path $env:GITHUB_ENV -Value "BASE_PAYLOAD=$basePayload"
+          Write-Host "Pinned base $($base.release_tag) authenticated and extracted."
+          exit 0
+
+      - name: Stage compact metadata from the pinned base release
+        if: needs.plan.outputs.mode == 'compact'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . (Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1')
+          $evidence = Join-Path $env:RUNNER_TEMP 'build-evidence'
+          $plan = Read-JsonFile (Join-Path $env:RUNNER_TEMP 'release-plan\release-plan.json')
+          $base = $plan.base
+          $stagePath = Join-Path $evidence 'compact-stage.json'
+          $python = Join-Path $env:GITHUB_WORKSPACE '.venv\Scripts\python.exe'
+          & $python (Join-Path $env:GITHUB_WORKSPACE 'packaging\prepare_compact_release.py') stage `
+            --release-dir (Join-Path $env:GITHUB_WORKSPACE 'packaging\release') `
+            --version $env:VERSION `
+            --base-version $base.version `
+            --target-dist (Join-Path $env:GITHUB_WORKSPACE 'packaging\desktop-dist\Clipper') `
+            --target-manifest (Join-Path $env:GITHUB_WORKSPACE "packaging\release\ClipperManifest-$($env:VERSION).json") `
+            --base-payload $env:BASE_PAYLOAD `
+            --base-manifest (Join-Path $env:BASE_RELEASE_DIR "ClipperManifest-$($base.version).json") `
+            --base-checksums (Join-Path $env:BASE_RELEASE_DIR "SHA256SUMS-$($base.version).txt") `
+            --base-signature (Join-Path $env:BASE_RELEASE_DIR "SHA256SUMS-$($base.version).txt.sig") `
+            --base-public-key $env:EXPECTED_PUBLIC_KEY `
+            --public-key $env:EXPECTED_PUBLIC_KEY `
+            --allow-unsigned 2>&1 | Tee-Object -FilePath $stagePath
+          if ($LASTEXITCODE -ne 0) { throw "Compact staging failed ($LASTEXITCODE)." }
+
+          $report = Read-JsonFile $stagePath
+          if ($report.base_authenticated -ne $true) { throw "The base release was not authenticated." }
+          if ($report.target_authenticated -ne $false) { throw "The target must be unsigned at staging time." }
+          if ($report.releasable -ne $false) { throw "An unsigned staging must be non-releasable." }
+          if ([int]$report.setup_interlock_protocol -ne 1) { throw "The staged envelope does not advertise Setup interlock protocol 1." }
+
+          $verifyPath = Join-Path $evidence 'compact-verify.json'
+          & $python (Join-Path $env:GITHUB_WORKSPACE 'packaging\prepare_compact_release.py') verify-staged `
+            --release-dir (Join-Path $env:GITHUB_WORKSPACE 'packaging\release') `
+            --version $env:VERSION `
+            --base-version $base.version `
+            --public-key $env:EXPECTED_PUBLIC_KEY `
+            --allow-unsigned 2>&1 | Tee-Object -FilePath $verifyPath
+          if ($LASTEXITCODE -ne 0) { throw "Compact structural verification failed ($LASTEXITCODE)." }
+          $verify = Read-JsonFile $verifyPath
+          if ($verify.releasable -ne $false -or $verify.target_authenticated -ne $false) {
+            throw "The unsigned compact set must report non-releasable."
+          }
+          exit 0
+
+      - name: Collect unsigned build bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\collect-build-bundle.ps1') `
+            -RepoRoot $env:GITHUB_WORKSPACE `
+            -ReleaseDir (Join-Path $env:GITHUB_WORKSPACE 'packaging\release') `
+            -EvidenceDir (Join-Path $env:RUNNER_TEMP 'build-evidence') `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'bundle') `
+            -PlanPath (Join-Path $env:RUNNER_TEMP 'release-plan\release-plan.json') `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -SourceCommit $env:SOURCE_COMMIT `
+            -PlanSha256 $env:EXPECTED_PLAN_SHA256
+          if ($LASTEXITCODE -ne 0) { throw "Build bundle collection failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Upload unsigned build and evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-unsigned
+          path: ${{ runner.temp }}/bundle
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Summarize unsigned build
+        shell: pwsh
+        run: |
+          $report = Get-Content (Join-Path $env:RUNNER_TEMP 'bundle\evidence\build-report.json') -Raw | ConvertFrom-Json
+          Add-Content $env:GITHUB_STEP_SUMMARY "## Unsigned build"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Version: $($report.version) ($($report.mode))"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Source: $($report.source_commit)"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Signed: no"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Artifacts: $(@($report.artifacts.PSObject.Properties).Count)"
+          exit 0
+
+  sign:
+    needs: [plan, build]
+    # The admin-controlled variable is the only signal available to the
+    # workflow that the protected environment is intended to be used. It is not
+    # proof of protection; see the header and docs/RELEASE_AUTOMATION.md.
+    if: vars.CLIPPER_SIGNING_ENVIRONMENT_READY == 'true' && github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    environment:
+      name: clipper-release-signing
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SOURCE_COMMIT: ${{ needs.plan.outputs.source_commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+      EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+      EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+    steps:
+      - name: Download unsigned build
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-unsigned
+          path: ${{ runner.temp }}/signed
+
+      - name: Download release plan
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Assert signing context and exact plan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Sign exact checksum metadata
+        shell: pwsh
+        env:
+          CLIPPER_SIGNING_KEY: ${{ secrets.CLIPPER_SIGNING_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\sign-checksums.ps1') `
+            -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -SourceRoot $env:GITHUB_WORKSPACE `
+            -PlanSha256 $env:EXPECTED_PLAN_SHA256
+          if ($LASTEXITCODE -ne 0) { throw "Signing failed ($LASTEXITCODE); refusing to continue unsigned." }
+          exit 0
+
+      - name: Upload signed build and signing evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-signed
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Summarize signing
+        shell: pwsh
+        run: |
+          $report = Get-Content (Join-Path $env:RUNNER_TEMP 'signed\evidence\signing-report.json') -Raw | ConvertFrom-Json
+          Add-Content $env:GITHUB_STEP_SUMMARY "## Protected signing"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Version: $($report.version) ($($report.mode))"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Public key: $($report.public_key)"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Signature SHA-256: $($report.signature_sha256)"
+          exit 0
+
+  signed-qa:
+    needs: [plan, build, sign]
+    if: github.repository == 'hatermedia/clipper' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    env:
+      SOURCE_COMMIT: ${{ needs.plan.outputs.source_commit }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      MODE: ${{ needs.plan.outputs.mode }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      BASE_VERSION: ${{ needs.plan.outputs.base_version }}
+      EXPECTED_PLAN_SHA256: ${{ needs.plan.outputs.plan_sha256 }}
+      EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+    steps:
+      - name: Download signed build
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-signed
+          path: ${{ runner.temp }}/signed
+
+      - name: Download release plan
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-release-plan
+          path: ${{ runner.temp }}/release-plan
+
+      - name: Checkout exact reviewed source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.source_commit }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Assert unprivileged QA context and exact plan
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\assert-release-plan.ps1')
+          if ($LASTEXITCODE -ne 0) { throw "Release plan assertion failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Verify signed release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = Join-Path $env:RUNNER_TEMP 'signed'
+          $evidence = Join-Path $signed 'evidence'
+          $buildSha = (Get-FileHash (Join-Path $evidence 'build-report.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $signingSha = (Get-FileHash (Join-Path $evidence 'signing-report.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\verify-signed-release.ps1') `
+            -SignedRoot $signed `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -SourceRoot $env:GITHUB_WORKSPACE `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'qa') `
+            -PlanSha256 $env:EXPECTED_PLAN_SHA256 `
+            -BuildReportSha256 $buildSha `
+            -SigningReportSha256 $signingSha
+          if ($LASTEXITCODE -ne 0) { throw "Signed-artifact QA failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Upload signed static QA report
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-qa
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 14
+
+      # The pipeline intentionally fails closed here until a full packaged
+      # install/smoke/uninstall harness is committed and reviewed. Static
+      # signature checks are not proof that the installer works.
+      - name: Run packaged QA harness (fail closed if absent)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $harness = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-packaged\run.ps1'
+          if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) {
+            throw "No packaged QA harness is committed at .github/release/qa-packaged/run.ps1. Signed static QA passed, but publication stays blocked until the packaged install/smoke/uninstall harness exists."
+          }
+          $qaOut = Join-Path $env:RUNNER_TEMP 'qa-packaged'
+          New-Item -ItemType Directory -Force $qaOut | Out-Null
+          & $harness `
+            -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -SourceCommit $env:SOURCE_COMMIT `
+            -ReleaseTag $env:RELEASE_TAG `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -OutDir $qaOut
+          if ($LASTEXITCODE -ne 0) { throw "Packaged QA harness failed ($LASTEXITCODE)." }
+          $reportPath = Join-Path $qaOut 'qa-packaged-report.json'
+          if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw "Packaged QA harness wrote no report." }
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if ($report.passed -ne $true) { throw "Packaged QA did not pass." }
+          if ([string]$report.version -cne $env:VERSION -or [string]$report.source_commit -cne $env:SOURCE_COMMIT) {
+            throw "Packaged QA report does not describe this exact release."
+          }
+          exit 0
+
+      - name: Upload packaged QA report
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-${{ needs.plan.outputs.version }}-${{ needs.plan.outputs.mode }}-qa-packaged
+          path: ${{ runner.temp }}/qa-packaged
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Summarize signed QA
+        shell: pwsh
+        run: |
+          $report = Get-Content (Join-Path $env:RUNNER_TEMP 'qa\qa-static-report.json') -Raw | ConvertFrom-Json
+          Add-Content $env:GITHUB_STEP_SUMMARY "## Signed QA"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Version: $($report.version) ($($report.mode))"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Signature/public key: verified"
+          Add-Content $env:GITHUB_STEP_SUMMARY "- Packaged QA: required separately; this step fails closed until the harness exists"
+          exit 0
