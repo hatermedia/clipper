@@ -56,6 +56,19 @@ $artifactRecords = Assert-ReleaseChecksumSet `
     -Mode $Mode `
     -BaseVersion $BaseVersion `
     -TarballNames $tarballNames
+
+# Fail closed on unexpected files: only the signed artifact set, the two
+# checksum files, and the pinned GPL sources may be uploaded.
+$allowedRoot = @(
+    $expectedNames | Where-Object { $tarballNames -notcontains $_ }
+) + @("SHA256SUMS-$Version.txt", 'SHA256SUMS.txt')
+$actualRoot = @(Get-ChildItem -LiteralPath $releaseDir -File | ForEach-Object { $_.Name })
+$unexpectedRoot = @($actualRoot | Where-Object { $allowedRoot -notcontains $_ })
+Assert-True ($unexpectedRoot.Count -eq 0) "Unexpected file(s) in the release directory: $($unexpectedRoot -join ', ')"
+$actualSources = @(Get-ChildItem -LiteralPath (Join-Path $releaseDir 'ffmpeg-source') -File | ForEach-Object { $_.Name })
+$unexpectedSources = @($actualSources | Where-Object { $tarballNames -notcontains $_ })
+Assert-True ($unexpectedSources.Count -eq 0) "Unexpected file(s) in ffmpeg-source: $($unexpectedSources -join ', ')"
+
 $checksumFiles = [ordered]@{}
 foreach ($name in @("SHA256SUMS-$Version.txt", 'SHA256SUMS.txt')) {
     $path = Join-Path $releaseDir $name

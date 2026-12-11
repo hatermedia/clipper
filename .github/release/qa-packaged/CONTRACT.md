@@ -70,3 +70,8 @@ passing report in that case.
 
 Until this contract is implemented and independently reviewed, the signed QA
 job fails at the packaged-QA step and the publication workflow cannot proceed.
+
+When the harness is added, update
+`tests/test_release_automation_workflow.py`, which currently asserts that
+`run.ps1` is absent so the fail-closed state is not mistaken for a working
+harness.

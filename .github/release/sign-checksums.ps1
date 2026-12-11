@@ -88,6 +88,9 @@ $seed = ''
 
 try {
     if (Test-Path -LiteralPath $keyMaterial -PathType Leaf) {
+        $resolvedKey = (Resolve-Path -LiteralPath $keyMaterial).Path
+        $resolvedSource = (Resolve-Path -LiteralPath $SourceRoot).Path
+        Assert-True (-not $resolvedKey.StartsWith($resolvedSource, [System.StringComparison]::OrdinalIgnoreCase)) "Refusing a signing key file inside the repository: $resolvedKey"
         $seed = (Get-Content -LiteralPath $keyMaterial -Raw).Trim()
         Write-Host "Signing with the key file supplied through CLIPPER_SIGNING_KEY."
     }
