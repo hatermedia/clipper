@@ -1,0 +1,896 @@
+name: release-sign-response
+
+# Read-only, manual join of an approved offline signature back onto the exact
+# unsigned hosted build that requested it.
+#
+# This workflow never signs, never reads a signing key, never creates a tag or
+# release, never pushes, and never changes repository settings. It:
+#   * requires workflow_dispatch from refs/heads/main on a GitHub-hosted runner;
+#   * accepts only a numeric original build run id, a lowercase request.json
+#     raw-byte SHA-256, and one lowercase 128-hex Ed25519 signature;
+#   * proves the original run is the first, completed, successful dispatch of
+#     release-future.yml from main at exactly this dispatch commit, and that its
+#     protected `sign-request` job succeeded;
+#   * downloads only the small immutable request artifact
+#     clipper-sign-request-<run_id>-1 and verifies its exact id, API digest,
+#     name, member set, member sizes and flat schema;
+#   * verifies the GitHub attestation for request.json with gh against the
+#     exact signer workflow, source ref and source digest, and denies
+#     self-hosted attestations;
+#   * downloads only the exact unsigned artifact named by the request and
+#     verifies its id, API digest, plan, build report, checksum bytes, artifact
+#     set and source tree;
+#   * imports the signature-only input with the reviewed
+#     import-checksum-signature.ps1, binding the expected checksum SHA;
+#   * reuses the reviewed unprivileged signed QA (including the packaged
+#     compact runtime proof) with no runner signing key; and
+#   * uploads the exact signed bundle, QA reports and a response provenance
+#     record for a separate later publisher.
+#
+# Request artifact contract (root, files only):
+#   request.json
+#   SHA256SUMS-<version>.txt
+#   request.attestation.jsonl
+# request.json is flat schema 1 kind=clipper-sign-request with exactly:
+#   repository, source_commit, workflow_path, run_id, run_attempt, version,
+#   mode, release_tag, public_key, plan_sha256, build_report_sha256,
+#   unsigned_artifact_id, unsigned_artifact_digest, checksums_name,
+#   checksums_size, checksums_sha256.
+# request_id is the SHA-256 of the raw request.json bytes and is supplied out
+# of band; it is not stored in the request. The request and unsigned artifacts
+# are data only: no file from either is imported, sourced, or executed.
+#
+# Exact main freeze: this phase deliberately requires the response dispatch
+# commit (github.sha) to equal the original build run head commit.
+# Main must not advance between the request and the response. Relaxing that
+# freeze is a separate design change, not a local gate change.
+#
+# Environment binding: the GitHub jobs API has no environment field. The
+# sign-request environment is verified from the single attestation signing
+# certificate's Fulcio Deployment Environment extension
+# (OID 1.3.6.1.4.1.57264.1.23), which must be exactly
+# clipper-release-sign-request. The approval deployment record and its success
+# status are read from the documented public read-only deployments API without
+# credentials; the status URL must be the exact original run/job URL. The
+# environment protection rules (reviewers, prevent_self_review,
+# can_admins_bypass=false, exact main branch policy) are read from the same
+# public metadata. If any read is unavailable, the workflow fails closed; it
+# does not add long-lived scopes and does not send credentials to arbitrary
+# URLs.
+#
+# Real sign-request runtime proof remains pending: these checks verify the
+# recorded deployment, success status, certificate environment claim and rules,
+# not a fresh live protected-environment approval run.
+#
+# Consumable signed artifacts are uploaded only after both the static and
+# packaged hosted QA gates pass.
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: 'Numeric original release-future run id that produced the signing request'
+        required: true
+        type: string
+      request_sha256:
+        description: 'Lowercase SHA-256 of the exact request.json raw bytes'
+        required: true
+        type: string
+      signature_hex:
+        description: '128 lowercase hex Ed25519 signature over the exact versioned checksum bytes'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+
+concurrency:
+  group: release-sign-response-${{ github.event.inputs.build_run_id }}
+  cancel-in-progress: false
+
+env:
+  EXPECTED_REPOSITORY: hatermedia/clipper
+  EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
+  INPUT_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
+  INPUT_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}
+  INPUT_SIGNATURE_HEX: ${{ github.event.inputs.signature_hex }}
+
+jobs:
+  response:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+    steps:
+      - name: Enforce manual main dispatch and exact input shapes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw "release-sign-response is manual-dispatch only." }
+          if ($env:GITHUB_REF -cne 'refs/heads/main') { throw "release-sign-response must run from refs/heads/main." }
+          if ($env:GITHUB_REPOSITORY -cne $env:EXPECTED_REPOSITORY) { throw "Unexpected repository '$env:GITHUB_REPOSITORY'." }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw "release-sign-response must run on a GitHub-hosted runner, not '$env:RUNNER_ENVIRONMENT'." }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full lowercase commit SHA." }
+          if ($env:INPUT_BUILD_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "build_run_id must be a positive numeric run id." }
+          if ($env:INPUT_REQUEST_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw "request_sha256 must be 64 lowercase hex characters." }
+          if ($env:INPUT_SIGNATURE_HEX -cnotmatch '^[0-9a-f]{128}$') { throw "signature_hex must be exactly 128 lowercase hex characters." }
+          exit 0
+
+      - name: Require gh attestation features and record the actual version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          New-Item -ItemType Directory -Force $response | Out-Null
+          $versionText = (& gh version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $versionText) { throw "gh is not available ($LASTEXITCODE)." }
+          $match = [regex]::Match($versionText, 'gh version ([0-9]+)\.([0-9]+)\.([0-9]+)')
+          if (-not $match.Success) { throw "Could not parse gh version from '$versionText'." }
+          $version = "$($match.Groups[1].Value).$($match.Groups[2].Value).$($match.Groups[3].Value)"
+          $help = (& gh attestation verify --help | Out-String)
+          if ($LASTEXITCODE -ne 0) { throw "Could not read gh attestation verify --help ($LASTEXITCODE)." }
+          $features = [ordered]@{}
+          foreach ($flag in @('--signer-workflow', '--signer-digest', '--source-ref', '--source-digest', '--deny-self-hosted-runners', '--bundle', '--format')) {
+            $features[$flag] = ($help -match [regex]::Escape($flag))
+          }
+          $missing = @($features.Keys | Where-Object { -not $features[$_] })
+          if ($missing.Count -gt 0) {
+            throw "gh $version is missing required attestation flags: $($missing -join ', '). The workflow fails closed and does not guess a version minimum."
+          }
+          $preflight = [ordered]@{
+            schema         = 1
+            kind           = 'clipper-sign-response-tooling'
+            gh_version     = $version
+            gh_version_text = $versionText
+            features       = $features
+            ok             = $true
+            verified_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+          }
+          $json = $preflight | ConvertTo-Json -Depth 6
+          [System.IO.File]::WriteAllText(
+            (Join-Path $response 'gh-preflight.json'),
+            $json + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          Write-Host "gh $version supports the exact attestation identity flags."
+          exit 0
+
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          git config --global core.autocrlf false
+          exit 0
+
+      - name: Checkout exact current main source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.13"
+
+      - name: Read original run metadata and download the exact request artifact
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $api = Join-Path $env:RUNNER_TEMP 'api'
+          $requestRoot = Join-Path $env:RUNNER_TEMP 'request'
+          Remove-Item -Recurse -Force $api, $requestRoot -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $api | Out-Null
+          New-Item -ItemType Directory -Force $requestRoot | Out-Null
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          function Save-ApiJson([string]$Path, [string]$Endpoint) {
+            $text = (& gh api $Endpoint 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $text) { throw "gh api $Endpoint failed ($LASTEXITCODE)." }
+            [System.IO.File]::WriteAllText($Path, $text + "`n", $utf8)
+          }
+          Save-ApiJson (Join-Path $api 'run.json') "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID"
+          Save-ApiJson (Join-Path $api 'jobs.json') "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID/jobs?per_page=100"
+          Save-ApiJson (Join-Path $api 'artifacts.json') "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID/artifacts?per_page=100"
+          Save-ApiJson (Join-Path $api 'workflow.json') "repos/$env:EXPECTED_REPOSITORY/actions/workflows/release-future.yml"
+          $requestName = "clipper-sign-request-$env:INPUT_BUILD_RUN_ID-1"
+          & gh run download $env:INPUT_BUILD_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $requestName --dir $requestRoot
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact request artifact '$requestName' ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Read and authenticate the sign request
+        id: read-request
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          $api = Join-Path $env:RUNNER_TEMP 'api'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage request `
+            -OutDir $response `
+            -BuildRunId $env:INPUT_BUILD_RUN_ID `
+            -RequestSha256 $env:INPUT_REQUEST_SHA256 `
+            -SourceCommit $env:GITHUB_SHA `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -RequestRoot (Join-Path $env:RUNNER_TEMP 'request') `
+            -RunJsonPath (Join-Path $api 'run.json') `
+            -JobsJsonPath (Join-Path $api 'jobs.json') `
+            -ArtifactsJsonPath (Join-Path $api 'artifacts.json') `
+            -WorkflowJsonPath (Join-Path $api 'workflow.json')
+          if ($LASTEXITCODE -ne 0) { throw "Sign request validation failed ($LASTEXITCODE)." }
+          $verification = Get-Content (Join-Path $response 'request-verification.json') -Raw | ConvertFrom-Json
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$($verification.version)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "mode=$($verification.mode)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "unsigned_artifact_name=$($verification.unsigned_artifact_name)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "request_artifact_name=$($verification.request_artifact_name)"
+          exit 0
+
+      - name: Verify the request archive zip digest against GitHub's API digest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          . (Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1')
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          $verification = Get-Content (Join-Path $response 'request-verification.json') -Raw | ConvertFrom-Json
+          $zip = Join-Path $env:RUNNER_TEMP 'request.zip'
+          Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+          $url = "https://api.github.com/repos/$env:EXPECTED_REPOSITORY/actions/artifacts/$($verification.request_artifact_id)/zip"
+          & curl.exe -fsSL -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/vnd.github+json" -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the request artifact archive ($LASTEXITCODE)." }
+          $actual = "sha256:" + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -cne [string]$verification.request_artifact_digest) {
+            throw "The request archive zip digest does not match the GitHub API digest."
+          }
+          Remove-Item -LiteralPath $zip -Force
+          $archiveVerification = [ordered]@{
+            schema         = 1
+            kind           = 'clipper-sign-request-archive-verification'
+            artifact_id    = [string]$verification.request_artifact_id
+            api_digest     = [string]$verification.request_artifact_digest
+            computed_digest = $actual
+            ok             = $true
+            verified_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+          }
+          Write-JsonFile (Join-Path $response 'request-archive-verification.json') $archiveVerification
+          Write-Host "Verified the request archive zip digest $actual separately from request_sha256."
+          exit 0
+
+      - name: Verify request.json GitHub attestation at the exact source
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          $verification = Get-Content (Join-Path $response 'request-verification.json') -Raw | ConvertFrom-Json
+          $requestJson = Join-Path (Join-Path $env:RUNNER_TEMP 'request') 'request.json'
+          $bundle = Join-Path (Join-Path $env:RUNNER_TEMP 'request') ([string]$verification.request_bundle_name)
+          if (-not (Test-Path -LiteralPath $bundle -PathType Leaf)) { throw "The verified attestation bundle is missing." }
+          $output = (& gh attestation verify $requestJson `
+            --repo $env:EXPECTED_REPOSITORY `
+            --bundle $bundle `
+            --signer-workflow 'hatermedia/clipper/.github/workflows/release-future.yml' `
+            --signer-digest $env:GITHUB_SHA `
+            --source-ref refs/heads/main `
+            --source-digest $env:GITHUB_SHA `
+            --deny-self-hosted-runners `
+            --format json | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "GitHub attestation verification failed ($LASTEXITCODE)." }
+          if (-not $output) { throw "GitHub attestation verification produced no evidence." }
+          [System.IO.File]::WriteAllText(
+            (Join-Path $response 'attestation-verify.json'),
+            $output + "`n",
+            (New-Object System.Text.UTF8Encoding($false))
+          )
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage attestation `
+            -OutDir $response `
+            -AttestationJsonPath (Join-Path $response 'attestation-verify.json') `
+            -ExpectedEnvironment 'clipper-release-sign-request'
+          if ($LASTEXITCODE -ne 0) { throw "Attestation certificate environment validation failed ($LASTEXITCODE)." }
+          Write-Host "Verified request.json attestation from release-future at $env:GITHUB_SHA."
+          exit 0
+
+      - name: Verify exact protected approval deployment for the sign-request job
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          $verification = Get-Content (Join-Path $response 'request-verification.json') -Raw | ConvertFrom-Json
+          $repo = $env:EXPECTED_REPOSITORY
+          $base = "https://api.github.com/repos/$repo"
+          $deploymentsPath = Join-Path $response 'deployments.json'
+          $deploymentsText = (& curl.exe -fsSL -H 'Accept: application/vnd.github+json' "$base/deployments?environment=clipper-release-sign-request&per_page=100" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $deploymentsText) {
+            throw "Could not read public deployment metadata for clipper-release-sign-request ($LASTEXITCODE). This workflow does not send credentials to arbitrary URLs and fails closed."
+          }
+          [System.IO.File]::WriteAllText($deploymentsPath, $deploymentsText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage deployment `
+            -OutDir $response `
+            -DeploymentsJsonPath $deploymentsPath `
+            -ExpectedEnvironment 'clipper-release-sign-request' `
+            -ExpectedSourceCommit $env:GITHUB_SHA `
+            -ExpectedRunId $env:INPUT_BUILD_RUN_ID `
+            -ExpectedJobId ([string]$verification.sign_request_job_id)
+          if ($LASTEXITCODE -ne 0) { throw "Approval deployment selection failed ($LASTEXITCODE)." }
+
+          $selection = Get-Content (Join-Path $response 'deployment-selection.json') -Raw | ConvertFrom-Json
+          $statusesPath = Join-Path $response 'deployment-statuses.json'
+          $statusesText = (& curl.exe -fsSL -H 'Accept: application/vnd.github+json' "$base/deployments/$($selection.deployment_id)/statuses?per_page=100" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $statusesText) {
+            throw "Could not read public deployment statuses for deployment $($selection.deployment_id) ($LASTEXITCODE). The workflow fails closed."
+          }
+          [System.IO.File]::WriteAllText($statusesPath, $statusesText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage deployment-status `
+            -OutDir $response `
+            -DeploymentSelectionPath (Join-Path $response 'deployment-selection.json') `
+            -DeploymentStatusesJsonPath $statusesPath
+          if ($LASTEXITCODE -ne 0) { throw "Approval deployment status validation failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Verify the exact protected sign-request environment rules
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          $environmentPath = Join-Path $response 'environment.json'
+          $policiesPath = Join-Path $response 'environment-branch-policies.json'
+          $base = "https://api.github.com/repos/$env:EXPECTED_REPOSITORY"
+          $environmentText = (& curl.exe -fsSL -H 'Accept: application/vnd.github+json' "$base/environments/clipper-release-sign-request" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $environmentText) {
+            throw "Could not read public environment protection rules for clipper-release-sign-request ($LASTEXITCODE). This workflow uses the documented public read-only metadata endpoint without credentials and fails closed; it does not add long-lived scopes."
+          }
+          [System.IO.File]::WriteAllText($environmentPath, $environmentText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          $policiesText = (& curl.exe -fsSL -H 'Accept: application/vnd.github+json' "$base/environments/clipper-release-sign-request/deployment-branch-policies?per_page=100" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $policiesText) {
+            throw "Could not read public deployment branch policies for clipper-release-sign-request ($LASTEXITCODE). The workflow fails closed."
+          }
+          [System.IO.File]::WriteAllText($policiesPath, $policiesText + "`n", (New-Object System.Text.UTF8Encoding($false)))
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage environment `
+            -OutDir $response `
+            -EnvironmentJsonPath $environmentPath `
+            -BranchPoliciesJsonPath $policiesPath `
+            -ExpectedEnvironment 'clipper-release-sign-request'
+          if ($LASTEXITCODE -ne 0) { throw "Environment protection rules validation failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Download the exact unsigned artifact by run and name
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UNSIGNED_ARTIFACT_NAME: ${{ steps.read-request.outputs.unsigned_artifact_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = Join-Path $env:RUNNER_TEMP 'signed'
+          Remove-Item -Recurse -Force $signed -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $signed | Out-Null
+          & gh run download $env:INPUT_BUILD_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:UNSIGNED_ARTIFACT_NAME --dir $signed
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact unsigned artifact '$env:UNSIGNED_ARTIFACT_NAME' ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Validate the exact unsigned build, plan, sums and source tree
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\read-sign-request.ps1') `
+            -Stage unsigned `
+            -OutDir $response `
+            -RequestVerificationPath (Join-Path $response 'request-verification.json') `
+            -RequestRoot (Join-Path $env:RUNNER_TEMP 'request') `
+            -UnsignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
+            -SourceRoot $env:GITHUB_WORKSPACE
+          if ($LASTEXITCODE -ne 0) { throw "Unsigned artifact validation failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Export verified plan inputs only after attestation
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $inputs = Get-Content (Join-Path $env:RUNNER_TEMP 'response\signing-inputs.json') -Raw | ConvertFrom-Json
+          $map = [ordered]@{
+            INPUT_SOURCE_COMMIT          = [string]$inputs.source_commit
+            INPUT_VERSION                = [string]$inputs.version
+            INPUT_MODE                   = [string]$inputs.mode
+            INPUT_RELEASE_TAG            = [string]$inputs.release_tag
+            INPUT_BASE_VERSION           = [string]$inputs.base_version
+            INPUT_BASE_RELEASE_TAG       = [string]$inputs.base_release_tag
+            INPUT_BASE_MANIFEST_SHA256   = [string]$inputs.base_manifest_sha256
+            INPUT_BASE_CHECKSUMS_SHA256  = [string]$inputs.base_checksums_sha256
+            INPUT_BASE_SIGNATURE_SHA256  = [string]$inputs.base_signature_sha256
+            INPUT_BASE_PORTABLE_SHA256   = [string]$inputs.base_portable_sha256
+            SOURCE_COMMIT                = [string]$inputs.source_commit
+            VERSION                      = [string]$inputs.version
+            MODE                         = [string]$inputs.mode
+            RELEASE_TAG                  = [string]$inputs.release_tag
+            BASE_VERSION                 = [string]$inputs.base_version
+            EXPECTED_PLAN_SHA256         = [string]$inputs.plan_sha256
+            EXPECTED_BUILD_REPORT_SHA256 = [string]$inputs.build_report_sha256
+            EXPECTED_CHECKSUMS_NAME      = [string]$inputs.checksums_name
+            EXPECTED_CHECKSUMS_SIZE      = [string]$inputs.checksums_size
+            EXPECTED_CHECKSUMS_SHA256    = [string]$inputs.checksums_sha256
+          }
+          foreach ($key in $map.Keys) {
+            $value = [string]$map[$key]
+            if ($value -match '[\r\n]') { throw "Verified input '$key' contains a newline." }
+            Add-Content -Path $env:GITHUB_ENV -Value "$key=$value"
+          }
+          exit 0
+
+      - name: Import the signature-only response into the exact unsigned bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\import-checksum-signature.ps1') `
+            -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -SourceRoot $env:GITHUB_WORKSPACE `
+            -PlanSha256 $env:EXPECTED_PLAN_SHA256 `
+            -SignatureHex $env:INPUT_SIGNATURE_HEX `
+            -ChecksumsSha256 $env:EXPECTED_CHECKSUMS_SHA256
+          if ($LASTEXITCODE -ne 0) { throw "Signature import failed ($LASTEXITCODE); there is no unsigned fallback." }
+          exit 0
+
+      - name: Assert the imported signature binds the expected checksum bytes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = Join-Path $env:RUNNER_TEMP 'signed'
+          $reportPath = Join-Path $signed 'evidence\signing-report.json'
+          if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw "The import wrote no signing-report.json." }
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if ([string]$report.kind -cne 'clipper-signing-report') { throw "Not a signing report." }
+          if ($report.signed -ne $true) { throw "The signing report does not claim a signature." }
+          if ([string]$report.key_interface -cne 'detached-signature-import') { throw "The signing report is not a detached signature import." }
+          if ([string]$report.key_source -cne 'external-detached') { throw "The signing report is not external-detached." }
+          if ([string]$report.source_commit -cne $env:SOURCE_COMMIT) { throw "The signing report source commit does not match." }
+          if ([string]$report.version -cne $env:VERSION) { throw "The signing report version does not match." }
+          if ([string]$report.mode -cne $env:MODE) { throw "The signing report mode does not match." }
+          if ([string]$report.public_key -cne $env:EXPECTED_PUBLIC_KEY) { throw "The signing report public key does not match." }
+          if ([string]$report.plan_sha256 -cne $env:EXPECTED_PLAN_SHA256) { throw "The signing report plan digest does not match." }
+          if ([string]$report.build_report_sha256 -cne $env:EXPECTED_BUILD_REPORT_SHA256) { throw "The signing report build digest does not match." }
+          if ([string]$report.checksums_sha256 -cne $env:EXPECTED_CHECKSUMS_SHA256) { throw "The signing report checksum digest does not match the expected sums SHA." }
+          if ([string]$report.signature_file -cne "SHA256SUMS-$env:VERSION.txt.sig") { throw "The signing report names an unexpected signature file." }
+          $sigPath = Join-Path $signed "release\SHA256SUMS-$env:VERSION.txt.sig"
+          $sigFile = Get-Item -LiteralPath $sigPath
+          if ($sigFile.Length -ne 129) { throw "The imported signature is not the canonical 129 bytes." }
+          $sigText = [System.IO.File]::ReadAllText($sigPath, [System.Text.Encoding]::ASCII)
+          if ($sigText -cnotmatch '^[0-9a-f]{128}\r?\n$') { throw "The imported signature is not one lowercase Ed25519 signature." }
+          $sigSha = (Get-FileHash -LiteralPath $sigPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sigSha -cne [string]$report.signature_sha256) { throw "The signature file does not match the signing report." }
+          $sumsSha = (Get-FileHash -LiteralPath (Join-Path $signed "release\SHA256SUMS-$env:VERSION.txt") -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($sumsSha -cne $env:EXPECTED_CHECKSUMS_SHA256) { throw "Importing the signature mutated the checksum bytes." }
+          exit 0
+
+      - name: Verify signed release artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signed = Join-Path $env:RUNNER_TEMP 'signed'
+          $evidence = Join-Path $signed 'evidence'
+          $buildSha = (Get-FileHash (Join-Path $evidence 'build-report.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          $signingSha = (Get-FileHash (Join-Path $evidence 'signing-report.json') -Algorithm SHA256).Hash.ToLowerInvariant()
+          & (Join-Path $env:GITHUB_WORKSPACE '.github\release\verify-signed-release.ps1') `
+            -SignedRoot $signed `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -SourceRoot $env:GITHUB_WORKSPACE `
+            -OutDir (Join-Path $env:RUNNER_TEMP 'qa') `
+            -PlanSha256 $env:EXPECTED_PLAN_SHA256 `
+            -BuildReportSha256 $buildSha `
+            -SigningReportSha256 $signingSha
+          if ($LASTEXITCODE -ne 0) { throw "Signed-artifact QA failed ($LASTEXITCODE)." }
+          exit 0
+
+      - name: Upload signed static QA report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-qa
+          path: ${{ runner.temp }}/qa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Download exact public compact base assets for packaged QA
+        if: steps.read-request.outputs.mode == 'compact'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $baseVersion = $env:BASE_VERSION
+          if ($baseVersion -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "Packaged QA needs an exact BASE_VERSION, not '$baseVersion'." }
+          $baseTag = "v$baseVersion"
+          $baseDir = Join-Path $env:RUNNER_TEMP 'qa-base-assets'
+          Remove-Item -LiteralPath $baseDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $baseDir | Out-Null
+
+          $view = (& gh release view $baseTag --repo $env:EXPECTED_REPOSITORY --json isDraft,isPrerelease,tagName 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $view) { throw "Could not read the base release $baseTag ($LASTEXITCODE)." }
+          $viewJson = $view | ConvertFrom-Json
+          if ($viewJson.isDraft -ne $false -or $viewJson.isPrerelease -ne $false) {
+            throw "Base release $baseTag is a draft or prerelease."
+          }
+          if ([string]$viewJson.tagName -cne $baseTag) { throw 'The base release tag does not match the plan.' }
+
+          & gh release download $baseTag --repo $env:EXPECTED_REPOSITORY --dir $baseDir `
+            --pattern "ClipperSetup-$baseVersion.exe" `
+            --pattern "ClipperManifest-$baseVersion.json" `
+            --pattern "SHA256SUMS-$baseVersion.txt" `
+            --pattern "SHA256SUMS-$baseVersion.txt.sig" `
+            --pattern "clipper-$baseVersion-windows-x64-native.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact public base assets ($LASTEXITCODE)." }
+          Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+
+          foreach ($name in @(
+            "ClipperSetup-$baseVersion.exe",
+            "ClipperManifest-$baseVersion.json",
+            "SHA256SUMS-$baseVersion.txt",
+            "SHA256SUMS-$baseVersion.txt.sig",
+            "clipper-$baseVersion-windows-x64-native.zip"
+          )) {
+            if (-not (Test-Path -LiteralPath (Join-Path $baseDir $name) -PathType Leaf)) {
+              throw "Base asset is missing after download: $name"
+            }
+          }
+          Write-Host "Downloaded read-only compact base assets for $baseTag into $baseDir"
+          exit 0
+
+      - name: Run packaged QA harness
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $harness = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-packaged\run.ps1'
+          if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) {
+            throw "No packaged QA harness is committed at .github/release/qa-packaged/run.ps1. Publication stays blocked."
+          }
+          $qaOut = Join-Path $env:RUNNER_TEMP 'qa-packaged'
+          New-Item -ItemType Directory -Force $qaOut | Out-Null
+          $baseRoot = ''
+          if ($env:MODE -ceq 'compact') { $baseRoot = Join-Path $env:RUNNER_TEMP 'qa-base-assets' }
+          & $harness `
+            -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
+            -Version $env:VERSION `
+            -Mode $env:MODE `
+            -BaseVersion $env:BASE_VERSION `
+            -SourceCommit $env:SOURCE_COMMIT `
+            -ReleaseTag $env:RELEASE_TAG `
+            -ExpectedPublicKey $env:EXPECTED_PUBLIC_KEY `
+            -OutDir $qaOut `
+            -BaseAssetsRoot $baseRoot `
+            -StaticQaReport (Join-Path $env:RUNNER_TEMP 'qa\qa-static-report.json')
+          if ($LASTEXITCODE -ne 0) { throw "Packaged QA harness failed ($LASTEXITCODE)." }
+          $reportPath = Join-Path $qaOut 'qa-packaged-report.json'
+          if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) { throw "Packaged QA harness wrote no report." }
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          if ($report.passed -ne $true) { throw "Packaged QA did not pass: $($report.reason)" }
+          if ([string]$report.version -cne $env:VERSION -or [string]$report.source_commit -cne $env:SOURCE_COMMIT) {
+            throw "Packaged QA report does not describe this exact release."
+          }
+          if ([string]$report.mode -cne $env:MODE -or [string]$report.release_tag -cne $env:RELEASE_TAG) {
+            throw "Packaged QA report does not describe this exact mode/tag."
+          }
+          foreach ($check in @('install', 'smoke_test', 'uninstall', 'payload_parity', 'launcher_parity', 'portable_parity', 'sentinels_preserved')) {
+            if ($report.checks.PSObject.Properties[$check].Value -ne $true) {
+              throw "Packaged QA did not prove '$check'."
+            }
+          }
+          if ($env:MODE -ceq 'compact') {
+            foreach ($check in @(
+              'base_authenticated',
+              'compact_runtime',
+              'compact_apply_relaunch',
+              'automatic_full_fallback',
+              'fallback_once',
+              'fallback_no_manual_restart'
+            )) {
+              if ($report.checks.PSObject.Properties[$check].Value -ne $true) {
+                throw "Packaged QA did not prove the compact check '$check'."
+              }
+            }
+            if ([string]$report.base_version -cne $env:BASE_VERSION) {
+              throw "Packaged QA authenticated a different compact base version."
+            }
+            foreach ($field in @('base_manifest_sha256', 'base_installer_sha256', 'base_checksums_sha256', 'base_signature_sha256', 'base_portable_sha256')) {
+              if ([string]$report.$field -notmatch '^[0-9a-f]{64}$') {
+                throw "Packaged QA did not report the compact base pin '$field'."
+              }
+            }
+          }
+          foreach ($field in @('plan_sha256', 'build_report_sha256', 'signing_report_sha256')) {
+            if ([string]$report.$field -notmatch '^[0-9a-f]{64}$') {
+              throw "Packaged QA did not carry the signed envelope binding '$field'."
+            }
+          }
+          exit 0
+
+      - name: Upload packaged QA report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-qa-packaged
+          path: ${{ runner.temp }}/qa-packaged
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Both hosted QA gates must pass before any consumable signed artifact is
+      # published. The local signed root was available to the packaged harness;
+      # it is uploaded only now, after static and packaged QA succeeded.
+      - name: Upload exact signed response bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-signed
+          path: ${{ runner.temp }}/signed
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: Upload exact release plan for the later publisher
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-release-plan
+          path: ${{ runner.temp }}/signed/evidence/release-plan.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Write response provenance record
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $common = Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1'
+          if (-not (Test-Path -LiteralPath $common -PathType Leaf)) {
+            Write-Host "No trusted checkout is present; no provenance record can be written."
+            exit 0
+          }
+          . $common
+          $response = Join-Path $env:RUNNER_TEMP 'response'
+          New-Item -ItemType Directory -Force $response | Out-Null
+          $requestVerificationPath = Join-Path $response 'request-verification.json'
+          if (-not (Test-Path -LiteralPath $requestVerificationPath -PathType Leaf)) {
+            $minimal = [ordered]@{
+              schema         = 1
+              kind           = 'clipper-sign-response'
+              status         = 'not_verified'
+              repository     = $script:ExpectedRepository
+              response_run   = (Get-EnvValue 'GITHUB_RUN_ID')
+              dispatch_sha   = (Get-EnvValue 'GITHUB_SHA')
+              created_at_utc = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+            }
+            Write-JsonFile (Join-Path $response 'response-provenance.json') $minimal
+            exit 0
+          }
+
+          function Get-OptionalJson([string]$Path) {
+            if (Test-Path -LiteralPath $Path -PathType Leaf) {
+              return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json)
+            }
+            return $null
+          }
+          function Get-OptionalSha([string]$Path) {
+            if (Test-Path -LiteralPath $Path -PathType Leaf) {
+              return (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+            }
+            return $null
+          }
+
+          $requestVerification = Read-JsonFile $requestVerificationPath
+          $ghPreflight = Get-OptionalJson (Join-Path $response 'gh-preflight.json')
+          $unsignedVerification = Get-OptionalJson (Join-Path $response 'unsigned-verification.json')
+          $archiveVerification = Get-OptionalJson (Join-Path $response 'request-archive-verification.json')
+          $attestationVerification = Get-OptionalJson (Join-Path $response 'attestation-verification.json')
+          $deploymentSelection = Get-OptionalJson (Join-Path $response 'deployment-selection.json')
+          $deploymentProof = Get-OptionalJson (Join-Path $response 'deployment-proof.json')
+          $environmentProtection = Get-OptionalJson (Join-Path $response 'environment-protection.json')
+          $staticQa = Get-OptionalJson (Join-Path $env:RUNNER_TEMP 'qa\qa-static-report.json')
+          $packagedQa = Get-OptionalJson (Join-Path $env:RUNNER_TEMP 'qa-packaged\qa-packaged-report.json')
+          $signingReport = Get-OptionalJson (Join-Path $env:RUNNER_TEMP 'signed\evidence\signing-report.json')
+          $attestationPath = Join-Path $response 'attestation-verify.json'
+          function Test-StrictTrue($Value) {
+            return ($Value -is [bool] -and $Value -eq $true)
+          }
+
+          $signedOutputs = [ordered]@{}
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'signed\release'
+          if (Test-Path -LiteralPath $releaseDir -PathType Container) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $releaseDir -Recurse -File | Sort-Object FullName)) {
+              $relative = $file.FullName.Substring($releaseDir.Length).TrimStart([char[]]@('\', '/')).Replace('\', '/')
+              $signedOutputs[$relative] = [ordered]@{
+                sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                bytes  = [int64]$file.Length
+              }
+            }
+          }
+
+          $qa = [ordered]@{
+            static = [ordered]@{
+              present = ($null -ne $staticQa)
+              file    = 'qa-static-report.json'
+              sha256  = Get-OptionalSha (Join-Path $env:RUNNER_TEMP 'qa\qa-static-report.json')
+              passed  = if ($null -ne $staticQa -and $staticQa.passed -is [bool] -and $staticQa.passed -eq $true) { $true } else { $false }
+            }
+            packaged = [ordered]@{
+              present = ($null -ne $packagedQa)
+              file    = 'qa-packaged-report.json'
+              sha256  = Get-OptionalSha (Join-Path $env:RUNNER_TEMP 'qa-packaged\qa-packaged-report.json')
+              passed  = if ($null -ne $packagedQa -and $packagedQa.passed -is [bool] -and $packagedQa.passed -eq $true) { $true } else { $false }
+            }
+          }
+
+          $checks = [ordered]@{
+            tooling_preflight        = Test-StrictTrue $ghPreflight.ok
+            original_run             = Test-StrictTrue $requestVerification.original_run_verified
+            sign_request_job         = Test-StrictTrue $requestVerification.sign_request_job_verified
+            request_artifact         = Test-StrictTrue $requestVerification.request_artifact_verified
+            request_sha256           = ($null -ne $requestVerification -and [string]$requestVerification.kind -ceq 'clipper-sign-request-verification')
+            request_archive_digest   = Test-StrictTrue $archiveVerification.ok
+            attestation_signature    = Test-StrictTrue $attestationVerification.ok
+            attestation_environment  = ($null -ne $attestationVerification -and [string]$attestationVerification.deployment_environment -ceq 'clipper-release-sign-request')
+            deployment_record        = Test-StrictTrue $deploymentSelection.ok
+            deployment_status        = Test-StrictTrue $deploymentProof.ok
+            environment_protection   = Test-StrictTrue $environmentProtection.ok
+            unsigned_metadata        = Test-StrictTrue $requestVerification.unsigned_artifact_metadata_verified
+            unsigned_artifact        = Test-StrictTrue $unsignedVerification.unsigned_artifact_verified
+            plan                     = Test-StrictTrue $unsignedVerification.plan_verified
+            build_report             = Test-StrictTrue $unsignedVerification.build_report_verified
+            checksums                = Test-StrictTrue $unsignedVerification.checksums_verified
+            source_tree              = Test-StrictTrue $unsignedVerification.source_tree_verified
+            signature_import         = ($null -ne $signingReport -and (Test-StrictTrue $signingReport.signed) -and [string]$signingReport.key_interface -ceq 'detached-signature-import')
+            checksums_sha_binding    = ($null -ne $signingReport -and [string]$signingReport.checksums_sha256 -ceq [string]$requestVerification.checksums_sha256)
+            static_qa                = $qa.static.passed
+            packaged_qa              = $qa.packaged.passed
+          }
+          $allChecks = @($checks.Values | Where-Object { -not ($_ -is [bool] -and $_ -eq $true) }).Count -eq 0
+          $status = if ($allChecks) { 'verified' } else { 'partial' }
+
+          $provenance = [ordered]@{
+            schema          = 1
+            kind            = 'clipper-sign-response'
+            status          = $status
+            repository      = $script:ExpectedRepository
+            tooling         = [ordered]@{
+              gh_version        = if ($null -ne $ghPreflight) { [string]$ghPreflight.gh_version } else { '' }
+              gh_version_text   = if ($null -ne $ghPreflight) { [string]$ghPreflight.gh_version_text } else { '' }
+              features          = if ($null -ne $ghPreflight) { $ghPreflight.features } else { $null }
+              preflight_sha256  = Get-OptionalSha (Join-Path $response 'gh-preflight.json')
+            }
+            original_build  = [ordered]@{
+              run_id        = [string]$requestVerification.build_run_id
+              run_attempt   = 1
+              workflow_id   = [string]$requestVerification.build_workflow_id
+              workflow_path = [string]$requestVerification.build_workflow_path
+              head_sha      = [string]$requestVerification.build_head_sha
+              sign_request_job_id = [string]$requestVerification.sign_request_job_id
+              event         = 'workflow_dispatch'
+              branch        = 'main'
+              conclusion    = 'success'
+            }
+            request         = [ordered]@{
+              artifact_name             = [string]$requestVerification.request_artifact_name
+              artifact_id               = [string]$requestVerification.request_artifact_id
+              artifact_digest           = [string]$requestVerification.request_artifact_digest
+              request_id                = [string]$requestVerification.request_sha256
+              archive_digest_verified   = $checks.request_archive_digest
+              attestation_bundle        = [string]$requestVerification.request_bundle_name
+              attestation_bundle_sha256 = [string]$requestVerification.request_bundle_sha256
+              attestation_verified      = $checks.attestation_signature
+              attestation_evidence_sha256 = Get-OptionalSha $attestationPath
+            }
+            attestation     = [ordered]@{
+              signature_verified        = $checks.attestation_signature
+              environment_verified      = $checks.attestation_environment
+              deployment_environment    = if ($null -ne $attestationVerification) { [string]$attestationVerification.deployment_environment } else { '' }
+              certificate_sha256        = if ($null -ne $attestationVerification) { [string]$attestationVerification.certificate_sha256 } else { '' }
+              runner_environment        = if ($null -ne $attestationVerification) { [string]$attestationVerification.runner_environment } else { '' }
+              source_repository_digest  = if ($null -ne $attestationVerification) { [string]$attestationVerification.source_repository_digest } else { '' }
+              build_signer_digest       = if ($null -ne $attestationVerification) { [string]$attestationVerification.build_signer_digest } else { '' }
+              source_repository_ref     = if ($null -ne $attestationVerification) { [string]$attestationVerification.source_repository_ref } else { '' }
+              evidence_sha256           = Get-OptionalSha (Join-Path $response 'attestation-verification.json')
+            }
+            environment_protection = [ordered]@{
+              verified              = $checks.environment_protection
+              environment           = if ($null -ne $environmentProtection) { [string]$environmentProtection.environment } else { '' }
+              required_reviewers    = if ($null -ne $environmentProtection) { [int]$environmentProtection.required_reviewers } else { 0 }
+              prevent_self_review   = if ($null -ne $environmentProtection) { $environmentProtection.prevent_self_review } else { $false }
+              can_admins_bypass     = if ($null -ne $environmentProtection) { $environmentProtection.can_admins_bypass } else { $true }
+              branch_policy_name    = if ($null -ne $environmentProtection) { [string]$environmentProtection.branch_policy_name } else { '' }
+              branch_policy_type    = if ($null -ne $environmentProtection) { [string]$environmentProtection.branch_policy_type } else { '' }
+              evidence_sha256       = Get-OptionalSha (Join-Path $response 'environment-protection.json')
+            }
+            deployment      = [ordered]@{
+              verified           = ($checks.deployment_record -and $checks.deployment_status)
+              environment        = if ($null -ne $deploymentProof) { [string]$deploymentProof.environment } else { '' }
+              ref                = if ($null -ne $deploymentProof) { [string]$deploymentProof.deployment_ref } else { '' }
+              source_commit      = if ($null -ne $deploymentProof) { [string]$deploymentProof.source_commit } else { '' }
+              run_id             = if ($null -ne $deploymentProof) { [string]$deploymentProof.run_id } else { '' }
+              job_id             = if ($null -ne $deploymentProof) { [string]$deploymentProof.job_id } else { '' }
+              deployment_id      = if ($null -ne $deploymentProof) { [string]$deploymentProof.deployment_id } else { '' }
+              status_state       = if ($null -ne $deploymentProof) { [string]$deploymentProof.status_state } else { '' }
+              status_url         = if ($null -ne $deploymentProof) { [string]$deploymentProof.status_url } else { '' }
+              selection_sha256   = Get-OptionalSha (Join-Path $response 'deployment-selection.json')
+              proof_sha256       = Get-OptionalSha (Join-Path $response 'deployment-proof.json')
+            }
+            response        = [ordered]@{
+              run_id        = Get-EnvValue 'GITHUB_RUN_ID'
+              run_attempt   = Get-EnvValue 'GITHUB_RUN_ATTEMPT'
+              workflow_ref  = Get-EnvValue 'GITHUB_WORKFLOW_REF'
+              dispatch_sha  = Get-EnvValue 'GITHUB_SHA'
+              job           = 'response'
+            }
+            unsigned        = [ordered]@{
+              artifact_name   = [string]$requestVerification.unsigned_artifact_name
+              artifact_id     = [string]$requestVerification.unsigned_artifact_id
+              artifact_digest = [string]$requestVerification.unsigned_artifact_digest
+            }
+            release         = [ordered]@{
+              source_commit       = [string]$requestVerification.source_commit
+              version             = [string]$requestVerification.version
+              mode                = [string]$requestVerification.mode
+              base_version        = if ($null -ne $unsignedVerification) { [string]$unsignedVerification.base_version } else { '' }
+              release_tag         = [string]$requestVerification.release_tag
+              public_key          = [string]$requestVerification.public_key
+              plan_sha256         = [string]$requestVerification.plan_sha256
+              build_report_sha256 = [string]$requestVerification.build_report_sha256
+              checksums_name      = [string]$requestVerification.checksums_name
+              checksums_size      = [int64]$requestVerification.checksums_size
+              checksums_sha256    = [string]$requestVerification.checksums_sha256
+              signature_file      = if ($null -ne $signingReport) { [string]$signingReport.signature_file } else { '' }
+              signature_sha256    = if ($null -ne $signingReport) { [string]$signingReport.signature_sha256 } else { '' }
+            }
+            signed_outputs  = $signedOutputs
+            qa              = $qa
+            checks          = $checks
+            runtime_proof   = 'pending'
+            created_at_utc  = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+          }
+          Write-JsonFile (Join-Path $response 'response-provenance.json') $provenance
+          Write-Host "Wrote response provenance for original build run $($provenance.original_build.run_id)."
+          exit 0
+
+      - name: Upload response provenance record
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-sign-response-${{ github.event.inputs.build_run_id }}-1
+          path: ${{ runner.temp }}/response
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summarize response
+        if: always()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $provenancePath = Join-Path $env:RUNNER_TEMP 'response\response-provenance.json'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "## Offline signing response"
+          if (Test-Path -LiteralPath $provenancePath -PathType Leaf) {
+            $provenance = Get-Content -LiteralPath $provenancePath -Raw | ConvertFrom-Json
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Status: $($provenance.status)"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Original build run: $($provenance.original_build.run_id)"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Version/mode: $($provenance.release.version) ($($provenance.release.mode))"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Signature SHA-256: $($provenance.release.signature_sha256)"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Static QA passed: $($provenance.qa.static.passed)"
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- Packaged QA passed: $($provenance.qa.packaged.passed)"
+          }
+          else {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "- No response provenance record was written."
+          }
+          exit 0
+
+
+

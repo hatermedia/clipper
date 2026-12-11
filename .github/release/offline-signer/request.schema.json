@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hatermedia/clipper/.github/release/offline-signer/request.schema.json",
+  "title": "Clipper offline signing request",
+  "description": "Flat schema=1 request.json carried inside the clipper-sign-request-<run_id>-<run_attempt> artifact. The verifier validates this exact key set; extra or missing keys are refused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "kind",
+    "repository",
+    "source_commit",
+    "workflow_path",
+    "run_id",
+    "run_attempt",
+    "version",
+    "mode",
+    "release_tag",
+    "public_key",
+    "plan_sha256",
+    "build_report_sha256",
+    "unsigned_artifact_id",
+    "unsigned_artifact_digest",
+    "checksums_name",
+    "checksums_size",
+    "checksums_sha256"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "kind": { "const": "clipper-sign-request" },
+    "repository": { "const": "hatermedia/clipper" },
+    "source_commit": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Exact main commit the unsigned artifacts were built from."
+    },
+    "workflow_path": {
+      "const": ".github/workflows/release-future.yml",
+      "description": "The one reviewed producer workflow. The approval record pins its exact file SHA-256 at source_commit."
+    },
+    "run_id": { "type": "integer", "minimum": 1 },
+    "run_attempt": { "const": 1, "description": "Reruns are refused; only the first attempt of the run is valid." },
+    "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$" },
+    "mode": { "enum": ["full-only", "compact"] },
+    "release_tag": { "type": "string", "pattern": "^v\\d+\\.\\d+\\.\\d+$" },
+    "public_key": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "plan_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "build_report_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "unsigned_artifact_id": { "type": "integer", "minimum": 1 },
+    "unsigned_artifact_digest": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Bare sha256 of the immutable unsigned build artifact, not the GitHub 'sha256:' prefix form."
+    },
+    "checksums_name": {
+      "type": "string",
+      "pattern": "^SHA256SUMS-\\d+\\.\\d+\\.\\d+\\.txt$",
+      "description": "Must equal SHA256SUMS-<version>.txt and name the second file in the request artifact zip."
+    },
+    "checksums_size": { "type": "integer", "minimum": 1, "maximum": 65536 },
+    "checksums_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

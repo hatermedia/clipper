@@ -1,9 +1,10 @@
-"""Static contracts for the future manual release automation.
+"""Static contracts for the no-key future manual release automation.
 
 These tests inspect the workflow/script source. They never build, sign, install,
 publish, contact GitHub, or read a real key. Both the full-only and compact
-packaged QA harnesses are committed; publication fails closed unless the report
-proves every required check and exact signed evidence.
+packaged QA harnesses are committed; publication fails closed unless the exact
+signing response provenance, API identity, digests and every required check are
+proven.
 """
 
 from __future__ import annotations
@@ -42,6 +43,36 @@ def _step_run(workflow: str, step_name: str) -> str:
             break
         body.append(line[10:] if line.startswith(" " * 10) else "")
     return "\n".join(body)
+
+
+def _ordered_map_keys(script: str, marker: str, start: int = 0) -> list[str]:
+    """Extract the keys of one PowerShell `[ordered]@{ ... }` literal.
+
+    Reads the actual source so a writer/reader shape drift is detected without
+    duplicating the expected key list in the test.
+    """
+    body_start = script.index(marker, start) + len(marker)
+    keys: list[str] = []
+    for line in script[body_start:].splitlines():
+        if line.strip() == "}":
+            return keys
+        match = re.match(r"\s+([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if match:
+            keys.append(match.group(1))
+    raise AssertionError(f"unterminated PowerShell map after {marker!r}")
+
+
+def _quoted_list(script: str, marker: str, start: int = 0) -> list[str]:
+    """Extract the quoted entries of one PowerShell `@( ... )` literal."""
+    body_start = script.index(marker, start) + len(marker)
+    body: list[str] = []
+    for line in script[body_start:].splitlines():
+        if line.strip().startswith(")"):
+            break
+        body.append(line)
+    if not body:
+        raise AssertionError(f"no entries after {marker!r}")
+    return re.findall(r"'([^']+)'", "\n".join(body))
 
 
 def test_future_build_is_manual_only_and_read_only() -> None:
@@ -171,11 +202,10 @@ def test_trusted_source_gate_precedes_every_privileged_job() -> None:
     assert '"$REQUESTED_COMMIT" != "$DISPATCH_SHA"' in trusted
     assert "must equal the dispatch commit" in trusted
 
-    assert "needs: trusted-source" in _job_block(workflow, "signing-gate")
-    assert "needs: [trusted-source, signing-gate]" in _job_block(workflow, "plan")
-    assert "needs: [plan, signing-gate]" in _job_block(workflow, "build")
-    assert "needs: [plan, build]" in _job_block(workflow, "sign")
-    assert "needs: [plan, build, sign]" in _job_block(workflow, "signed-qa")
+    assert "needs: trusted-source" in _job_block(workflow, "sign-request-gate")
+    assert "needs: [trusted-source, sign-request-gate]" in _job_block(workflow, "plan")
+    assert "needs: [plan, sign-request-gate]" in _job_block(workflow, "build")
+    assert "needs: [plan, build]" in _job_block(workflow, "sign-request")
 
     # Every trusted checkout uses the immutable dispatch SHA, never an input or
     # artifact-provided ref, and no checkout may persist credentials.
@@ -183,16 +213,16 @@ def test_trusted_source_gate_precedes_every_privileged_job() -> None:
         r"- name: [^\n]*\n\s+uses: [^\n]+\n\s+with:\n\s+ref: ([^\n]+)\n",
         workflow,
     )
-    assert len(checkouts) == 4, checkouts
+    assert len(checkouts) == 3, checkouts
     for ref in checkouts:
         assert ref.strip() == "${{ github.sha }}", ref
     assert "persist-credentials: false" in workflow
     assert "needs.plan.outputs.source_commit }}" in workflow  # env data only, not a checkout ref
 
     # A release commit cannot substitute the scripts that run with the signing
-    # key: the plan, build, signer and QA each bind the trusted dispatch SHA.
-    for step in ("Resolve and validate release plan", "Assert hosted builder, exact plan and clean source",
-                 "Assert signing context and exact plan", "Assert unprivileged QA context and exact plan"):
+    # request: the plan and build each bind the trusted dispatch SHA, and the
+    # request script re-binds it itself (asserted in the request contract test).
+    for step in ("Resolve and validate release plan", "Assert hosted builder, exact plan and clean source"):
         body = _step_run(workflow, step)
         assert "GITHUB_SHA" in body, step
 
@@ -213,29 +243,45 @@ def test_trusted_source_gate_precedes_every_privileged_job() -> None:
     assert "deployment-branch restriction" in docs
     assert "attestations" in docs
     assert "source_commit == github.sha" in docs
+    assert "approved outbound local signer" in docs
+    assert "no broker permissions" in docs
+    assert "no secret fallback" in docs
+    assert "unprovisioned" in docs
 
 
-def test_signing_is_a_separate_gated_job_and_fails_closed() -> None:
+def test_signing_request_is_separate_gated_no_key_job_and_fails_closed() -> None:
     workflow = _read(FUTURE)
-    gate = _job_block(workflow, "signing-gate")
-    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" in gate
+    gate = _job_block(workflow, "sign-request-gate")
+    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in gate
+    assert "clipper-release-sign-request" in gate
+    assert "RUN_ATTEMPT" in gate
     assert "exit 1" in gate
     assert "configure a protected environment" in gate.lower()
-    assert "needs: [plan, signing-gate]" in _job_block(workflow, "build")
+    assert "needs: [plan, sign-request-gate]" in _job_block(workflow, "build")
 
-    sign = _job_block(workflow, "sign")
-    assert "needs: [plan, build]" in sign
-    assert "environment:" in sign
-    assert "clipper-release-signing" in sign
-    assert "vars.CLIPPER_SIGNING_ENVIRONMENT_READY == 'true'" in sign
-    assert "CLIPPER_SIGNING_KEY: ${{ secrets.CLIPPER_SIGNING_KEY }}" in sign
-    assert "contents: write" not in sign
+    request = _job_block(workflow, "sign-request")
+    assert "needs: [plan, build]" in request
+    assert "environment:" in request
+    assert "clipper-release-sign-request" in request
+    assert "vars.CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY == 'true'" in request
+    assert "github.run_attempt == 1" in request
+    assert "secrets." not in request
+    assert "CLIPPER_SIGNING_KEY" not in request
+    assert "sign-checksums.ps1" not in request
+    assert "contents: write" not in request
 
-    for other in ("build", "signed-qa"):
+    # The old env-secret signing and trailing signed-QA jobs are gone from this
+    # request-only workflow. The legacy env-secret sign-checksums.ps1 remains for
+    # historical paths, but nothing here invokes it. The approved outbound local
+    # signer is separate, runs off GitHub, and is not a hosted or CLI signer.
+    assert "\n  sign:\n" not in workflow
+    assert "\n  signed-qa:\n" not in workflow
+
+    for other in ("build", "sign-request"):
         block = _job_block(workflow, other)
         assert "secrets." not in block, other
         assert "CLIPPER_SIGNING_KEY" not in block, other
-    assert "environment:" not in _job_block(workflow, "signed-qa")
+    assert "environment:" not in _job_block(workflow, "build")
 
     script = _read(RELEASE_DIR / "sign-checksums.ps1")
     assert "CLIPPER_SIGNING_KEY" in script
@@ -262,17 +308,17 @@ def test_pure_contract_shape_tests_run_unprivileged_not_in_signer() -> None:
     # Pure shape checks: no installer, app, product import, dependency install or key.
     for forbidden in ("build_installer", "build_desktop", "ClipperSetup", "pip install", "SigningKey"):
         assert forbidden not in step, forbidden
-    # Unprivileged preflight: read-only, no secrets, before plan/build/sign work.
+    # Unprivileged preflight: read-only, no secrets, before plan/build/request work.
     assert "contents: read" in plan
     assert "secrets." not in plan
     assert plan.index("Run pure compact QA contract shape tests") < plan.index(
         "Resolve and validate release plan"
     )
-    # The signer job must never run harness shape tests next to the signing key.
-    sign = _job_block(workflow, "sign")
-    assert "Test-CompactContract.ps1" not in sign
-    assert "test_contract_shapes.py" not in sign
-    assert "qa_tools" not in sign
+    # The protected request job must never run harness shape tests.
+    request = _job_block(workflow, "sign-request")
+    assert "Test-CompactContract.ps1" not in request
+    assert "test_contract_shapes.py" not in request
+    assert "qa_tools" not in request
     # The Python contract suite stays stdlib-only and synthetic.
     shapes = _read(RELEASE_DIR / "qa-packaged" / "qa_tools" / "test_contract_shapes.py")
     assert "tempfile" in shapes
@@ -332,57 +378,19 @@ def test_compact_harness_reproduces_pwsh_module_path_before_product_processes() 
     assert "no product file, wrapper" in contract.lower()
 
 
-def test_signed_qa_is_unprivileged_and_runs_real_packaged_qa() -> None:
+def test_packaged_qa_machinery_is_preserved_for_response_wave() -> None:
     workflow = _read(FUTURE)
-    qa = _job_block(workflow, "signed-qa")
-    assert "contents: read" in qa
-    assert "contents: write" not in qa
-    assert "secrets." not in qa
+    # The signed-QA job is intentionally absent from this request-only workflow.
+    # Its exact source at commit 79340c6 is preserved for the dedicated response
+    # workflow; the harness scripts themselves remain committed and unmodified.
+    assert "\n  signed-qa:\n" not in workflow
+    assert "qa-packaged" not in _job_block(workflow, "sign-request")
 
-    verify = _step_run(workflow, "Verify signed release artifacts")
     verifier = _read(RELEASE_DIR / "verify-signed-release.ps1")
     assert "verify_release.py" in verifier
     assert "publish-check" in verifier
     assert "verify-staged" in verifier
     assert "Test-InterlockMarker" in verifier
-    assert "verify-signed-release.ps1" in verify
-    assert "Signed-artifact QA failed" in verify
-
-    static_upload = qa.index("- name: Upload signed static QA report")
-    base_download = qa.index("- name: Download exact public compact base assets for packaged QA")
-    packaged = qa.index("- name: Run packaged QA harness")
-    packaged_upload = qa.index("- name: Upload packaged QA report")
-    summary = qa.index("- name: Summarize signed QA")
-    assert static_upload < base_download < packaged < packaged_upload < summary
-
-    download = _step_run(workflow, "Download exact public compact base assets for packaged QA")
-    assert "if: needs.plan.outputs.mode == 'compact'" in qa
-    assert "GH_TOKEN: ${{ github.token }}" in qa
-    assert "gh release download" in download
-    assert "Remove-Item Env:\\GH_TOKEN" in download
-    for pattern in ("ClipperSetup-", "ClipperManifest-", "SHA256SUMS-", ".sig", "windows-x64-native.zip"):
-        assert pattern in download, pattern
-    assert "& $harness" not in download
-    assert "Expand-Archive" not in download
-
-    hook = _step_run(workflow, "Run packaged QA harness")
-    assert "qa-packaged\\run.ps1" in hook
-    assert "No packaged QA harness is committed" in hook
-    assert "-BaseAssetsRoot $baseRoot" in hook
-    assert "-StaticQaReport" in hook
-    assert "qa-packaged-report.json" in hook
-    assert "Packaged QA did not pass" in hook
-    for check in ("launcher_parity", "portable_parity", "sentinels_preserved"):
-        assert check in hook, check
-    assert "compact_runtime" in hook
-    assert "base_authenticated" in hook
-
-    upload_step = workflow[
-        workflow.index("- name: Upload packaged QA report") :
-        workflow.index("- name: Summarize signed QA")
-    ]
-    assert "if: always()" in upload_step
-    assert "if-no-files-found: warn" in upload_step
 
     harness_path = RELEASE_DIR / "qa-packaged" / "run.ps1"
     assert harness_path.is_file(), "The packaged QA harness must be committed."
@@ -445,11 +453,16 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "\npush:" not in workflow
     assert "\ntags:" not in workflow
     assert "schedule:" not in workflow
+    for name in ("response_run_id", "build_run_id", "request_sha256"):
+        assert f"      {name}:" in workflow, name
 
     gate = _job_block(workflow, "publication-gate")
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in gate
     assert "exit 1" in gate
     assert "configure a protected publication environment" in gate.lower()
+    assert "response_run_id must be a positive numeric run id" in gate
+    assert "build_run_id must be a positive numeric run id" in gate
+    assert "request_sha256 must be 64 lowercase hex" in gate
 
     publish = _job_block(workflow, "publish")
     assert "needs: publication-gate" in publish
@@ -458,17 +471,59 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
     assert "vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true'" in publish
     assert "contents: write" in publish
     assert "actions: read" in publish
+    assert "secrets." not in publish
+    assert "CLIPPER_SIGNING_KEY" not in publish
 
-    run_check = _step_run(workflow, "Verify referenced release run succeeded")
-    assert "gh run view" in run_check
-    assert "conclusion" in run_check
-    assert "workflow_dispatch" in run_check
-    assert "release-future" in run_check
-    assert "headBranch" in run_check
+    run_check = _step_run(
+        workflow, "Verify published signing response run and artifact API identity"
+    )
+    for fragment in (
+        "gh api",
+        "actions/runs/$env:INPUT_RESPONSE_RUN_ID",
+        "actions/runs/$env:INPUT_BUILD_RUN_ID",
+        "release-sign-response",
+        "release-sign-response.yml@refs/heads/main",
+        "release-future",
+        "workflow_dispatch",
+        "status",
+        "conclusion",
+        "head_sha",
+        "head_branch",
+        "run_attempt",
+        "actions/runs/$env:INPUT_RESPONSE_RUN_ID/jobs?per_page=100",
+        "actions/runs/$env:INPUT_RESPONSE_RUN_ID/artifacts?per_page=100",
+        "workflow_run.id",
+        "workflow_run.head_sha",
+    ):
+        assert fragment in run_check, fragment
+
+    download = _step_run(
+        workflow, "Download the exact signing response and request artifacts"
+    )
+    assert "gh run download" in download
+    for name in (
+        "RESPONSE_PROVENANCE_ARTIFACT",
+        "RESPONSE_SIGNED_ARTIFACT",
+        "RESPONSE_STATIC_QA_ARTIFACT",
+        "RESPONSE_PACKAGED_QA_ARTIFACT",
+        "RESPONSE_PLAN_ARTIFACT",
+        "BUILD_REQUEST_ARTIFACT",
+    ):
+        assert f"$env:{name}" in download, name
+    for name in (
+        "clipper-sign-response-${{ github.event.inputs.build_run_id }}-1",
+        "clipper-sign-request-${{ github.event.inputs.build_run_id }}-1",
+        "clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-signed",
+        "clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa",
+        "clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa-packaged",
+        "clipper-release-plan",
+    ):
+        assert name in workflow, name
 
     script = _read(RELEASE_DIR / "publish-release.ps1")
     assert "qa-static-report.json" in script
     assert "qa-packaged-report.json" in script
+    assert "response-provenance.json" in script
     assert "payload_parity" in script
     assert "installer_sha256" in script
     assert "portable_sha256" in script
@@ -600,6 +655,359 @@ def test_publication_requires_plan_pinned_compact_base_pins_and_qa_join() -> Non
     assert '$artifactRecords["ClipperManifest-$BaseVersion.json"].sha256 -ceq [string]$plan.base.manifest_sha256' in script
 
 
+def test_publication_requires_verified_response_provenance_and_separate_runs() -> None:
+    workflow = _read(PUBLISH)
+    for name in (
+        "INPUT_RESPONSE_RUN_ID: ${{ github.event.inputs.response_run_id }}",
+        "INPUT_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}",
+        "INPUT_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}",
+    ):
+        assert name in workflow, name
+
+    publish = _job_block(workflow, "publish")
+    verify_at = publish.index(
+        "Verify published signing response run and artifact API identity"
+    )
+    download_at = publish.index("Download the exact signing response and request artifacts")
+    script_at = publish.index("Verify provenance, digests and publish the exact draft")
+    assert verify_at < download_at < script_at
+
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    for fragment in (
+        "response-provenance.json",
+        "clipper-sign-response-$BuildRunId-1",
+        "clipper-sign-request-$BuildRunId-1",
+        "$ResponseRunId -cne $BuildRunId",
+        "Assert-ExactFields $provenance",
+        "response-provenance.json.original_build",
+        "response-provenance.json.request",
+        "response-provenance.json.response",
+        "response-provenance.json.unsigned",
+        "response-provenance.json.release",
+        "response-provenance.json.qa",
+        "response-provenance.json.checks",
+        "response-provenance.json.attestation",
+        "response-provenance.json.environment_protection",
+        "response-provenance.json.deployment",
+        "$provenance.status -ceq 'verified'",
+        "$provenance.original_build.run_id -ceq $BuildRunId",
+        "$provenance.original_build.sign_request_job_id",
+        "$provenance.request.request_id -ceq $RequestSha256",
+        "$provenance.request.archive_digest_verified",
+        "Assert-StrictTrue $provenance.request.attestation_verified",
+        "$provenance.response.run_id -ceq $ResponseRunId",
+        "$provenance.response.dispatch_sha -ceq $SourceCommit",
+        "$provenance.unsigned.artifact_name",
+        "Assert-StrictTrue $record.present",
+        "Assert-StrictTrue $record.passed",
+        "$provenance.signed_outputs.PSObject.Properties",
+        "$provenance.runtime_proof -ceq 'pending'",
+        "$plan.run_id -ceq $BuildRunId",
+    ):
+        assert fragment in script, fragment
+
+    # The publisher never trusts a reconstruction: a `partial` provenance status,
+    # a different original build, or a different response run is refused.
+    assert "$provenance.status -ceq 'verified'" in script
+    assert "'partial'" not in script.split("$provenance.status")[1].split("\n")[0]
+    assert "not_verified" not in script
+
+
+def test_publication_requires_all_response_checks_attestation_and_deployment() -> None:
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    response = _read(WORKFLOWS / "release-sign-response.yml")
+
+    checks = (
+        "original_run",
+        "sign_request_job",
+        "request_artifact",
+        "request_sha256",
+        "request_archive_digest",
+        "attestation_signature",
+        "attestation_environment",
+        "deployment_record",
+        "deployment_status",
+        "environment_protection",
+        "unsigned_metadata",
+        "unsigned_artifact",
+        "plan",
+        "build_report",
+        "checksums",
+        "source_tree",
+        "signature_import",
+        "checksums_sha_binding",
+        "static_qa",
+        "packaged_qa",
+    )
+    # The response writes this exact map; the publisher requires the same keys.
+    for name in checks:
+        assert re.search(rf"(?m)^\s+{name}\s*=", response), name
+        assert f"'{name}'" in script, name
+    assert "foreach ($checkName in $expectedChecks)" in script
+    assert "Assert-StrictTrue $provenance.checks.$checkName" in script
+    assert "a rewritten status cannot hide a failed or missing check" in script
+
+    for fragment in (
+        "$attestationVerification.deployment_environment -ceq 'clipper-release-sign-request'",
+        "attestation-verification.json",
+        "$provenance.attestation.signature_verified",
+        "$provenance.attestation.environment_verified",
+        "$provenance.attestation.certificate_sha256",
+        "$provenance.attestation.runner_environment",
+        "$provenance.attestation.source_repository_digest",
+        "$provenance.attestation.build_signer_digest",
+        "$provenance.attestation.source_repository_ref",
+        "$provenance.attestation.evidence_sha256",
+        "$environmentProtection.required_reviewers -ge 1",
+        "$environmentProtection.prevent_self_review",
+        "$environmentProtection.can_admins_bypass",
+        "$environmentProtection.protected_branches",
+        "$environmentProtection.custom_branch_policies",
+        "$environmentProtection.branch_policy_name -ceq 'main'",
+        "$environmentProtection.branch_policy_type -ceq 'branch'",
+        "environment-protection.json",
+        "$provenance.environment_protection.verified",
+        "$provenance.environment_protection.evidence_sha256",
+        "deployment-selection.json",
+        "deployment-proof.json",
+        "$deploymentSelection.job_id -ceq [string]$provenance.original_build.sign_request_job_id",
+        "$deploymentProof.status_state -ceq 'success'",
+        "$deploymentProof.status_url",
+        "$provenance.deployment.verified",
+        "$provenance.deployment.job_id -ceq [string]$provenance.original_build.sign_request_job_id",
+        "$provenance.deployment.selection_sha256",
+        "$provenance.deployment.proof_sha256",
+        "The environment protection evidence does not match the response provenance",
+        "The deployment selection evidence does not match the response provenance",
+        "The deployment proof evidence does not match the response provenance",
+    ):
+        assert fragment in script, fragment
+
+    # The current response source records these structured fields; publication
+    # must not silently accept a partial/not_verified provenance that omits them.
+    for field in (
+        "attestation",
+        "environment_protection",
+        "deployment",
+        "runtime_proof",
+        "sign_request_job_id",
+        "archive_digest_verified",
+        "attestation_environment",
+        "deployment_record",
+        "deployment_status",
+    ):
+        assert field in response, field
+        assert field in script, field
+
+
+def test_publisher_allowlists_track_actual_writer_shapes() -> None:
+    """The publisher's exact allowlists must equal the shapes actually written.
+
+    Every writer/reader pair is extracted from the live source instead of a
+    hardcoded expected list, so the synthetic suite fails whenever either side
+    drifts (for example, a response check added without a publisher allowlist
+    entry).
+    """
+    response = _read(WORKFLOWS / "release-sign-response.yml")
+    validator = _read(RELEASE_DIR / "read-sign-request.ps1")
+    publisher = _read(RELEASE_DIR / "publish-release.ps1")
+
+    response_checks = _ordered_map_keys(response, "$checks = [ordered]@{")
+    publisher_checks = _quoted_list(publisher, "$expectedChecks = @(")
+    assert sorted(publisher_checks) == sorted(response_checks)
+    assert "tooling_preflight" in response_checks
+
+    attestation_writer = _ordered_map_keys(
+        validator,
+        "$verification = [ordered]@{",
+        start=validator.index("if ($Stage -ceq 'attestation')"),
+    )
+    attestation_reader = _quoted_list(
+        publisher, "Assert-ExactFields $attestationVerification @("
+    )
+    assert sorted(attestation_reader) == sorted(attestation_writer)
+    for key in (
+        "deployment_environment_oid",
+        "deployment_environment_source",
+        "source_repository_uri",
+        "subject_alternative_name",
+    ):
+        assert key in attestation_writer
+
+
+def test_publication_binds_request_checksum_plan_build_signature_and_manifest_digests() -> None:
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    for fragment in (
+        "request.json raw bytes do not match request_sha256",
+        "The request checksum member does not match checksums_sha256",
+        "The request checksum member size does not match",
+        "The request attestation bundle does not match the response provenance",
+        "The signed checksum bytes do not match the exact request checksum bytes",
+        "The signed checksum size does not match the exact request checksum size",
+        "The signed plan does not match the response provenance plan digest",
+        "The signed build report does not match the response provenance build digest",
+        "The signed plan does not match the request plan digest",
+        "The signed build report does not match the request build digest",
+        "The signed release plan does not match the immutable release-plan artifact",
+        "$signingReport.checksums_sha256 -ceq $checksumsSha",
+        "$signaturePath",
+        "$provenance.release.signature_sha256",
+        "The signature file does not match the signing report",
+        "The attestation evidence does not match the response provenance",
+        "Signed static QA is not bound to this signature",
+        "The response provenance signed outputs do not name exactly the signed artifact set",
+        "Response provenance digest for '$name' does not match the signed output",
+        "Response provenance size for '$name' does not match the signed output",
+        "Packaged QA target manifest digest does not match the signed artifact",
+        "The signed base manifest does not match the signed plan base pin",
+        "The static QA report does not match the response provenance",
+        "The packaged QA report does not match the response provenance",
+        "Assert-ExactFields $signingReport",
+        "$signingReport.key_interface -ceq 'detached-signature-import'",
+        "$signingReport.key_source -ceq 'external-detached'",
+        "Assert-StrictTrue $signingReport.signed",
+        "request_artifact_digest",
+        "response_run_id",
+        "request_sha256",
+    ):
+        assert fragment in script, fragment
+
+    # Request/checksum/plan/build/signing/manifest digests are required, never
+    # optional-if-present evidence.
+    assert "$claimedEnvelope" not in script
+    assert "Assert-ExactFields $claimed.Value @('sha256', 'bytes')" in script
+
+
+def test_publication_proves_read_only_response_permissions_from_trusted_source() -> None:
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    for fragment in (
+        "release-sign-response.yml",
+        "The release-sign-response workflow at the trusted source is not exactly read-only.",
+        "contents: read",
+        "actions: read",
+        "attestations: read",
+        "contents: write",
+        "CLIPPER_SIGNING_KEY",
+        "secrets.",
+        "read-sign-request.ps1",
+        "import-checksum-signature.ps1",
+        "new-sign-request.ps1",
+    ):
+        assert fragment in script, fragment
+
+    response = _read(WORKFLOWS / "release-sign-response.yml")
+    assert "permissions:\n  contents: read\n  actions: read\n  attestations: read" in response
+    assert "contents: write" not in response
+
+    # Publication only needs write permission for the release endpoint. No
+    # workflow, script or environment in this chain reads a signing key.
+    workflow = _read(PUBLISH)
+    publish = _job_block(workflow, "publish")
+    assert "contents: write" in publish
+    assert "CLIPPER_SIGNING_KEY" not in publish
+    assert "secrets." not in publish
+
+
+def test_publication_refuses_existing_release_and_tampered_assets() -> None:
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    for fragment in (
+        "Release $ReleaseTag already exists (HTTP $releaseStatus); refusing to overwrite it.",
+        "Remote tag $ReleaseTag resolves to $tagSha, not $SourceCommit. Refusing to publish.",
+        "Assert-RemoteTagCommit",
+        "Assert-True ($releaseStatus -eq 404)",
+        "Draft asset digest mismatch",
+        "The draft asset set does not match the signed asset set.",
+        "The signed release directory is not exactly the expected signed artifact set",
+        "A private-key-like file is inside the signed bundle",
+    ):
+        assert fragment in script, fragment
+    for forbidden in ("--clobber", "git tag", "release delete"):
+        assert forbidden not in script, forbidden
+
+
+def test_publication_contract_matches_actual_response_outputs() -> None:
+    response = _read(WORKFLOWS / "release-sign-response.yml")
+    publish = _read(PUBLISH)
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+
+    # Artifact names come from the response workflow, not a parallel guess.
+    for name in (
+        "clipper-sign-response-${{ github.event.inputs.build_run_id }}-1",
+        "clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-signed",
+        "clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-qa",
+        "clipper-${{ steps.read-request.outputs.version }}-${{ steps.read-request.outputs.mode }}-qa-packaged",
+        "clipper-release-plan",
+    ):
+        assert name in response, name
+    assert "clipper-sign-response-${{ github.event.inputs.build_run_id }}-1" in publish
+    for suffix in ("signed", "qa", "qa-packaged"):
+        assert (
+            "RESPONSE_"
+            + ("SIGNED" if suffix == "signed" else "STATIC_QA" if suffix == "qa" else "PACKAGED_QA")
+            + "_ARTIFACT: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-"
+            + suffix
+        ) in publish, suffix
+
+    # Every field the publisher requires is written by the response provenance
+    # record; the publisher adds no parallel schema.
+    for field in (
+        "original_build",
+        "request_id",
+        "attestation_bundle",
+        "attestation_bundle_sha256",
+        "attestation_verified",
+        "attestation_evidence_sha256",
+        "unsigned",
+        "signed_outputs",
+        "plan_sha256",
+        "build_report_sha256",
+        "checksums_name",
+        "checksums_size",
+        "checksums_sha256",
+        "signature_file",
+        "signature_sha256",
+        "attestation",
+        "environment_protection",
+        "deployment",
+        "checks",
+        "runtime_proof",
+        "sign_request_job_id",
+        "archive_digest_verified",
+        "static",
+        "packaged",
+    ):
+        assert field in response, field
+        assert field in script, field
+
+    # The publisher accepts only the response's strict `verified` status.
+    assert "'verified'" in response
+    assert "$provenance.status -ceq 'verified'" in script
+
+
+def test_no_key_docs_describe_unprovisioned_response_approval() -> None:
+    docs = _read(ROOT / "docs" / "RELEASE_AUTOMATION.md")
+    lowered = docs.lower()
+    for fragment in (
+        "no signing key",
+        "approved outbound local signer",
+        "separate response approval",
+        "no broker permissions",
+        "actual setup remains unprovisioned",
+        "no user key steps",
+        "no secret fallback",
+        "no github cli command",
+        "cloud service signs",
+        "attestation certificate",
+        "deployment",
+        "checks",
+    ):
+        assert fragment in lowered, fragment
+    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" not in docs
+    assert "CLIPPER_SIGNING_KEY" not in docs
+    assert "CLIPPER_REQUEST_ENVIRONMENT_READY" not in docs
+    assert "release-sign-response.yml" in docs
+
+
 def test_existing_release_and_manual_paths_are_preserved() -> None:
     existing = _read(EXISTING)
     assert "tags: ['v*']" in existing
@@ -613,10 +1021,12 @@ def test_existing_release_and_manual_paths_are_preserved() -> None:
     assert "not release-ready" in docs
     assert "release.yml" in docs
     assert "E2E_0.9.10.md" in docs
-    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" in docs
+    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in docs
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in docs
+    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" not in docs
     assert "auto-creat" in docs
     assert "Packaged QA harness" in docs
+    assert "release-sign-response.yml" in docs
 
 
 def test_workflow_inputs_are_env_only_inside_scripts() -> None:
@@ -633,7 +1043,7 @@ def test_workflow_inputs_are_env_only_inside_scripts() -> None:
 
 def test_unprovisioned_environment_cannot_be_used_without_admin_gate() -> None:
     future = _read(FUTURE)
-    assert "CLIPPER_SIGNING_ENVIRONMENT_READY" in _job_block(future, "sign")
+    assert "CLIPPER_SIGN_REQUEST_ENVIRONMENT_READY" in _job_block(future, "sign-request")
     publish = _read(PUBLISH)
     assert "CLIPPER_PUBLICATION_ENVIRONMENT_READY" in _job_block(publish, "publish")
     # The workflow must not claim that an environment name is itself protection.

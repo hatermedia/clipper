@@ -1,19 +1,40 @@
 name: release-publish
 
-# Separate, manual publication gate for the future release pipeline.
+# Separate, manual publication gate for the no-key future release pipeline.
 #
-# It can only publish a signed artifact that already passed BOTH:
-#   * the signed-static QA job in release-future.yml; and
-#   * the packaged install/smoke/uninstall QA hook.
-#
-# It is never triggered by a push, tag, schedule, or the build workflow. It
-# requires:
-#   * refs/heads/main and an exact source commit/version/tag;
-#   * the referenced release-future run to be completed/success;
+# It can only publish the exact signed bundle produced by a completed,
+# successful release-sign-response run that joined an approved offline signature
+# onto the original release-future build. Before any remote write it requires:
+#   * a manual dispatch from refs/heads/main on a GitHub-hosted runner;
+#   * the separate operator inputs response_run_id and build_run_id, the exact
+#     request.json raw-byte SHA-256, and the same source commit/version/mode/tag
+#     and compact base pins that the request and response carried;
+#   * the published response run to be the first, completed, successful
+#     release-sign-response dispatch from main at exactly this trusted commit;
+#   * the response provenance artifact clipper-sign-response-<build_run_id>-1
+#     with a `verified` response-provenance.json that names the same original
+#     build run, request ID, response run/head, signed outputs and strict QA
+#     flags, and whose exact `checks` map is all strict boolean true (including
+#     the request archive digest, attestation certificate environment, approval
+#     deployment record/status and protected environment rules);
+#   * the actual request artifact clipper-sign-request-<build_run_id>-1 with the
+#     exact request bytes, checksums, attestation bundle and plan/build digests;
+#   * the structured attestation, environment-protection, deployment-selection
+#     and deployment-proof evidence re-read and re-bound to the provenance;
+#   * the signed bundle, signed static QA, packaged QA, immutable plan and
+#     response provenance artifacts to belong to the response run at the same
+#     head SHA, with exact names, IDs, digests and sizes;
+#   * a read-only release-sign-response workflow at the trusted source commit;
 #   * the admin-controlled repository variable
 #     CLIPPER_PUBLICATION_ENVIRONMENT_READY == 'true';
 #   * the clipper-release-publication environment (provision it with required
 #     reviewers before setting the variable).
+#
+# Publication re-verifies every request/checksum/plan/build/signing/manifest
+# digest, the exact signed report and every strict QA flag before it creates a
+# draft. It uploads a draft, re-downloads and hashes every asset, and only then
+# clears the draft flag. It never creates a tag, never accepts an existing
+# release, never clobbers an asset and never deletes anything.
 #
 # An environment name is not a protection boundary: GitHub may create a
 # referenced environment without rules. The repository variable is an explicit
@@ -22,8 +43,16 @@ name: release-publish
 on:
   workflow_dispatch:
     inputs:
-      run_id:
-        description: 'Successful release-future workflow run id that produced the signed artifact'
+      response_run_id:
+        description: 'Successful release-sign-response run id that joined the offline signature'
+        required: true
+        type: string
+      build_run_id:
+        description: 'Original release-future run id named by the request and provenance'
+        required: true
+        type: string
+      request_sha256:
+        description: 'Lowercase SHA-256 of the exact request.json raw bytes'
         required: true
         type: string
       source_commit:
@@ -81,7 +110,9 @@ concurrency:
 env:
   EXPECTED_REPOSITORY: hatermedia/clipper
   EXPECTED_PUBLIC_KEY: 6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b
-  INPUT_RUN_ID: ${{ github.event.inputs.run_id }}
+  INPUT_RESPONSE_RUN_ID: ${{ github.event.inputs.response_run_id }}
+  INPUT_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
+  INPUT_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}
   INPUT_SOURCE_COMMIT: ${{ github.event.inputs.source_commit }}
   INPUT_VERSION: ${{ github.event.inputs.version }}
   INPUT_MODE: ${{ github.event.inputs.mode }}
@@ -103,12 +134,17 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Require main and an explicitly provisioned publication environment
+      - name: Require main, exact inputs and an explicitly provisioned publication environment
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
           EVENT_REF: ${{ github.ref }}
           REPOSITORY: ${{ github.repository }}
           PUBLICATION_ENVIRONMENT_READY: ${{ vars.CLIPPER_PUBLICATION_ENVIRONMENT_READY }}
+          REQUESTED_RESPONSE_RUN_ID: ${{ github.event.inputs.response_run_id }}
+          REQUESTED_BUILD_RUN_ID: ${{ github.event.inputs.build_run_id }}
+          REQUESTED_REQUEST_SHA256: ${{ github.event.inputs.request_sha256 }}
+          REQUESTED_SOURCE_COMMIT: ${{ github.event.inputs.source_commit }}
         run: |
           if [ "$REPOSITORY" != "hatermedia/clipper" ]; then
             echo "::error::Unexpected repository '$REPOSITORY'."
@@ -118,8 +154,28 @@ jobs:
             echo "::error::release-publish must run on a GitHub-hosted runner, not '$RUNNER_ENVIRONMENT'."
             exit 1
           fi
+          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
+            echo "::error::release-publish is manual-dispatch only, not '$EVENT_NAME'."
+            exit 1
+          fi
           if [ "$EVENT_REF" != "refs/heads/main" ]; then
             echo "::error::release-publish must run from refs/heads/main, not '$EVENT_REF'."
+            exit 1
+          fi
+          if ! printf '%s' "$REQUESTED_SOURCE_COMMIT" | grep -Eq '^[0-9a-f]{40}$'; then
+            echo "::error::source_commit must be a full 40-character lowercase commit SHA."
+            exit 1
+          fi
+          if ! printf '%s' "$REQUESTED_RESPONSE_RUN_ID" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error::response_run_id must be a positive numeric run id."
+            exit 1
+          fi
+          if ! printf '%s' "$REQUESTED_BUILD_RUN_ID" | grep -Eq '^[1-9][0-9]*$'; then
+            echo "::error::build_run_id must be a positive numeric run id."
+            exit 1
+          fi
+          if ! printf '%s' "$REQUESTED_REQUEST_SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "::error::request_sha256 must be 64 lowercase hex characters."
             exit 1
           fi
           if [ "$PUBLICATION_ENVIRONMENT_READY" != "true" ]; then
@@ -140,26 +196,25 @@ jobs:
     steps:
       # Resolved from the existing v4 tags (no major upgrade):
       # checkout v4.4.0 11d5960a326750d5838078e36cf38b85af677262
-      # download-artifact v4.3.0 d3f86a106a0bac45b974a628896c90dbdf5c8093
-      # upload-artifact v4.6.2 ea165f8d65b6e75b540449e92b4886f43607fa02
       # This gate runs before any source checkout or source script. It binds
       # only the requested commit; environment protection remains external.
       - name: Enforce main dispatch and exact trusted source commit
         shell: pwsh
-        env:
-          DISPATCH_EVENT: ${{ github.event_name }}
-          DISPATCH_REF: ${{ github.ref }}
-          DISPATCH_REPOSITORY: ${{ github.repository }}
-          DISPATCH_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:DISPATCH_EVENT -cne 'workflow_dispatch') { throw "release-publish is manual-dispatch only." }
-          if ($env:DISPATCH_REF -cne 'refs/heads/main') { throw "release-publish must run from refs/heads/main." }
-          if ($env:DISPATCH_REPOSITORY -cne 'hatermedia/clipper') { throw "release-publish must run in hatermedia/clipper." }
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') { throw "release-publish is manual-dispatch only." }
+          if ($env:GITHUB_REF -cne 'refs/heads/main') { throw "release-publish must run from refs/heads/main." }
+          if ($env:GITHUB_REPOSITORY -cne 'hatermedia/clipper') { throw "release-publish must run in hatermedia/clipper." }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') { throw "release-publish must run on a GitHub-hosted runner." }
           if ($env:INPUT_SOURCE_COMMIT -cnotmatch '^[0-9a-f]{40}$') { throw "source_commit must be exactly 40 lowercase hex characters." }
-          if ($env:DISPATCH_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full commit SHA." }
-          if ($env:INPUT_SOURCE_COMMIT -cne $env:DISPATCH_SHA) { throw "source_commit must equal the trusted dispatch commit github.sha." }
-          if ($env:INPUT_RUN_ID -cnotmatch '^[0-9]+$') { throw "run_id must be numeric." }
+          if ($env:GITHUB_SHA -cnotmatch '^[0-9a-f]{40}$') { throw "github.sha is not a full commit SHA." }
+          if ($env:INPUT_SOURCE_COMMIT -cne $env:GITHUB_SHA) { throw "source_commit must equal the trusted dispatch commit github.sha." }
+          if ($env:INPUT_RESPONSE_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "response_run_id must be a positive numeric run id." }
+          if ($env:INPUT_BUILD_RUN_ID -cnotmatch '^[1-9][0-9]*$') { throw "build_run_id must be a positive numeric run id." }
+          if ($env:INPUT_REQUEST_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw "request_sha256 must be 64 lowercase hex characters." }
+          if ($env:INPUT_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "version must be MAJOR.MINOR.PATCH." }
+          if ($env:INPUT_RELEASE_TAG -cne "v$env:INPUT_VERSION") { throw "release_tag must be v<version>." }
+          if ($env:INPUT_MODE -cne 'full-only' -and $env:INPUT_MODE -cne 'compact') { throw "mode must be full-only or compact." }
           exit 0
 
       - name: Disable CRLF conversion
@@ -170,7 +225,7 @@ jobs:
           exit 0
 
       - name: Checkout trusted dispatch commit
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -183,63 +238,146 @@ jobs:
           . (Join-Path $env:GITHUB_WORKSPACE '.github\release\release-common.ps1')
           Assert-ReleaseContext -ForbidSigningKey
           Assert-FullCommit (Get-EnvValue 'INPUT_SOURCE_COMMIT') 'INPUT_SOURCE_COMMIT'
-          Assert-True ((Get-EnvValue 'INPUT_RUN_ID') -cmatch '^[0-9]+$') "run_id must be numeric."
+          Assert-True ((Get-EnvValue 'INPUT_RESPONSE_RUN_ID') -cmatch '^[1-9][0-9]*$') "response_run_id must be a positive numeric run id."
+          Assert-True ((Get-EnvValue 'INPUT_BUILD_RUN_ID') -cmatch '^[1-9][0-9]*$') "build_run_id must be a positive numeric run id."
+          Assert-Hex64 (Get-EnvValue 'INPUT_REQUEST_SHA256') 'INPUT_REQUEST_SHA256'
           Assert-True ((Get-EnvValue 'INPUT_RELEASE_TAG') -ceq "v$(Get-EnvValue 'INPUT_VERSION')") "release_tag must be v<version>."
           exit 0
 
-      - name: Verify referenced release run succeeded
+      # The response run is the only run whose artifacts may be published. Read
+      # its API identity, jobs and artifacts without trusting any artifact
+      # claim, and bind the original build run and its request artifact too.
+      - name: Verify published signing response run and artifact API identity
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          TRUSTED_DISPATCH_SHA: ${{ github.sha }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $run = (& gh run view $env:INPUT_RUN_ID --repo $env:EXPECTED_REPOSITORY --json status,conclusion,event,workflowName,headBranch,headSha 2>$null | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $run) { throw "Could not read workflow run $env:INPUT_RUN_ID ($LASTEXITCODE)." }
-          $json = $run | ConvertFrom-Json
-          if ([string]$json.status -cne 'completed') { throw "Run $env:INPUT_RUN_ID is not completed." }
-          if ([string]$json.conclusion -cne 'success') { throw "Run $env:INPUT_RUN_ID did not succeed; refusing to publish." }
-          if ([string]$json.event -cne 'workflow_dispatch') { throw "Run $env:INPUT_RUN_ID is not a manual release run." }
-          if ([string]$json.workflowName -cne 'release-future') { throw "Run $env:INPUT_RUN_ID is not a release-future build." }
-          if ([string]$json.headBranch -cne 'main') { throw "Run $env:INPUT_RUN_ID was not dispatched from main." }
-          if ([string]$json.headSha -cne $env:INPUT_SOURCE_COMMIT) { throw "Run $env:INPUT_RUN_ID head SHA '$($json.headSha)' does not match source_commit '$env:INPUT_SOURCE_COMMIT'." }
-          if ([string]$json.headSha -cne $env:TRUSTED_DISPATCH_SHA) { throw "Run $env:INPUT_RUN_ID head SHA '$($json.headSha)' does not match the trusted dispatch commit '$env:TRUSTED_DISPATCH_SHA'." }
-          Write-Host "Referenced run $env:INPUT_RUN_ID completed successfully from $($json.headSha)."
+          $api = Join-Path $env:RUNNER_TEMP 'api'
+          Remove-Item -Recurse -Force $api -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $api | Out-Null
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+          function Save-ApiJson([string]$Name, [string]$Endpoint) {
+            $text = (& gh api $Endpoint 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $text) { throw "gh api $Endpoint failed ($LASTEXITCODE)." }
+            [System.IO.File]::WriteAllText((Join-Path $api $Name), $text + "`n", $utf8)
+          }
+          Save-ApiJson 'response-run.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_RESPONSE_RUN_ID"
+          Save-ApiJson 'response-jobs.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_RESPONSE_RUN_ID/jobs?per_page=100"
+          Save-ApiJson 'response-artifacts.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_RESPONSE_RUN_ID/artifacts?per_page=100"
+          Save-ApiJson 'build-run.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID"
+          Save-ApiJson 'build-artifacts.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID/artifacts?per_page=100"
+
+          $run = Get-Content (Join-Path $api 'response-run.json') -Raw | ConvertFrom-Json
+          if ([string]$run.id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "The response run API returned a different run id." }
+          if ([string]$run.name -cne 'release-sign-response') { throw "Run $env:INPUT_RESPONSE_RUN_ID is not a release-sign-response run." }
+          if ([string]$run.path -cne '.github/workflows/release-sign-response.yml@refs/heads/main') { throw "The response run is not the exact release-sign-response workflow on main." }
+          if ([string]$run.event -cne 'workflow_dispatch') { throw "The response run is not a manual dispatch." }
+          if ([string]$run.status -cne 'completed') { throw "The response run is not completed." }
+          if ([string]$run.conclusion -cne 'success') { throw "The response run did not succeed; refusing to publish." }
+          if ([string]$run.run_attempt -cne '1') { throw "The response run is not the first attempt." }
+          if ([string]$run.head_branch -cne 'main') { throw "The response run was not dispatched from main." }
+          if ([string]$run.head_sha -cne $env:INPUT_SOURCE_COMMIT) { throw "The response run head SHA does not match source_commit." }
+          if ([string]$run.head_sha -cne $env:GITHUB_SHA) { throw "The response run head SHA does not match the trusted dispatch commit." }
+
+          $jobs = Get-Content (Join-Path $api 'response-jobs.json') -Raw | ConvertFrom-Json
+          if ([int]$jobs.total_count -gt 100) { throw "The response run has more jobs than this workflow can enumerate." }
+          if (@($jobs.jobs).Count -ne [int]$jobs.total_count) { throw "The response run job list is truncated." }
+          $responseJobs = @($jobs.jobs | Where-Object { [string]$_.name -ceq 'response' })
+          if ($responseJobs.Count -ne 1) { throw "Expected exactly one response job; found $($responseJobs.Count)." }
+          if ([string]$responseJobs[0].status -cne 'completed') { throw "The response job is not completed." }
+          if ([string]$responseJobs[0].conclusion -cne 'success') { throw "The response job did not succeed." }
+          if ($null -ne $responseJobs[0].PSObject.Properties['run_id'] -and [string]$responseJobs[0].run_id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "The response job belongs to a different run." }
+
+          $build = Get-Content (Join-Path $api 'build-run.json') -Raw | ConvertFrom-Json
+          if ([string]$build.id -cne $env:INPUT_BUILD_RUN_ID) { throw "The original build run API returned a different run id." }
+          if ([string]$build.name -cne 'release-future') { throw "The original run is not a release-future build." }
+          if ([string]$build.path -cne '.github/workflows/release-future.yml@refs/heads/main') { throw "The original build run is not the exact release-future workflow on main." }
+          if ([string]$build.event -cne 'workflow_dispatch') { throw "The original build run is not a manual dispatch." }
+          if ([string]$build.status -cne 'completed') { throw "The original build run is not completed." }
+          if ([string]$build.conclusion -cne 'success') { throw "The original build run did not succeed." }
+          if ([string]$build.run_attempt -cne '1') { throw "The original build run is not the first attempt." }
+          if ([string]$build.head_branch -cne 'main') { throw "The original build run was not dispatched from main." }
+          if ([string]$build.head_sha -cne $env:INPUT_SOURCE_COMMIT) { throw "The original build run head SHA does not match source_commit." }
+
+          $tag = "$env:INPUT_VERSION-$env:INPUT_MODE"
+          $required = @(
+            "clipper-sign-response-$env:INPUT_BUILD_RUN_ID-1",
+            "clipper-$tag-signed",
+            "clipper-$tag-qa",
+            "clipper-$tag-qa-packaged",
+            'clipper-release-plan'
+          )
+          $artifacts = Get-Content (Join-Path $api 'response-artifacts.json') -Raw | ConvertFrom-Json
+          if ([int]$artifacts.total_count -gt 100) { throw "The response run has more artifacts than this workflow can enumerate." }
+          if (@($artifacts.artifacts).Count -ne [int]$artifacts.total_count) { throw "The response artifact list is truncated." }
+          foreach ($name in $required) {
+            $found = @($artifacts.artifacts | Where-Object { [string]$_.name -ceq $name })
+            if ($found.Count -ne 1) { throw "Expected exactly one response artifact named '$name'; found $($found.Count)." }
+            $artifact = $found[0]
+            if ($artifact.expired -ne $false) { throw "Response artifact '$name' is expired." }
+            if ([string]$artifact.id -cnotmatch '^[1-9][0-9]*$') { throw "Response artifact '$name' id is not numeric." }
+            if ([string]$artifact.digest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw "Response artifact '$name' API digest is not one lowercase sha256 digest." }
+            if ([int64]$artifact.size_in_bytes -le 0) { throw "Response artifact '$name' is empty." }
+            if ([string]$artifact.workflow_run.id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "Response artifact '$name' does not belong to the response run." }
+            if ([string]$artifact.workflow_run.head_sha -cne $env:GITHUB_SHA) { throw "Response artifact '$name' was not produced at the trusted dispatch commit." }
+          }
+
+          $buildArtifacts = Get-Content (Join-Path $api 'build-artifacts.json') -Raw | ConvertFrom-Json
+          if ([int]$buildArtifacts.total_count -gt 100) { throw "The original build run has more artifacts than this workflow can enumerate." }
+          if (@($buildArtifacts.artifacts).Count -ne [int]$buildArtifacts.total_count) { throw "The original build artifact list is truncated." }
+          $requestName = "clipper-sign-request-$env:INPUT_BUILD_RUN_ID-1"
+          $requestFound = @($buildArtifacts.artifacts | Where-Object { [string]$_.name -ceq $requestName })
+          if ($requestFound.Count -ne 1) { throw "Expected exactly one request artifact named '$requestName'; found $($requestFound.Count)." }
+          $requestArtifact = $requestFound[0]
+          if ($requestArtifact.expired -ne $false) { throw "The request artifact is expired." }
+          if ([string]$requestArtifact.id -cnotmatch '^[1-9][0-9]*$') { throw "The request artifact id is not numeric." }
+          if ([string]$requestArtifact.digest -cnotmatch '^sha256:[0-9a-f]{64}$') { throw "The request artifact API digest is not one lowercase sha256 digest." }
+          if ([int64]$requestArtifact.size_in_bytes -le 0) { throw "The request artifact is empty." }
+          if ([string]$requestArtifact.workflow_run.id -cne $env:INPUT_BUILD_RUN_ID) { throw "The request artifact does not belong to the original build run." }
+          if ([string]$requestArtifact.workflow_run.head_sha -cne $env:GITHUB_SHA) { throw "The request artifact was not produced at the trusted dispatch commit." }
+
+          Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+          Write-Host "Verified response run $env:INPUT_RESPONSE_RUN_ID and original build run $env:INPUT_BUILD_RUN_ID at $env:GITHUB_SHA."
           exit 0
 
-      - name: Download immutable release plan
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: clipper-release-plan
-          run-id: ${{ github.event.inputs.run_id }}
-          path: ${{ runner.temp }}/release-plan
-          github-token: ${{ github.token }}
+      - name: Download the exact signing response and request artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESPONSE_PROVENANCE_ARTIFACT: clipper-sign-response-${{ github.event.inputs.build_run_id }}-1
+          RESPONSE_SIGNED_ARTIFACT: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-signed
+          RESPONSE_STATIC_QA_ARTIFACT: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa
+          RESPONSE_PACKAGED_QA_ARTIFACT: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa-packaged
+          RESPONSE_PLAN_ARTIFACT: clipper-release-plan
+          BUILD_REQUEST_ARTIFACT: clipper-sign-request-${{ github.event.inputs.build_run_id }}-1
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $provenance = Join-Path $env:RUNNER_TEMP 'provenance'
+          $signed = Join-Path $env:RUNNER_TEMP 'signed'
+          $qa = Join-Path $env:RUNNER_TEMP 'qa'
+          $plan = Join-Path $env:RUNNER_TEMP 'release-plan'
+          $request = Join-Path $env:RUNNER_TEMP 'request'
+          foreach ($dir in @($provenance, $signed, $qa, $plan, $request)) {
+            Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force $dir | Out-Null
+          }
+          & gh run download $env:INPUT_RESPONSE_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:RESPONSE_PROVENANCE_ARTIFACT --dir $provenance
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact response provenance artifact ($LASTEXITCODE)." }
+          & gh run download $env:INPUT_RESPONSE_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:RESPONSE_SIGNED_ARTIFACT --dir $signed
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact signed response artifact ($LASTEXITCODE)." }
+          & gh run download $env:INPUT_RESPONSE_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:RESPONSE_STATIC_QA_ARTIFACT --dir $qa
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact signed static QA artifact ($LASTEXITCODE)." }
+          & gh run download $env:INPUT_RESPONSE_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:RESPONSE_PACKAGED_QA_ARTIFACT --dir $qa
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact packaged QA artifact ($LASTEXITCODE)." }
+          & gh run download $env:INPUT_RESPONSE_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:RESPONSE_PLAN_ARTIFACT --dir $plan
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact release plan artifact ($LASTEXITCODE)." }
+          & gh run download $env:INPUT_BUILD_RUN_ID --repo $env:EXPECTED_REPOSITORY --name $env:BUILD_REQUEST_ARTIFACT --dir $request
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the exact request artifact ($LASTEXITCODE)." }
+          Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+          exit 0
 
-      - name: Download signed release artifact
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-signed
-          run-id: ${{ github.event.inputs.run_id }}
-          path: ${{ runner.temp }}/signed
-          github-token: ${{ github.token }}
-
-      - name: Download signed static QA report
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa
-          run-id: ${{ github.event.inputs.run_id }}
-          path: ${{ runner.temp }}/qa
-          github-token: ${{ github.token }}
-
-      - name: Download packaged QA report
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-        with:
-          name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-qa-packaged
-          run-id: ${{ github.event.inputs.run_id }}
-          path: ${{ runner.temp }}/qa
-          github-token: ${{ github.token }}
-
-      - name: Verify and publish the exact draft
+      - name: Verify provenance, digests and publish the exact draft
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
@@ -249,6 +387,13 @@ jobs:
             -SignedRoot (Join-Path $env:RUNNER_TEMP 'signed') `
             -QaDir (Join-Path $env:RUNNER_TEMP 'qa') `
             -PlanArtifactPath (Join-Path $env:RUNNER_TEMP 'release-plan\release-plan.json') `
+            -ProvenancePath (Join-Path $env:RUNNER_TEMP 'provenance\response-provenance.json') `
+            -ProvenanceRoot (Join-Path $env:RUNNER_TEMP 'provenance') `
+            -RequestRoot (Join-Path $env:RUNNER_TEMP 'request') `
+            -ApiDir (Join-Path $env:RUNNER_TEMP 'api') `
+            -ResponseRunId $env:INPUT_RESPONSE_RUN_ID `
+            -BuildRunId $env:INPUT_BUILD_RUN_ID `
+            -RequestSha256 $env:INPUT_REQUEST_SHA256 `
             -Version $env:INPUT_VERSION `
             -Mode $env:INPUT_MODE `
             -BaseVersion $env:INPUT_BASE_VERSION `
@@ -261,7 +406,7 @@ jobs:
           exit 0
 
       - name: Upload publication record
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: clipper-${{ github.event.inputs.version }}-${{ github.event.inputs.mode }}-publication-record
           path: ${{ runner.temp }}/publish-out

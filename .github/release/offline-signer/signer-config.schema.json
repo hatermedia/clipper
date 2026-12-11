@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hatermedia/clipper/.github/release/offline-signer/signer-config.schema.json",
+  "title": "Clipper isolated offline signer config",
+  "description": "Local-only configuration for sign_approved.py. Every path must be absolute and outside the repository. The runner rejects reparse points and any pin mismatch. This file is never committed with real values.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "kind",
+    "runtime",
+    "bridge",
+    "credential",
+    "checkout",
+    "temp_root",
+    "journal_dir",
+    "outbox_dir"
+  ],
+  "properties": {
+    "schema": { "const": 1 },
+    "kind": { "const": "clipper-offline-signer-config" },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python", "python_sha256", "git", "git_sha256"],
+      "properties": {
+        "python": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)", "description": "Absolute reviewed Python interpreter." },
+        "python_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "git": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" },
+        "git_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    },
+    "bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "dpapi_path", "dpapi_sha256"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" },
+        "sha256": { "const": "960b878d1f65403e6ada73c0449d2954b27cbfe9a3fdc890d8a40f832516705d" },
+        "dpapi_path": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)", "description": "Sibling dpapi.py module imported by the reviewed bridge." },
+        "dpapi_sha256": { "const": "a204dce2851dee107784c4fa2b11ae0b4fe11cbde25b8d5bb62947f34afd6485" }
+      }
+    },
+    "credential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?:[A-Za-z]:[\\\\/]|/)",
+          "description": "Path to the opaque CurrentUser DPAPI blob. Only lstat/type are checked here; the runner never opens, hashes, copies, or parses the blob. Unprotection happens only inside the pinned bridge."
+        }
+      }
+    },
+    "checkout": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "commit", "public_key"],
+      "properties": {
+        "path": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" },
+        "commit": { "const": "309de5d655b2f286d57aca9c5f71a85a5069f78b" },
+        "public_key": { "const": "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b" }
+      }
+    },
+    "temp_root": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" },
+    "journal_dir": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" },
+    "outbox_dir": { "type": "string", "pattern": "^(?:[A-Za-z]:[\\\\/]|/)" }
+  }
+}
