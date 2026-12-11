@@ -180,7 +180,7 @@ function Phase-B1 {
     if (-not $stageOk) { return }
 
     $stagedJson = Join-Path $script:DetailDir 'b1-staged.json'
-    $attemptId = [guid]::NewGuid().ToString('N')
+    $attemptId = [guid]::NewGuid().ToString()
     $consent = New-Consent -StagedJson $stagedJson -AttemptId $attemptId -Tag ('v' + [string]$script:Pins.stage_b.version)
     if ($consent.exit -ne 0 -or -not $consent.json -or -not $consent.json.ok) {
         Add-Result 'B1-compact-apply' 'consent' 'FAIL' ('exit=' + $consent.exit + ' ' + [string]$consent.stderr)
@@ -312,7 +312,7 @@ function Phase-B2 {
     $stageOk = $contract.payload_bytes_ok -and $contract.payload_sha_ok -and $contract.complete -and ([int]$contract.verified_files -gt 0)
     Add-Result 'B2-forced-refusal' 'stage' $(if ($stageOk) { 'PASS' } else { 'FAIL' }) ('files=' + [string]$contract.verified_files + ' complete=' + [string]$contract.complete)
     if (-not $stageOk) { return }
-    $attemptId = [guid]::NewGuid().ToString('N')
+    $attemptId = [guid]::NewGuid().ToString()
     $consent = New-Consent -StagedJson (Join-Path $script:DetailDir 'b2-staged.json') -AttemptId $attemptId -Tag ('v' + [string]$script:Pins.stage_b.version)
     if ($consent.exit -ne 0 -or -not $consent.json -or -not $consent.json.ok) {
         Add-Result 'B2-forced-refusal' 'consent' 'FAIL' ('exit=' + $consent.exit)
