@@ -1,0 +1,182 @@
+{
+  "schema": 2,
+  "lane": "packaged-0912-bridge-0913-compact",
+  "note": "Frozen from clipper-0912-0913-release-prep/VERIFICATION.json, the staged offline signatures and the green private drafts (DRAFT-PINS.json). All asset bytes, hashes, immutable draft release IDs and asset IDs are final. expected.ref is the unique QA-only harness branch. The lane refuses while any pin is null or the fetch handoff disagrees with these values.",
+  "expected": {
+    "repository": "hatermedia/clipper",
+    "ref": "refs/heads/qa/packaged-0912-bridge-0913-20261211T023802Z",
+    "event": "push",
+    "branch_base_commit": "a8a48f130845165a5a313bfd5479712997ce98e3",
+    "public_key": "6af383ab1bd307ff601f9572498a5e3ef93de929e59de1c5c921e8ffa306717b",
+    "baseline": {
+      "version": "0.9.11",
+      "tag": "v0.9.11",
+      "commit": "562ec69b71faf1b2470004a7b611169d122cef71",
+      "public": true
+    },
+    "stage_a": {
+      "version": "0.9.12",
+      "shape": "full-only",
+      "product_commit": "a72143d73c4e2915cab572511d9d4aa6c38e78a4",
+      "qa_wrapper_commit": "3ac7b493ce86c3bc6618c2aeb4bc417c3902c106",
+      "build_run_id": 48652739266,
+      "build_run_url": "https://github.com/hatermedia/clipper/actions/runs/48652739266",
+      "build_workflow": "qa-build-0.9.12-r2",
+      "launcher_build_metadata_sha256": "084cc167d5cac475cddae7a4937e6bfff7772333926c005a3b8dbe5b550488e5",
+      "runner_environment": "github-hosted",
+      "runner_os": "Windows",
+      "setup_interlock_protocol": null
+    },
+    "stage_b": {
+      "version": "0.9.13",
+      "shape": "full+compact",
+      "product_commit": "a8a48f130845165a5a313bfd5479712997ce98e3",
+      "qa_wrapper_commit": "e3a2c7843c85ccf9c0478d5286ba33bcca37b29e",
+      "build_run_id": 48656221627,
+      "build_run_url": "https://github.com/hatermedia/clipper/actions/runs/48656221627",
+      "build_workflow": "qa-build-0.9.13",
+      "launcher_build_metadata_sha256": "5c6a673e702eec116ef31ea9364ee738e48fe60037c2997c8d1e2115288a5c7d",
+      "runner_environment": "github-hosted",
+      "runner_os": "Windows",
+      "setup_interlock_protocol": 1
+    }
+  },
+  "draft": {
+    "stage_a": {
+      "tag": "v0.9.12",
+      "target_commitish": "a72143d73c4e2915cab572511d9d4aa6c38e78a4",
+      "private": true,
+      "release_id": 477591035,
+      "asset_count": 10
+    },
+    "stage_b": {
+      "tag": "v0.9.13",
+      "target_commitish": "a8a48f130845165a5a313bfd5479712997ce98e3",
+      "private": true,
+      "release_id": 477591049,
+      "asset_count": 13
+    }
+  },
+  "baseline": {
+    "version": "0.9.11",
+    "tag": "v0.9.11",
+    "installer": {
+      "name": "ClipperSetup-0.9.11.exe",
+      "bytes": 403836327,
+      "sha256": "e78d3295b0fb9ce7a1e0443c28ea45a6a348a6f300093338ad95a6fd75ce4313"
+    },
+    "manifest": {
+      "name": "ClipperManifest-0.9.11.json",
+      "bytes": 208046,
+      "sha256": "5a5bc31e514346cc9292ea2eac814a2335a4715591b14f13c6e0a9107293a75c"
+    },
+    "checksums": {
+      "name": "SHA256SUMS-0.9.11.txt",
+      "bytes": 935,
+      "sha256": "8d9b8c75c8adf4d4017a13e549ef791439ff1b9eba4fd991527242e33f3719da"
+    },
+    "signature": {
+      "name": "SHA256SUMS-0.9.11.txt.sig",
+      "bytes": 129,
+      "sha256": "028f348eeb09dfa426622cd9ae305e71434f10c49b02d32980150875a6432cdc"
+    },
+    "signature_verified": true
+  },
+  "stage_a": {
+    "version": "0.9.12",
+    "shape": "full-only",
+    "setup_interlock_protocol": null,
+    "installer": {
+      "name": "ClipperSetup-0.9.12.exe",
+      "id": 863355733,
+      "bytes": 404096616,
+      "sha256": "4500d02752fe139e6c1e9e1273b951e5d8cb5a769c162880fc8de7da4c0ea61c"
+    },
+    "manifest": {
+      "name": "ClipperManifest-0.9.12.json",
+      "id": 863355736,
+      "bytes": 208178,
+      "sha256": "0b44cdb7fb2bcd5a4e068f1e32e934ccb057210a3d9f00fa96611a6daa4e1419"
+    },
+    "portable_zip": {
+      "name": "clipper-0.9.12-windows-x64-native.zip",
+      "id": 863355739,
+      "bytes": 506288821,
+      "sha256": "8333ec5aba38cfb146e3365caef6ef6853ea8e951a877c246e5fe375c3c2eca3",
+      "fetched": false
+    },
+    "checksums": {
+      "name": "SHA256SUMS-0.9.12.txt",
+      "id": 863355818,
+      "bytes": 653,
+      "sha256": "4d640dc3f3185c12937f8eafbac7a07921f702d425b59714de4b08fbc31b61ca"
+    },
+    "signature": {
+      "name": "SHA256SUMS-0.9.12.txt.sig",
+      "id": 863355050,
+      "bytes": 129,
+      "sha256": "ebfd8a319d7fa835027baca2a12e98bb6905a8d05a4511477a051baaa5c48bd3"
+    }
+  },
+  "stage_b": {
+    "version": "0.9.13",
+    "shape": "full+compact",
+    "base_version": "0.9.12",
+    "setup_interlock_protocol": 1,
+    "installer": {
+      "name": "ClipperSetup-0.9.13.exe",
+      "id": 863360876,
+      "bytes": 404097693,
+      "sha256": "168f6641b9d89af3d1f5b9ab0d7a182d119418d941894cedc7e88b55b1e23439"
+    },
+    "manifest": {
+      "name": "ClipperManifest-0.9.13.json",
+      "id": 863360831,
+      "bytes": 208178,
+      "sha256": "e860a3cbc8fa34e12a55ff85953ffb28948fe2433dcddb334f42d83898a8daab"
+    },
+    "base_manifest": {
+      "name": "ClipperManifest-0.9.12.json",
+      "id": 863360821,
+      "bytes": 208178,
+      "sha256": "0b44cdb7fb2bcd5a4e068f1e32e934ccb057210a3d9f00fa96611a6daa4e1419"
+    },
+    "payload": {
+      "name": "ClipperPayload-0.9.13.zip",
+      "id": 863360823,
+      "bytes": 22559938,
+      "sha256": "b8a19cc298c0334879c8b9d37aff497cee5da30fccf106897e47337a58292ea5"
+    },
+    "envelope": {
+      "name": "ClipperPayload-0.9.13.json",
+      "id": 863360826,
+      "bytes": 208934,
+      "sha256": "1871850a79a0174fea3a2302c35b849340328bb687b8d699e401ed5c4043065f",
+      "base_version": "0.9.12",
+      "target_version": "0.9.13",
+      "target_manifest_sha256": "e860a3cbc8fa34e12a55ff85953ffb28948fe2433dcddb334f42d83898a8daab",
+      "installer_digest_source": "signed SHA256SUMS-0.9.13.txt (the envelope has no installer field; the proof reads it from the signed sums)"
+    },
+    "checksums": {
+      "name": "SHA256SUMS-0.9.13.txt",
+      "id": 863360968,
+      "bytes": 935,
+      "sha256": "2c0032e31325df508329f05722798e97896851cec60a1f7d59efe71a77d2b770"
+    },
+    "signature": {
+      "name": "SHA256SUMS-0.9.13.txt.sig",
+      "id": 863361041,
+      "bytes": 129,
+      "sha256": "e5c53152543b6ea256218672dbf43e19e7160b7fd3b36582ed15ab52ef9b4520"
+    }
+  },
+  "quotas": {
+    "bridge_installer_gets": 1,
+    "bridge_payload_gets": 0,
+    "compact_payload_gets": 1,
+    "fallback_installer_gets": 1,
+    "setup_processes_per_consent": 1,
+    "watchdog_minutes_stage_a": 60,
+    "watchdog_minutes_stage_b": 75
+  }
+}

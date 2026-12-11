@@ -1,0 +1,259 @@
+name: packaged-0912-bridge-0913-compact
+
+# Disposable, external QA for the signed 0.9.12 full-only bridge and the signed
+# 0.9.13 compact successor.
+#
+# Not a release job:
+#   - no build, no signing, no publication, no tag/draft creation;
+#   - the private draft is read once in fetch-assets, which is the only job with
+#     a token; the Windows acceptance job has no checkout and no contents token;
+#   - acceptance installs/uninstalls only on the disposable hosted runner and
+#     uses a runner-only loopback transport fixture, never a TLS bypass;
+#   - every pin, signature and asset hash fails closed before a byte is installed.
+#
+# The QA commit must contain only lane/**, pins.json and this workflow file.
+
+on:
+  push:
+    branches:
+      - 'qa/packaged-0912-bridge-0913-*'
+  workflow_dispatch:
+    inputs:
+      qa_ref:
+        description: 'Exact qa/** branch to run (must equal pins.expected.ref)'
+        required: true
+        type: string
+      qa_sha:
+        description: 'Exact 40-char QA commit SHA'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: packaged-0912-bridge-0913-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  PYTHONUNBUFFERED: '1'
+  PIP_DISABLE_PIP_VERSION_CHECK: '1'
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  pin:
+    name: resolve and validate the QA pin
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      qa_head: ${{ steps.pin.outputs.qa_head }}
+      qa_ref: ${{ steps.pin.outputs.qa_ref }}
+    steps:
+      - name: Hosted-runner gate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_ACTIONS -ne 'true') { throw 'GITHUB_ACTIONS is not true' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw "hosted runners only; got '$env:RUNNER_ENVIRONMENT'" }
+          if ($env:RUNNER_OS -ne 'Windows') { throw "Windows only; got '$env:RUNNER_OS'" }
+          if ($env:RUNNER_ARCH -ne 'X64') { throw "X64 only; got '$env:RUNNER_ARCH'" }
+
+      - name: Disable CRLF conversion before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout QA harness commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: qa
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+
+      - name: Validate branch, pins and harness-only diff
+        id: pin
+        env:
+          INPUT_REF: ${{ inputs.qa_ref }}
+          INPUT_SHA: ${{ inputs.qa_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Push-Location (Join-Path $env:GITHUB_WORKSPACE 'qa')
+          try {
+            $pins = Get-Content -LiteralPath 'pins.json' -Raw | ConvertFrom-Json
+            $head = (& git rev-parse HEAD).Trim().ToLowerInvariant()
+            $sha = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { [string]$env:INPUT_SHA } else { [string]$env:GITHUB_SHA }
+            $ref = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { [string]$env:INPUT_REF } else { [string]$env:GITHUB_REF }
+            if ($head -cnotmatch '^[0-9a-f]{40}$') { throw "QA head is not a commit: $head" }
+            if ($sha -cnotmatch '^[0-9a-f]{40}$' -or $sha -ne $head) { throw "input SHA '$sha' does not equal checkout '$head'" }
+            if ([string]::IsNullOrWhiteSpace([string]$pins.expected.ref)) { throw 'pins.expected.ref is null; the manager must freeze the exact qa/** branch' }
+            if ($ref -cne [string]$pins.expected.ref) { throw "ref '$ref' is not the frozen '$($pins.expected.ref)'" }
+            if ($env:GITHUB_REPOSITORY -cne [string]$pins.expected.repository) { throw "repository '$env:GITHUB_REPOSITORY' is not pinned" }
+            $base = [string]$pins.expected.branch_base_commit
+            & git merge-base --is-ancestor $base $head
+            if ($LASTEXITCODE -ne 0) { throw "QA commit does not descend from the frozen base '$base'" }
+            $changed = @(& git diff --name-only $base $head)
+            $allowed = @(
+              '^pins\.json$',
+              '^\.github/workflows/packaged-0912-bridge-0913-compact\.yml$',
+              '^lane/[A-Za-z0-9_.\-/]+\.(ps1|py|json|md|cmd)$'
+            )
+            foreach ($path in $changed) {
+              $ok = $false
+              foreach ($pattern in $allowed) { if ($path -cmatch $pattern) { $ok = $true; break } }
+              if (-not $ok) { throw "QA commit changes a non-harness path: $path" }
+            }
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_head=$head"
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "qa_ref=$ref"
+            Write-Host "qa_head=$head qa_ref=$ref base=$base changed=$($changed -join ',')"
+          } finally { Pop-Location }
+
+  fetch-assets:
+    name: fetch signed assets (only job with a token)
+    runs-on: windows-latest
+    needs: pin
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    steps:
+      - name: Hosted-runner gate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw "hosted runners only; got '$env:RUNNER_ENVIRONMENT'" }
+
+      - name: Disable CRLF conversion before checkout
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout QA harness commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.pin.outputs.qa_head }}
+          path: qa
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Fetch exact public baseline and both signed draft sets
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'clipper-0912-0913\fetch'
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          & (Join-Path $env:GITHUB_WORKSPACE 'qa\lane\tools\fetch-assets.ps1') `
+            -PinsPath (Join-Path $env:GITHUB_WORKSPACE 'qa\pins.json') `
+            -OutDir (Join-Path $root 'assets') `
+            -ExpectedRef ${{ needs.pin.outputs.qa_ref }}
+          if ($LASTEXITCODE -ne 0) { throw "asset fetch refused (exit $LASTEXITCODE); nothing may be installed" }
+
+      - name: Upload fetched assets
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0912-0913-assets-${{ needs.pin.outputs.qa_head }}
+          path: ${{ runner.temp }}/clipper-0912-0913/fetch
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload harness lane
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0912-0913-lane-${{ needs.pin.outputs.qa_head }}
+          path: |
+            ${{ github.workspace }}/qa/lane
+            ${{ github.workspace }}/qa/pins.json
+          if-no-files-found: error
+          retention-days: 14
+
+  accept:
+    name: hosted Windows acceptance (no checkout, no contents token)
+    runs-on: windows-latest
+    needs: [pin, fetch-assets]
+    timeout-minutes: 150
+    permissions: {}
+    steps:
+      - name: Hosted-runner gate
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw "hosted runners only; got '$env:RUNNER_ENVIRONMENT'" }
+          if ($env:RUNNER_OS -ne 'Windows') { throw "Windows only; got '$env:RUNNER_OS'" }
+          if ($env:RUNNER_ARCH -ne 'X64') { throw "X64 only; got '$env:RUNNER_ARCH'" }
+          if ($env:GITHUB_REPOSITORY -ne 'hatermedia/clipper') { throw "unexpected repository '$env:GITHUB_REPOSITORY'" }
+
+      - name: Download fetched assets
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0912-0913-assets-${{ needs.pin.outputs.qa_head }}
+          path: ${{ runner.temp }}/clipper-0912-0913/fetch
+
+      - name: Download harness lane
+        uses: actions/download-artifact@v4
+        with:
+          name: clipper-0912-0913-lane-${{ needs.pin.outputs.qa_head }}
+          path: ${{ runner.temp }}/clipper-0912-0913/lane
+
+      - name: Set up Python 3.13 (same minor as the packaged payload)
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Prove no credential reaches the execution lane
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Remove-Item Env:GITHUB_TOKEN -ErrorAction SilentlyContinue
+          Remove-Item Env:GH_TOKEN -ErrorAction SilentlyContinue
+          if ($env:GITHUB_TOKEN -or $env:GH_TOKEN) { throw 'a token is still present in the acceptance job' }
+          Write-Host 'no GITHUB_TOKEN/GH_TOKEN in the acceptance environment'
+
+      - name: Run the two-stage acceptance
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $laneRoot = Join-Path $env:RUNNER_TEMP 'clipper-0912-0913\lane'
+          $lane = Join-Path $laneRoot 'lane'
+          $fetch = Join-Path $env:RUNNER_TEMP 'clipper-0912-0913\fetch'
+          $runRoot = Join-Path $env:RUNNER_TEMP 'clipper-0912-0913\run'
+          New-Item -ItemType Directory -Force -Path $runRoot | Out-Null
+          & (Join-Path $lane 'run-hosted.ps1') `
+            -LaneRoot $runRoot `
+            -AssetsDir (Join-Path $fetch 'assets') `
+            -ExpectedSha ${{ needs.pin.outputs.qa_head }} `
+            -PinsPath (Join-Path $laneRoot 'pins.json') `
+            -FetchEvidence (Join-Path $fetch 'input-assets.json')
+          $code = $LASTEXITCODE
+          if (Test-Path (Join-Path $runRoot 'detail\summary.json')) {
+            Get-Content (Join-Path $runRoot 'detail\summary.json') -Raw
+          }
+          if ($code -ne 0) { throw "acceptance did not pass (exit $code); inspect the uploaded evidence" }
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0912-0913-accept-${{ needs.pin.outputs.qa_head }}
+          path: ${{ runner.temp }}/clipper-0912-0913/run
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload summary
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipper-0912-0913-summary-${{ needs.pin.outputs.qa_head }}
+          path: |
+            ${{ runner.temp }}/clipper-0912-0913/run/detail/summary.json
+            ${{ runner.temp }}/clipper-0912-0913/run/detail/phases.log
+            ${{ runner.temp }}/clipper-0912-0913/run/detail/results.jsonl
+          if-no-files-found: warn
+          retention-days: 14

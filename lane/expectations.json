@@ -1,0 +1,85 @@
+{
+  "schema": 2,
+  "lane": "packaged-0912-bridge-0913-compact",
+  "launcher_subdir": "ClipperLauncher",
+  "launcher_config": "launcher.json",
+  "versions": {
+    "baseline": "0.9.11",
+    "bridge": "0.9.12",
+    "compact": "0.9.13"
+  },
+  "assets": {
+    "baseline_setup": "ClipperSetup-0.9.11.exe",
+    "baseline_manifest": "ClipperManifest-0.9.11.json",
+    "baseline_sums": "SHA256SUMS-0.9.11.txt",
+    "baseline_sig": "SHA256SUMS-0.9.11.txt.sig",
+    "bridge_setup": "ClipperSetup-0.9.12.exe",
+    "bridge_manifest": "ClipperManifest-0.9.12.json",
+    "bridge_sums": "SHA256SUMS-0.9.12.txt",
+    "bridge_sig": "SHA256SUMS-0.9.12.txt.sig",
+    "compact_setup": "ClipperSetup-0.9.13.exe",
+    "compact_manifest": "ClipperManifest-0.9.13.json",
+    "compact_base_manifest": "ClipperManifest-0.9.12.json",
+    "compact_payload": "ClipperPayload-0.9.13.zip",
+    "compact_envelope": "ClipperPayload-0.9.13.json",
+    "compact_sums": "SHA256SUMS-0.9.13.txt",
+    "compact_sig": "SHA256SUMS-0.9.13.txt.sig"
+  },
+  "install": {
+    "registry_install_dir": "HKCU:\\Software\\Clipper",
+    "registry_uninstall": "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Clipper",
+    "build_info": "BUILD_INFO.txt",
+    "launcher_trio": ["ClipperLauncher.exe", "_internal", "launcher.json"],
+    "relaunch_exe": "Clipper.exe"
+  },
+  "sentinel_files": ["keep-me.txt", "userdata/notes.txt"],
+  "txn_user_files": ["user-state/library-probe.json", "user-state/clips/sample.bin"],
+  "sentinel_bulk_count": 256,
+  "sentinel_bulk_dir": "userdata/bulk",
+  "record_paths": {
+    "update_log": "%LOCALAPPDATA%\\Clipper\\update.log",
+    "update_result": "%LOCALAPPDATA%\\Clipper\\update-result.json",
+    "outcomes": "<transaction_root>\\outcomes\\apply-<version>.json",
+    "apply_attempt": "<transaction_root>\\apply-attempt.json",
+    "journal": "<transaction_root>\\activation.json",
+    "setup_marker": "<transaction_root>\\setup-interlock.json",
+    "setup_claim": "<transaction_root>\\setup-claim.txt",
+    "consent": "<transaction_root>\\fallback\\attempt-<32hex>.json"
+  },
+  "bridge_contract": {
+    "full_only": true,
+    "payload_assets_allowed": false,
+    "installer_args": "/CLIPPERPROGRESS",
+    "claim_args_allowed": false,
+    "setup_processes": 1
+  },
+  "compact_contract": {
+    "setup_interlock_protocol": 1,
+    "launcher_capabilities": ["attempt-id", "progress"],
+    "installer_args": "/CLIPPERPROGRESS",
+    "claim_args": "/CLIPPERCLAIM=<32 hex>",
+    "claim_encoding": "UTF-16LE without BOM",
+    "first_rename_attempts": 5,
+    "transient_winerrors": [5, 32, 33],
+    "max_setup_processes_per_consent": 1,
+    "attempt_launcher_args": ["--wait-pid", "0", "--relaunch", "--progress", "--attempt-id"],
+    "hold_release": "after the exact correlated durable terminal refusal and before the automatic fallback reaches Setup",
+    "prior_app_parent": "launcher pid (the launcher spawns it once; the harness never starts it)",
+    "final_app": "started by the signed Setup helper after 0.9.13 is installed"
+  },
+  "loopback": {
+    "enabled": true,
+    "hosts": ["api.github.com", "github.com"],
+    "port": 443,
+    "trust": "per-process CA only via SSL_CERT_FILE/REQUESTS_CA_BUNDLE; no runner trust-store add; if the per-process probe fails the fixture refuses (BLOCKED)",
+    "hosts_note": "runner-only hosts mapping is still used for URL interception and restored by stop-loopback.ps1",
+    "tls_policy": "normal certificate verification; no CERT_NONE, no verify=False, no --insecure, no NODE_TLS_REJECT_UNAUTHORIZED",
+    "signature_policy": "production Ed25519 check with the unchanged pinned key"
+  },
+  "non_claims": [
+    "No GUI consent click is simulated; the lane invokes the same approved download/handoff functions after the eligibility/consent boundary.",
+    "The signing custodian signs offline; QA holds no private key and can attest only checksum-bound provenance and signature validity.",
+    "No release is published, tagged, drafted or promoted by this lane.",
+    "Loopback TLS/hosts are runner-only fixtures and are reverted before the summary; production Ed25519 verification is unchanged."
+  ]
+}
