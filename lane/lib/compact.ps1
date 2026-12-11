@@ -27,6 +27,22 @@ function Get-ApplyOutcome {
     return (Read-Json (Join-Path $script:Txn ('outcomes\apply-' + $Version + '.json')))
 }
 
+function Copy-ProductRecords {
+    param([string]$Tag)
+    $root = Join-Path $env:LOCALAPPDATA 'Clipper'
+    $dest = Join-Path $script:DetailDir ('records\' + $Tag)
+    try { New-Item -ItemType Directory -Force -Path $dest | Out-Null } catch { return }
+    foreach ($rel in @('update.log', 'update-result.json', 'activation.json', 'setup-interlock.json', 'setup-claim.txt', 'apply-attempt.json')) {
+        $src = Join-Path $root $rel
+        if (Test-Path -LiteralPath $src -PathType Leaf) {
+            try { Copy-Item -LiteralPath $src -Destination (Join-Path $dest $rel) -Force } catch { }
+        }
+    }
+    foreach ($pattern in @('outcomes\*', 'fallback\*')) {
+        try { Copy-Item -Path (Join-Path $root $pattern) -Destination $dest -Force -Recurse -ErrorAction SilentlyContinue } catch { }
+    }
+}
+
 function Start-ToolProcess {
     param([string]$Script, [string[]]$Arguments, [string]$Tag)
     $out = Join-Path $script:LogDir ($Tag + '.out.txt')
@@ -264,6 +280,7 @@ function Phase-B1 {
     $beforeGets = 0
     if ($accessBefore.by_asset.Contains($payloadName)) { $beforeGets = [int]$accessBefore.by_asset[$payloadName].gets }
     Add-Result 'B1-compact-apply' 'payload_gets' $(if (($gets - $beforeGets) -eq [int]$script:Pins.quotas.compact_payload_gets) { 'PASS' } else { 'FAIL' }) ([string]($gets - $beforeGets))
+    Copy-ProductRecords -Tag 'b1'
     Stop-ClipperAll
 }
 
@@ -499,6 +516,7 @@ function Phase-B2 {
         prior_app = $prior
     }
     try { Write-Json (Join-Path $script:DetailDir 'B2-RELEASE.json') $releaseEvidence } catch { }
+    Copy-ProductRecords -Tag 'b2'
     # Setup/claim/clipper watchers stay live for B3; B3 stops them after the final state.
 }
 
@@ -558,7 +576,8 @@ function Phase-B3 {
         Add-Result 'B3-signed-fallback' 'automatic_path' 'PASS' 'prior app consumed the refusal and applied 0.9.13'
         Add-Result 'B3-signed-fallback' 'fallback_result' 'PASS' ('outcome=' + [string]$fallbackResult.outcome + ' key=' + [string]$fallbackResult.key + ' attempt=' + [string]$fallbackResult.attempt)
     } else {
-        Add-Result 'B3-signed-fallback' 'automatic_path' 'BLOCKED' ('0.9.13 not installed by the automatic app path; consent_pending=' + (Test-Path -LiteralPath $consentPath))
+        $automaticStatus = if ($script:B2TimingOk) { 'FAIL' } else { 'BLOCKED' }
+        Add-Result 'B3-signed-fallback' 'automatic_path' $automaticStatus ('0.9.13 not installed by the automatic app path; consent_pending=' + (Test-Path -LiteralPath $consentPath))
     }
     Add-Result 'B3-signed-fallback' 'consent_consumed' $(if (-not (Test-Path -LiteralPath $consentPath) -and (Test-Path -LiteralPath ($consentPath + '.used'))) { 'PASS' } else { 'FAIL' }) ''
     # Release-before-Setup is proven from the independent watcher timestamps,
@@ -611,7 +630,8 @@ function Phase-B3 {
         })
     }
     Add-Result 'B3-signed-fallback' 'prior_app_once' $(if ($priorFromWatch.Count -eq 1 -and $script:B2PriorApp) { 'PASS' } else { 'FAIL' }) ('watch=' + $priorFromWatch.Count + ' launcher=' + [string]$script:B2LauncherPid)
-    Add-Result 'B3-signed-fallback' 'final_app_once' $(if ($finalApp -and $finalFromWatch.Count -le 1) { 'PASS' } else { 'FAIL' }) $(if ($finalApp) { ('pid=' + $finalApp.pid + ' exe=' + $finalApp.executable_path) } else { 'final app not observed' })
+    $finalVersionOk = ((Get-BuildInfoVersion $script:Install) -eq [string]$script:Pins.stage_b.version)
+    Add-Result 'B3-signed-fallback' 'final_app_once' $(if ($finalApp -and $finalFromWatch.Count -le 1 -and $finalVersionOk) { 'PASS' } else { 'FAIL' }) $(if ($finalApp) { ('pid=' + $finalApp.pid + ' exe=' + $finalApp.executable_path + ' version=' + (Get-BuildInfoVersion $script:Install)) } else { 'final app not observed' })
 
     $accessAfter = Get-AccessSummary -Path $script:AccessB
     $installerName = [string]$script:Pins.stage_b.installer.name
@@ -635,6 +655,7 @@ function Phase-B3 {
     $state = Test-NoBackupOrJournal
     Add-Result 'B3-signed-fallback' 'journal_backup' $(if ($state.backups -eq 0 -and -not $state.journal_present) { 'PASS' } else { 'FAIL' }) ('backups=' + $state.backups + ' journal=' + $state.journal_state)
     Add-Result 'B3-signed-fallback' 'records_cleared' $(if (-not (Test-Path -LiteralPath (Join-Path $script:Txn 'setup-interlock.json')) -and -not (Test-Path -LiteralPath (Join-Path $script:Txn 'setup-claim.txt'))) { 'PASS' } else { 'FAIL' }) ''
+    Copy-ProductRecords -Tag 'b3'
     Stop-ClipperAll
 }
 
