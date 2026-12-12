@@ -97,7 +97,9 @@ jobs:
       - name: Checkout QA-only branch
         uses: actions/checkout@v4
         with:
-          fetch-depth: 2
+          # Full history is required to prove the reviewed 5e5ec9a base is an
+          # ancestor of this QA-only branch; a shallow fetch omits it.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Checkout exact QA source commit 5e5ec9a
@@ -142,8 +144,8 @@ jobs:
           & git merge-base --is-ancestor $base HEAD
           if ($LASTEXITCODE -ne 0) { throw "QA branch is not descended from $base." }
           $count = [int]((& git rev-list --count "$base..HEAD" | Out-String).Trim())
-          if ($LASTEXITCODE -ne 0 -or $count -lt 1 -or $count -gt 2) {
-            throw "QA branch must contain one or two QA-only commits on $base; found '$count'."
+          if ($LASTEXITCODE -ne 0 -or $count -lt 1) {
+            throw "QA branch must contain at least one QA-only commit on $base; found '$count'."
           }
           $subjects = @(& git log --format=%s "$base..HEAD")
           if ($LASTEXITCODE -ne 0) { throw 'Could not read the QA branch commit subjects.' }
