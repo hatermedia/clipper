@@ -33,6 +33,7 @@ param(
     [Parameter(Mandatory = $true)][string]$BundleRoot,
     [Parameter(Mandatory = $true)][string]$StaticRoot,
     [Parameter(Mandatory = $true)][string]$SourceRoot,
+    [Parameter(Mandatory = $true)][string]$ArtifactVerificationPath,
     [string]$SignatureHex = $env:SIGNATURE_HEX,
     [Parameter(Mandatory = $true)][string]$OutDir
 )
@@ -128,6 +129,8 @@ $script:InstalledClipperSha256 = $null
 $script:UninstallerSha256 = $null
 $script:HelperRegression = [ordered]@{}
 $script:SentinelHashes = [ordered]@{}
+$script:ArtifactVerification = $null
+$script:ArtifactVerificationSha256 = $null
 $script:SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
 $script:Python = $null
 $script:RepoRoot = $null
@@ -347,6 +350,8 @@ function Write-Report {
         unsigned_artifact_digest      = $Pins.unsigned_artifact_digest
         static_artifact_id            = $Pins.static_artifact_id
         static_artifact_digest        = $Pins.static_artifact_digest
+        artifact_verification_sha256  = $script:ArtifactVerificationSha256
+        artifact_verification         = $script:ArtifactVerification
         public_key                    = $Pins.public_key
         signature_file_sha256         = $Pins.signature_file_sha256
         signature_file_bytes          = [int]$Pins.signature_file_bytes
@@ -424,6 +429,34 @@ try {
     Assert-FilePin $versionedSums $Pins.checksums_sha256 $Pins.checksums_bytes 'SHA256SUMS-0.9.14.txt'
     Assert-FilePin $genericSums $Pins.checksums_sha256 $Pins.checksums_bytes 'SHA256SUMS.txt'
     $script:Checks['artifact_hash_pins'] = $true
+
+    # --- Workflow artifact-fetch verification (independent local rehash) ---
+    Assert-True (Test-Path -LiteralPath $ArtifactVerificationPath -PathType Leaf) "Artifact verification record is missing: $ArtifactVerificationPath"
+    $script:ArtifactVerificationSha256 = Get-Sha256 $ArtifactVerificationPath
+    $artifactVerification = Read-Json $ArtifactVerificationPath
+    Assert-True ([int]$artifactVerification.schema -eq 1) 'Artifact verification record has an unsupported schema.'
+    foreach ($pair in @(
+        @('unsigned', $Pins.unsigned_artifact_id, $Pins.unsigned_artifact_name, $Pins.unsigned_artifact_digest, $Pins.unsigned_artifact_bytes, $Pins.original_build_run_id),
+        @('static', $Pins.static_artifact_id, 'clipper-0.9.14-full-only-qa', $Pins.static_artifact_digest, '1172', $Pins.original_response_run_id)
+    )) {
+        $key = [string]$pair[0]
+        $record = $artifactVerification.$key
+        Assert-True ($null -ne $record) "Artifact verification record has no $key entry."
+        Assert-True ([string]$record.id -ceq [string]$pair[1]) "$key artifact id mismatch."
+        Assert-True ([string]$record.name -ceq [string]$pair[2]) "$key artifact name mismatch."
+        Assert-True ([string]$record.api_digest -ceq ('sha256:' + [string]$pair[3])) "$key API digest mismatch."
+        Assert-True ([string]$record.local_digest -ceq ('sha256:' + [string]$pair[3])) "$key local rehash mismatch."
+        Assert-True ([int64]$record.api_bytes -eq [int64]$pair[4]) "$key API size mismatch."
+        Assert-True ([int64]$record.local_bytes -eq [int64]$pair[4]) "$key local size mismatch."
+        Assert-True ([string]$record.workflow_run_id -ceq [string]$pair[5]) "$key workflow run mismatch."
+        Assert-True ([string]$record.head_sha -ceq $Pins.source_commit) "$key source commit mismatch."
+        Assert-True ($record.ok -eq $true) "$key artifact verification did not report ok."
+    }
+    $script:ArtifactVerification = $artifactVerification
+    $script:Checks['artifact_metadata'] = $true
+    $script:Checks['artifact_archive_digest'] = $true
+    $script:Checks['static_artifact_digest'] = $true
+    Write-QaLog 'Workflow artifact metadata and local zip rehashes independently re-checked against the exact pins.'
 
     # --- Source tree: exact signed commit plus the reviewed QA-only fix ------
     $head = (& git -C $SourceRoot rev-parse HEAD | Out-String).Trim()
