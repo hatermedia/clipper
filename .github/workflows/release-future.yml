@@ -961,6 +961,24 @@ jobs:
           EXPECTED_MAINTAINER: ${{ vars.CLIPPER_RELEASE_MAINTAINER }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $runApi = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          $runText = (& gh api $runApi | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $runText) {
+            throw "Could not read this run's metadata ($LASTEXITCODE)."
+          }
+          $run = $runText | ConvertFrom-Json
+          # The REST run `name` is the workflow name only when `run-name:` is
+          # unset. This workflow sets `run-name:` to the nonce title, so GitHub
+          # reports that same title in both `name` and `display_title`. The
+          # authoritative workflow identity is the registry entry resolved by
+          # this exact canonical filename endpoint: numeric `id` plus `path`.
+          $workflowApi = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/workflows/release-future.yml"
+          $workflowText = (& gh api $workflowApi | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $workflowText) {
+            throw "Could not read the canonical release-future workflow registry entry ($LASTEXITCODE)."
+          }
+          $workflow = $workflowText | ConvertFrom-Json
+          # clipper-release-run-identity:begin
           $nonce = $env:EXPECTED_DISPATCH_NONCE
           if (-not $nonce -or $nonce -cnotmatch '^[0-9a-f]{32}$') {
             throw "dispatch_nonce is not exactly 32 lowercase hexadecimal characters."
@@ -970,14 +988,21 @@ jobs:
             throw "CLIPPER_RELEASE_MAINTAINER is not a valid approved GitHub login."
           }
           $expectedTitle = "Clipper release request $nonce"
-          $api = "https://api.github.com/repos/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
-          $runText = (& gh api $api | Out-String).Trim()
-          if ($LASTEXITCODE -ne 0 -or -not $runText) {
-            throw "Could not read this run's metadata ($LASTEXITCODE)."
-          }
-          $run = $runText | ConvertFrom-Json
+          $canonicalWorkflowPath = '.github/workflows/release-future.yml'
           if ([string]$run.id -cne $env:GITHUB_RUN_ID) { throw "The run API returned a different run ID." }
-          if ([string]$run.name -cne 'release-future') { throw "This run is not the release-future workflow." }
+          if ([string]$workflow.path -cne $canonicalWorkflowPath) {
+            throw "The workflow API returned '$($workflow.path)', not the canonical release-future path."
+          }
+          if ([string]$workflow.id -cnotmatch '^[1-9][0-9]*$') {
+            throw "The release-future workflow registry ID is not a positive integer."
+          }
+          if ([string]$run.workflow_id -cne [string]$workflow.id) {
+            throw "This run belongs to workflow $($run.workflow_id), not the canonical release-future workflow $($workflow.id)."
+          }
+          $runWorkflowPath = [string]$run.path
+          if ($runWorkflowPath -cne $canonicalWorkflowPath -and $runWorkflowPath -cne "$canonicalWorkflowPath@refs/heads/main") {
+            throw "This run's workflow path '$runWorkflowPath' is not the canonical release-future path."
+          }
           if ([string]$run.event -cne 'workflow_dispatch') { throw "This run is not a manual dispatch." }
           if ([string]$run.run_attempt -cne '1') { throw "This run is not the first attempt." }
           if ($run.previous_attempt_url) { throw "This run has a previous attempt." }
@@ -993,8 +1018,9 @@ jobs:
           if (-not [string]::Equals([string]$run.triggering_actor.login, $maintainer, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "The run triggering actor '$($run.triggering_actor.login)' is not the approved maintainer."
           }
+          # clipper-release-run-identity:end
           Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
-          Write-Host "Run title '$expectedTitle', first attempt, and maintainer '$maintainer' are exact."
+          Write-Host "Run title '$expectedTitle', canonical release-future workflow id $($workflow.id), first attempt, and maintainer '$maintainer' are exact."
           exit 0
 
       - name: Build request-only signing request

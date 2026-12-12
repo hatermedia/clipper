@@ -9,8 +9,14 @@ for the later response wave; this file only covers the request producer.
 from __future__ import annotations
 
 import ast
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -86,6 +92,102 @@ def _preflight_python(workflow: str) -> str:
     start = step.index("<<'PY'\n") + len("<<'PY'\n")
     end = step.index("\nPY", start)
     return step[start:end]
+
+
+RUN_IDENTITY_BEGIN = "# clipper-release-run-identity:begin"
+RUN_IDENTITY_END = "# clipper-release-run-identity:end"
+LIVE_RUN_ID = "48889983778"
+LIVE_SHA = "8c1d3d76a9e45c5ebc2a48b146ffcc77423336af"
+LIVE_NONCE = "0123456789abcdef0123456789abcdef"
+LIVE_MAINTAINER = "hatermedia"
+LIVE_WORKFLOW_ID = 123456789
+CANONICAL_WORKFLOW_PATH = ".github/workflows/release-future.yml"
+
+
+def _run_identity_predicate(workflow: str) -> str:
+    """Return the exact PowerShell predicate embedded in the workflow step."""
+    step = _step_run(workflow, "Assert exact immutable run title and authorized maintainer")
+    start = step.index(RUN_IDENTITY_BEGIN) + len(RUN_IDENTITY_BEGIN)
+    end = step.index(RUN_IDENTITY_END, start)
+    predicate = step[start:end].strip("\n")
+    assert "run.workflow_id" in predicate
+    assert "workflow.id" in predicate
+    return predicate
+
+
+def _powershell_executable() -> str | None:
+    for name in ("pwsh", "pwsh.exe", "powershell", "powershell.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _invoke_identity_predicate(
+    executable: str,
+    predicate: str,
+    run: dict,
+    workflow: dict,
+    *,
+    nonce: str = LIVE_NONCE,
+    maintainer: str = LIVE_MAINTAINER,
+) -> subprocess.CompletedProcess[str]:
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "EXPECTED_DISPATCH_NONCE": nonce,
+            "EXPECTED_MAINTAINER": maintainer,
+            "GITHUB_RUN_ID": LIVE_RUN_ID,
+            "GITHUB_SHA": LIVE_SHA,
+            "GITHUB_REPOSITORY": "hatermedia/clipper",
+            "CLIPPER_TEST_RUN_JSON": json.dumps(run),
+            "CLIPPER_TEST_WORKFLOW_JSON": json.dumps(workflow),
+        }
+    )
+    command = [executable, "-NoProfile", "-NonInteractive"]
+    if Path(executable).name.lower().startswith("powershell"):
+        command.extend(["-ExecutionPolicy", "Bypass"])
+    command.extend(
+        [
+            "-Command",
+            "$ErrorActionPreference = 'Stop'\n"
+            "$run = $env:CLIPPER_TEST_RUN_JSON | ConvertFrom-Json\n"
+            "$workflow = $env:CLIPPER_TEST_WORKFLOW_JSON | ConvertFrom-Json\n"
+            f"{predicate}\n"
+            "Write-Output 'ACCEPTED'\n",
+        ]
+    )
+    return subprocess.run(command, capture_output=True, text=True, env=environment)
+
+
+def _live_shape_run() -> dict:
+    # Live 0.9.14 shape: `run.name` and `run.display_title` are both the
+    # run-name title, while `workflow_id`/`path` identify the workflow.
+    title = f"Clipper release request {LIVE_NONCE}"
+    return {
+        "id": int(LIVE_RUN_ID),
+        "name": title,
+        "display_title": title,
+        "event": "workflow_dispatch",
+        "run_attempt": 1,
+        "previous_attempt_url": None,
+        "head_branch": "main",
+        "head_sha": LIVE_SHA,
+        "repository": {"full_name": "hatermedia/clipper"},
+        "actor": {"login": LIVE_MAINTAINER},
+        "triggering_actor": {"login": "HaterMedia"},
+        "workflow_id": LIVE_WORKFLOW_ID,
+        "path": f"{CANONICAL_WORKFLOW_PATH}@refs/heads/main",
+    }
+
+
+def _live_shape_workflow() -> dict:
+    return {
+        "id": LIVE_WORKFLOW_ID,
+        "name": "release-future",
+        "path": CANONICAL_WORKFLOW_PATH,
+        "state": "active",
+    }
 
 
 def test_workflow_is_request_only_and_holds_no_signing_key() -> None:
@@ -289,7 +391,17 @@ def test_run_metadata_binds_nonce_and_maintainer_not_the_request_claim() -> None
     assert "actions/runs/$($env:GITHUB_RUN_ID)" in meta
     assert '$expectedTitle = "Clipper release request $nonce"' in meta
     assert "display_title" in meta
-    assert "run.name" in meta
+    # The REST run `name` mirrors the configured run-name/display title, so it
+    # is not a workflow identity. Identity comes from the exact canonical
+    # filename endpoint's registry id and path.
+    assert "run.name" not in meta
+    assert "actions/workflows/release-future.yml" in meta
+    assert "run.workflow_id" in meta
+    assert "workflow.id" in meta
+    assert "workflow.path" in meta
+    assert "run.path" in meta
+    assert "$canonicalWorkflowPath = '.github/workflows/release-future.yml'" in meta
+    assert '"$canonicalWorkflowPath@refs/heads/main"' in meta
     assert "run.event" in meta
     assert "run.run_attempt" in meta
     assert "run.previous_attempt_url" in meta
@@ -306,6 +418,93 @@ def test_run_metadata_binds_nonce_and_maintainer_not_the_request_claim() -> None
     assert workflow.index("Authenticate exact unsigned artifact ID digest and run") < workflow.index(
         "Assert exact immutable run title and authorized maintainer"
     ) < workflow.index("Build request-only signing request")
+
+
+def test_run_identity_predicate_exercises_live_shape_and_refuses_tampering() -> None:
+    executable = _powershell_executable()
+    if not executable:
+        pytest.skip("PowerShell is required to execute the workflow identity predicate")
+
+    predicate = _run_identity_predicate(_read(FUTURE))
+    run = _live_shape_run()
+    workflow = _live_shape_workflow()
+
+    # The accepted fixture is the observed live shape, not a fixture bent to
+    # match the old `run.name == 'release-future'` assumption. It must be
+    # accepted via the workflow registry identity alone.
+    assert run["name"] == run["display_title"] == f"Clipper release request {LIVE_NONCE}"
+    assert run["name"] != "release-future"
+    assert run["workflow_id"] == workflow["id"]
+    accepted = _invoke_identity_predicate(executable, predicate, run, workflow)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "ACCEPTED" in accepted.stdout
+
+    # The canonical path may carry the exact main suffix or no suffix at all.
+    unsuffixed = _live_shape_run()
+    unsuffixed["path"] = CANONICAL_WORKFLOW_PATH
+    accepted = _invoke_identity_predicate(executable, predicate, unsuffixed, workflow)
+    assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+    assert "ACCEPTED" in accepted.stdout
+
+    def set_run(key: str, value: object):
+        def mutate(candidate_run: dict, candidate_workflow: dict) -> None:
+            candidate_run[key] = value
+
+        return mutate
+
+    def set_nested(parent: str, key: str, value: object):
+        def mutate(candidate_run: dict, candidate_workflow: dict) -> None:
+            candidate_run[parent][key] = value
+
+        return mutate
+
+    def set_workflow(key: str, value: object):
+        def mutate(candidate_run: dict, candidate_workflow: dict) -> None:
+            candidate_workflow[key] = value
+
+        return mutate
+
+    mutations = [
+        ("different run id", set_run("id", int(LIVE_RUN_ID) + 1)),
+        ("different workflow id", set_run("workflow_id", LIVE_WORKFLOW_ID + 1)),
+        ("wrong workflow path", set_run("path", ".github/workflows/release.yml@refs/heads/main")),
+        ("wrong workflow path suffix", set_run("path", f"{CANONICAL_WORKFLOW_PATH}@refs/heads/dev")),
+        ("wrong display title", set_run("display_title", f"Clipper release request {'f' * 32}")),
+        ("wrong head sha", set_run("head_sha", "0" * 40)),
+        ("wrong actor", set_nested("actor", "login", "attacker")),
+        ("wrong triggering actor", set_nested("triggering_actor", "login", "attacker")),
+        ("wrong attempt", set_run("run_attempt", 2)),
+        ("previous attempt", set_run("previous_attempt_url", "https://api.github.com/previous")),
+        ("wrong branch", set_run("head_branch", "release")),
+        ("wrong repository", set_nested("repository", "full_name", "evil/clipper")),
+        ("wrong event", set_run("event", "push")),
+        ("wrong registry path", set_workflow("path", ".github/workflows/release.yml")),
+        ("zero registry id", set_workflow("id", 0)),
+    ]
+
+    for label, mutate in mutations:
+        candidate_run = _live_shape_run()
+        candidate_workflow = _live_shape_workflow()
+        mutate(candidate_run, candidate_workflow)
+        refused = _invoke_identity_predicate(executable, predicate, candidate_run, candidate_workflow)
+        assert refused.returncode != 0, f"{label} was accepted"
+        assert "ACCEPTED" not in refused.stdout, label
+
+    for label, nonce, maintainer in (
+        ("short nonce", "abc", LIVE_MAINTAINER),
+        ("uppercase nonce", LIVE_NONCE.upper(), LIVE_MAINTAINER),
+        ("malformed maintainer", LIVE_NONCE, "not a login"),
+    ):
+        refused = _invoke_identity_predicate(
+            executable,
+            predicate,
+            _live_shape_run(),
+            _live_shape_workflow(),
+            nonce=nonce,
+            maintainer=maintainer,
+        )
+        assert refused.returncode != 0, f"{label} was accepted"
+        assert "ACCEPTED" not in refused.stdout, label
 
 
 def test_request_binds_exact_unsigned_artifact_upload_id_and_digest() -> None:
