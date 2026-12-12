@@ -1,0 +1,293 @@
+name: qa-supplement-0.9.14-manifest-proof
+
+# QA-only, no-key supplemental evidence for the exact signed Clipper 0.9.14
+# installer. The original signed response run 48943322598 remains failed; this
+# workflow never changes that conclusion and never publishes anything.
+#
+# It proves the reviewed production fix at 5e5ec9a: Get-ManifestLeftovers reads
+# the exact authenticated manifest bytes once, validates them with the updater's
+# constrained loader, and rejects empty/tampered/wrong-version manifests. The
+# real job extracts that exact function from the 5e5ec9a checkout after pinning
+# the production file blob and function text, runs focused helper regressions,
+# then installs the exact signed installer, uninstalls silently, and proves
+# payload/launcher/registry removal plus exact user sentinel preservation.
+#
+# Fixed, minimal surface: only this workflow and
+# .github/release/qa-supplement-0914/run.ps1 may differ from 5e5ec9a. It uses
+# read-only tokens, no secrets, no environment, no signing key, no publication,
+# and only the immutable Actions artifacts pinned below.
+
+run-name: Clipper 0.9.14 manifest-proof packaged QA ${{ github.run_id }}
+
+on:
+  # The push trigger exists only to register this QA-only workflow on its
+  # non-default branch. The registration job below is a no-op proof; the real
+  # install/uninstall job runs only on the masked workflow_dispatch below.
+  push:
+    branches: [qa/supplement-0914-manifest-proof-20261212]
+  workflow_dispatch:
+    inputs:
+      signature_hex:
+        description: '128 lowercase hex detached Ed25519 signature over SHA256SUMS-0.9.14.txt'
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: qa-supplement-0.9.14-manifest-proof
+  cancel-in-progress: false
+
+jobs:
+  registration:
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Register the QA-only workflow without exercising the product
+        shell: pwsh
+        run: |
+          Write-Host "QA workflow registered on qa/supplement-0914-manifest-proof-20261212."
+          Write-Host "The packaged install/uninstall job is workflow_dispatch only."
+
+  packaged-uninstall:
+    if: github.event_name == 'workflow_dispatch' && github.actor == 'hatermedia'
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: Guard exact QA-only ref and mask signature
+        shell: pwsh
+        env:
+          SIGNATURE_HEX: ${{ inputs.signature_hex }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expectedRef = 'refs/heads/qa/supplement-0914-manifest-proof-20261212'
+          if ($env:GITHUB_REPOSITORY -cne 'hatermedia/clipper') {
+            throw "Unexpected repository '$env:GITHUB_REPOSITORY'."
+          }
+          if ($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch') {
+            throw "Supplemental QA is workflow_dispatch only, not '$env:GITHUB_EVENT_NAME'."
+          }
+          if ($env:GITHUB_REF -cne $expectedRef) {
+            throw "Supplemental QA must run from exactly $expectedRef, not '$env:GITHUB_REF'."
+          }
+          if ($env:RUNNER_ENVIRONMENT -cne 'github-hosted') {
+            throw "Supplemental QA requires a GitHub-hosted runner, not '$env:RUNNER_ENVIRONMENT'."
+          }
+          $signature = $env:SIGNATURE_HEX.Trim()
+          if ($signature -cnotmatch '^[0-9a-f]{128}\z') {
+            throw 'signature_hex must be exactly 128 lowercase hex characters.'
+          }
+          Write-Host "::add-mask::$signature"
+          Add-Content -Path $env:GITHUB_ENV -Value "SIGNATURE_HEX=$signature"
+          Write-Host 'Supplemental packaged QA for exact signed 0.9.14. Original response run 48943322598 remains failed.'
+          exit 0
+
+      - name: Disable CRLF conversion
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # The exact-source checkout must be byte-exact; a CRLF-rewriting
+          # checkout would make every text file look modified to git status.
+          git config --global core.autocrlf false
+          exit 0
+
+      - name: Checkout QA-only branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Checkout exact QA source commit 5e5ec9a
+        uses: actions/checkout@v4
+        with:
+          ref: 5e5ec9a397d1a41589ea1e7d76dd14a5861461fa
+          path: source
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Prove the reviewed fix commit is the exact QA-only delta
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = '70cef4d0001ed37e5b5748b256c138d5040eedb8'
+          $fix = '5e5ec9a397d1a41589ea1e7d76dd14a5861461fa'
+          $parent = (& git -C source rev-parse "$fix^" | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -cne $base) {
+            throw "Reviewed fix commit parent is '$parent', expected '$base'."
+          }
+          $changed = @(& git -C source diff --name-only $base $fix)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not diff the reviewed fix commit.' }
+          $allowed = @(
+            '.github/release/qa-packaged/run.ps1',
+            'tests/test_packaged_qa_manifest_proof.py'
+          )
+          $unexpected = @($changed | Where-Object { $_ -notin $allowed })
+          if ($unexpected.Count -gt 0) {
+            throw "Reviewed fix commit changes unexpected paths: $($unexpected -join ', ')"
+          }
+          if ($changed.Count -ne $allowed.Count) {
+            throw "Reviewed fix commit is not exactly the two reviewed files: $($changed -join ', ')"
+          }
+          Write-Host 'Reviewed fix commit 5e5ec9a is exactly the production QA helper and its focused test.'
+          exit 0
+
+      - name: Prove the QA branch changes only the two QA files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = '5e5ec9a397d1a41589ea1e7d76dd14a5861461fa'
+          $parent = (& git rev-parse HEAD^ | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $parent -cne $base) {
+            throw "QA branch must be exactly one commit on $base, not parent '$parent'."
+          }
+          $changed = @(& git diff --name-only $base HEAD)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not diff the QA branch against the reviewed fix commit.' }
+          $allowed = @(
+            '.github/release/qa-supplement-0914/run.ps1',
+            '.github/workflows/qa-supplement-0914-uninstall.yml'
+          )
+          $unexpected = @($changed | Where-Object { $_ -notin $allowed })
+          if ($unexpected.Count -gt 0) {
+            throw "QA branch changes unexpected paths: $($unexpected -join ', ')"
+          }
+          if ($changed.Count -ne $allowed.Count) {
+            throw "QA branch must add exactly the two QA files; it changes: $($changed -join ', ')"
+          }
+          Write-Host 'QA branch differs from 5e5ec9a by exactly the workflow and harness.'
+          exit 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Download immutable unsigned and static-QA artifacts by ID
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          $repo = 'hatermedia/clipper'
+
+          $unsignedDir = Join-Path $env:RUNNER_TEMP 'unsigned'
+          $staticDir = Join-Path $env:RUNNER_TEMP 'static'
+          Remove-Item -LiteralPath $unsignedDir -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $staticDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $unsignedDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $staticDir | Out-Null
+
+          $unsignedId = '16603676681'
+          $staticId = '16603677044'
+          $unsignedMetaText = (& gh api "repos/$repo/actions/artifacts/$unsignedId" 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $unsignedMetaText) {
+            throw "Could not read the immutable unsigned artifact metadata ($LASTEXITCODE)."
+          }
+          $unsignedMeta = $unsignedMetaText | ConvertFrom-Json
+          if ([string]$unsignedMeta.id -cne $unsignedId) { throw "Artifact id is $($unsignedMeta.id), expected $unsignedId." }
+          if ([string]$unsignedMeta.name -cne 'clipper-0.9.14-full-only-unsigned') { throw "Unexpected artifact name '$($unsignedMeta.name)'." }
+          if ($unsignedMeta.expired -ne $false) { throw 'The immutable unsigned artifact is expired.' }
+          if ([string]$unsignedMeta.digest -cne 'sha256:c12640b783b447fd12a69328bd08427bb05f5c6d756b0d766e1f1db850ec741a') { throw "Unexpected unsigned artifact digest '$($unsignedMeta.digest)'." }
+          if ([string]$unsignedMeta.workflow_run.id -cne '48941688288') { throw "Unexpected unsigned workflow run id '$($unsignedMeta.workflow_run.id)'." }
+          if ([string]$unsignedMeta.workflow_run.head_sha -cne '70cef4d0001ed37e5b5748b256c138d5040eedb8') { throw "Unexpected unsigned source commit '$($unsignedMeta.workflow_run.head_sha)'." }
+
+          $staticMetaText = (& gh api "repos/$repo/actions/artifacts/$staticId" 2>$null | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or -not $staticMetaText) {
+            throw "Could not read the immutable static-QA artifact metadata ($LASTEXITCODE)."
+          }
+          $staticMeta = $staticMetaText | ConvertFrom-Json
+          if ([string]$staticMeta.id -cne $staticId) { throw "Artifact id is $($staticMeta.id), expected $staticId." }
+          if ([string]$staticMeta.name -cne 'clipper-0.9.14-full-only-qa') { throw "Unexpected static artifact name '$($staticMeta.name)'." }
+          if ($staticMeta.expired -ne $false) { throw 'The immutable static QA artifact is expired.' }
+          if ([string]$staticMeta.digest -cne 'sha256:8f50a1c6ac0ef9833352406ea03f5da9059f2f2df0ab77c5cf7e157ba49d3cd1') { throw "Unexpected static artifact digest '$($staticMeta.digest)'." }
+          if ([string]$staticMeta.workflow_run.id -cne '48943322598') { throw "Unexpected static workflow run id '$($staticMeta.workflow_run.id)'." }
+          if ([string]$staticMeta.workflow_run.head_sha -cne '70cef4d0001ed37e5b5748b256c138d5040eedb8') { throw "Unexpected static source commit '$($staticMeta.workflow_run.head_sha)'." }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($pair in @(
+            @($unsignedId, $unsignedMeta.digest, $unsignedMeta.size_in_bytes, $unsignedDir),
+            @($staticId, $staticMeta.digest, $staticMeta.size_in_bytes, $staticDir)
+          )) {
+            $id = [string]$pair[0]
+            $expectedDigest = [string]$pair[1]
+            $expectedBytes = [int64]$pair[2]
+            $destination = [string]$pair[3]
+            $zip = Join-Path $env:RUNNER_TEMP "artifact-$id.zip"
+            $url = "https://api.github.com/repos/$repo/actions/artifacts/$id/zip"
+            & curl.exe -fsSL --retry 3 --retry-delay 5 -H "Authorization: Bearer $env:GH_TOKEN" -H "Accept: application/vnd.github+json" -o $zip $url
+            if ($LASTEXITCODE -ne 0) { throw "Could not download artifact $id ($LASTEXITCODE)." }
+            $actualBytes = [int64](Get-Item -LiteralPath $zip).Length
+            if ($actualBytes -ne $expectedBytes) { throw "Artifact $id zip size is $actualBytes, expected $expectedBytes." }
+            $actualDigest = 'sha256:' + (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actualDigest -cne $expectedDigest) { throw "Artifact $id zip digest is $actualDigest, expected $expectedDigest." }
+            [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $destination)
+            Remove-Item -LiteralPath $zip -Force
+            Write-Host "Verified immutable artifact $id ($actualBytes bytes, $actualDigest) and extracted it read-only."
+          }
+          Remove-Item Env:\GH_TOKEN -ErrorAction SilentlyContinue
+          exit 0
+
+      - name: Run exact signed install, uninstall and sentinel proof
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $harness = Join-Path $env:GITHUB_WORKSPACE '.github\release\qa-supplement-0914\run.ps1'
+          if (-not (Test-Path -LiteralPath $harness -PathType Leaf)) {
+            throw "Supplemental harness is missing: $harness"
+          }
+          $outDir = Join-Path $env:RUNNER_TEMP 'qa-supplement'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & pwsh -NoProfile -NonInteractive -File $harness `
+            -BundleRoot (Join-Path $env:RUNNER_TEMP 'unsigned') `
+            -StaticRoot (Join-Path $env:RUNNER_TEMP 'static') `
+            -SourceRoot (Join-Path $env:GITHUB_WORKSPACE 'source') `
+            -OutDir $outDir
+          $code = $LASTEXITCODE
+          if ($code -ne 0) { throw "Supplemental packaged QA failed ($code); the original response remains failed." }
+          exit 0
+
+      - name: Summarize supplemental evidence
+        if: always()
+        shell: pwsh
+        run: |
+          $reportPath = Join-Path $env:RUNNER_TEMP 'qa-supplement\qa-supplement-report.json'
+          if (-not (Test-Path -LiteralPath $reportPath -PathType Leaf)) {
+            Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '- Supplemental packaged QA produced no report.'
+            exit 0
+          }
+          $report = Get-Content -LiteralPath $reportPath -Raw | ConvertFrom-Json
+          $lines = @(
+            '### Clipper 0.9.14 supplemental packaged QA',
+            '',
+            "- Result: **$($report.passed)**",
+            "- Original failed response run: `$($report.original_failed_run_id)` (unchanged)",
+            "- Version: `$($report.version)` / mode `$($report.mode)` / tag `$($report.release_tag)`",
+            "- Source commit: `$($report.source_commit)`",
+            "- Installer: `$($report.installer_sha256)`",
+            "- Manifest: `$($report.manifest_sha256)` ($($report.manifest_file_count) files)",
+            "- Signature file SHA-256: `$($report.signature_file_sha256)`",
+            '',
+            '| Check | Result |',
+            '| --- | --- |'
+          )
+          foreach ($name in $report.checks.PSObject.Properties.Name) {
+            $lines += "| $name | $($report.checks.$name) |"
+          }
+          if ($report.failures.Count -gt 0) {
+            $lines += ''
+            $lines += 'Failures:'
+            foreach ($failure in $report.failures) { $lines += "- $failure" }
+          }
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
+          exit 0
+
+      - name: Upload supplemental QA evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: clipper-0.9.14-full-only-qa-supplement-packaged
+          path: ${{ runner.temp }}/qa-supplement
+          if-no-files-found: warn
+          retention-days: 30
