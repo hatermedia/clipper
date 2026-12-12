@@ -199,6 +199,99 @@ function Assert-PayloadParity {
     if ($LASTEXITCODE -ne 0) { throw "$Label payload does not match the signed manifest (exit code $LASTEXITCODE)." }
 }
 
+# Returns the payload-managed files described by the authenticated target
+# manifest that still exist under $Root. $ManifestPath is a path, never a parsed
+# object: read the exact bytes whose SHA-256 was authenticated above and validate
+# them with the updater's constrained loader (schema, sorted/unique Windows-safe
+# relative paths, sizes and hashes). An empty or unrelated manifest is a hard
+# failure, not an empty leftover set. Only Uninstall.exe, the single
+# installer-generated file, is excluded from the managed set.
+function Get-ManifestLeftovers {
+    param(
+        [Parameter(Mandatory = $true)][string]$ManifestPath,
+        [Parameter(Mandatory = $true)][string]$ExpectedSha256,
+        [Parameter(Mandatory = $true)][string]$ExpectedVersion,
+        [Parameter(Mandatory = $true)][string]$Root
+    )
+    Assert-True (Test-Path -LiteralPath $ManifestPath -PathType Leaf) "The authenticated payload manifest is missing: $ManifestPath"
+    Assert-Hex64 $ExpectedSha256 'TargetManifestSha256'
+    Assert-True (Test-Path -LiteralPath $Root -PathType Container) "The uninstall proof root is missing: $Root"
+
+    # Keep the program free of double quotes so Windows PowerShell 5.1 and
+    # PowerShell 7 both pass it to python -c as one unchanged argument.
+    $program = @'
+import hashlib, json, sys
+from pathlib import Path
+
+def emit_error(message):
+    print(json.dumps({'error': str(message)}, separators=(',', ':'), ensure_ascii=True))
+    raise SystemExit(2)
+
+try:
+    sys.path.insert(0, sys.argv[3])
+    from clipper.update_manifest import load_manifest_bytes, manifest_digest
+    raw = Path(sys.argv[1]).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    expected = sys.argv[2].lower()
+    if digest != expected:
+        emit_error('manifest bytes changed after authentication: expected %s, found %s' % (expected, digest))
+    manifest = load_manifest_bytes(raw)
+    if manifest_digest(manifest) != digest:
+        emit_error('manifest is not in canonical form')
+    files = manifest['files']
+    print(json.dumps({
+        'schema': manifest['schema'],
+        'product': manifest.get('product'),
+        'version': manifest.get('version'),
+        'file_count': manifest.get('file_count'),
+        'total_bytes': manifest.get('total_bytes'),
+        'size_sum': sum(entry['size'] for entry in files),
+        'manifest_digest': digest,
+        'paths': [entry['path'] for entry in files],
+    }, separators=(',', ':'), ensure_ascii=True))
+except SystemExit:
+    raise
+except BaseException as exc:
+    emit_error(exc)
+'@
+    $raw = & $script:Python -c $program $ManifestPath $ExpectedSha256 (Join-Path $script:RepoRoot 'src')
+    $exitCode = $LASTEXITCODE
+    $text = (@($raw | ForEach-Object { [string]$_ })) -join "`n"
+    if ($exitCode -ne 0) {
+        $detail = $text.Trim()
+        try {
+            $readerError = $text | ConvertFrom-Json
+            if ($readerError.error) { $detail = [string]$readerError.error }
+        }
+        catch { }
+        if (-not $detail) { $detail = "manifest reader exited with code $exitCode and no diagnostic" }
+        throw "The authenticated payload manifest cannot prove uninstall: $detail"
+    }
+    try {
+        $manifestData = $text | ConvertFrom-Json
+    }
+    catch {
+        throw "The authenticated payload manifest reader returned unreadable JSON: $($_.Exception.Message)"
+    }
+    Assert-True ([int]$manifestData.schema -eq 1) 'The authenticated payload manifest has an unsupported schema.'
+    Assert-True ([string]$manifestData.product -ceq 'Clipper') 'The authenticated payload manifest is not a Clipper payload manifest.'
+    Assert-True ([string]$manifestData.version -ceq $ExpectedVersion) "The authenticated payload manifest is for version '$($manifestData.version)', not $ExpectedVersion."
+    $paths = @($manifestData.paths)
+    Assert-True ([int]$manifestData.file_count -ge 1) 'The authenticated payload manifest is empty; refusing to treat it as an uninstall proof.'
+    Assert-True ($paths.Count -eq [int]$manifestData.file_count) 'The authenticated payload manifest file count does not match its file list.'
+    Assert-True ([int64]$manifestData.total_bytes -eq [int64]$manifestData.size_sum) 'The authenticated payload manifest byte total does not match its file list.'
+    Assert-True ([string]$manifestData.manifest_digest -ceq $ExpectedSha256) 'The authenticated payload manifest digest changed before the uninstall proof.'
+    $managed = @($paths | Where-Object { $_ -cne 'Uninstall.exe' })
+    Assert-True ($managed.Count -gt 0) 'The authenticated payload manifest lists no managed files; refusing to pass uninstall vacuously.'
+    $remaining = @()
+    foreach ($relative in $managed) {
+        if (Test-Path -LiteralPath (Join-Path $Root ($relative -replace '/', '\'))) {
+            $remaining += $relative
+        }
+    }
+    return $remaining
+}
+
 function Get-SentinelMap {
     param([string[]]$Relative, [string]$Root)
     $map = @{}
@@ -684,8 +777,8 @@ try {
     if ($uninstallProcs.Count -gt 0) {
         throw "An uninstaller process was still running after 300 seconds: $($uninstallProcs[0].ProcessName)."
     }
-    $managed = @($manifest.files | ForEach-Object { [string]$_.path } | Where-Object { $_ -notin @('Uninstall.exe') })
-    $remaining = @($managed | Where-Object { Test-Path -LiteralPath (Join-Path $script:InstallDir ($_ -replace '/', '\')) })
+    Write-QaLog 'Verifying no payload-managed file survived uninstall (constrained signed manifest)'
+    $remaining = @(Get-ManifestLeftovers -ManifestPath $manifest -ExpectedSha256 $script:TargetManifestSha256 -ExpectedVersion $Version -Root $script:InstallDir)
     if ($remaining.Count -gt 0) {
         throw "Uninstall left payload-managed files behind: $($remaining | Select-Object -First 5 | ForEach-Object { $_ })"
     }
