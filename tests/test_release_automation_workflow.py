@@ -1,16 +1,21 @@
-"""Static contracts for the no-key future manual release automation.
+"""Static and synthetic contracts for the no-key future manual release automation.
 
-These tests inspect the workflow/script source. They never build, sign, install,
-publish, contact GitHub, or read a real key. Both the full-only and compact
-packaged QA harnesses are committed; publication fails closed unless the exact
-signing response provenance, API identity, digests and every required check are
-proven.
+These tests inspect the workflow/script source and run one isolated synthetic
+PowerShell identity check. They never build, sign, install, publish, contact
+GitHub, or read a real key. Both the full-only and compact packaged QA harnesses
+are committed; publication fails closed unless the exact signing response
+provenance, API identity, digests and every required check are proven.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOWS = ROOT / ".github" / "workflows"
@@ -18,6 +23,7 @@ RELEASE_DIR = ROOT / ".github" / "release"
 FUTURE = WORKFLOWS / "release-future.yml"
 PUBLISH = WORKFLOWS / "release-publish.yml"
 EXISTING = WORKFLOWS / "release.yml"
+POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 
 
 def _read(path: Path) -> str:
@@ -515,6 +521,15 @@ def test_publication_is_separate_manual_protected_and_never_clobbers() -> None:
         ".github/workflows/release-sign-response.yml",
         "release-future",
         ".github/workflows/release-future.yml",
+        "actions/workflows/release-sign-response.yml",
+        "actions/workflows/release-future.yml",
+        "response-workflow.json",
+        "build-workflow.json",
+        "Assert-RunWorkflowIdentity",
+        "Test-ExactRunPath",
+        "workflow_id",
+        "[string]$Run.workflow_id -cne [string]$Workflow.id",
+        "[string]$Workflow.name -cne $ExpectedName",
         "repository.full_name",
         "workflow_dispatch",
         "status",
@@ -598,33 +613,51 @@ def test_publication_accepts_real_canonical_run_paths_and_exact_main_suffix() ->
         workflow, "Verify published signing response run and artifact API identity"
     )
 
-    # Real canonical response/build run paths from the Actions runs API.
+    # Real canonical response/build run paths and the authoritative workflow
+    # registry identity (id/name/path) are pinned in both places.
     assert ".github/workflows/release-sign-response.yml" in run_check
     assert ".github/workflows/release-future.yml" in run_check
+    assert "function Test-ExactRunPath" in run_check
+    assert "function Assert-RunWorkflowIdentity" in run_check
     assert (
-        '[string]$run.path -cne $responseWorkflowPath -and '
-        '[string]$run.path -cne "$responseWorkflowPath@refs/heads/main"'
+        'return ($Value -ceq $WorkflowPath -or '
+        '$Value -ceq "$WorkflowPath@refs/heads/main")'
     ) in run_check
-    assert (
-        '[string]$build.path -cne $buildWorkflowPath -and '
-        '[string]$build.path -cne "$buildWorkflowPath@refs/heads/main"'
-    ) in run_check
+    for line in (
+        "Assert-RunWorkflowIdentity $run $responseWorkflow "
+        "'.github/workflows/release-sign-response.yml' 'release-sign-response' "
+        "'The response run'",
+        "Assert-RunWorkflowIdentity $build $buildWorkflow "
+        "'.github/workflows/release-future.yml' 'release-future' "
+        "'The original build run'",
+    ):
+        assert line in run_check, line
+    assert "[string]$Run.workflow_id -cne [string]$Workflow.id" in run_check
     assert "repository.full_name" in run_check
 
     assert "function Test-ExactRunPath" in script
+    assert "function Assert-RunWorkflowIdentity" in script
     assert (
         'return ($Value -ceq $WorkflowPath -or '
         '$Value -ceq "$WorkflowPath@refs/heads/main")'
     ) in script
-    assert (
-        "Test-ExactRunPath ([string]$responseRun.path) "
-        "'.github/workflows/release-sign-response.yml'"
-    ) in script
-    assert (
-        "Test-ExactRunPath ([string]$buildRun.path) "
-        "'.github/workflows/release-future.yml'"
-    ) in script
+    for line in (
+        "Assert-RunWorkflowIdentity -Run $responseRun -Workflow $responseWorkflow "
+        "-WorkflowPath '.github/workflows/release-sign-response.yml' "
+        "-ExpectedName 'release-sign-response' -Label 'Published response'",
+        "Assert-RunWorkflowIdentity -Run $buildRun -Workflow $buildWorkflow "
+        "-WorkflowPath '.github/workflows/release-future.yml' "
+        "-ExpectedName 'release-future' -Label 'Original build'",
+    ):
+        assert line in script, line
+    assert "[string]$Run.workflow_id -ceq [string]$Workflow.id" in script
     assert "repository.full_name" in script
+
+    # The live API reports the custom run title in `run.name`; never compare it
+    # to the registry workflow name (the deterministic live failure).
+    for text in (run_check, script):
+        assert "$run.name -cne 'release-sign-response'" not in text
+        assert "$build.name -cne 'release-future'" not in text
 
     # No forced suffix-only check or wildcard ref may remain in either place.
     assert "release-sign-response.yml@refs/heads/main'" not in run_check
@@ -634,6 +667,77 @@ def test_publication_accepts_real_canonical_run_paths_and_exact_main_suffix() ->
     for forbidden in ("refs/heads/dev", "refs/tags/", "release-sign-response.yml*"):
         assert forbidden not in run_check
         assert forbidden not in script
+
+
+def test_publisher_run_identity_helper_accepts_live_shape_and_rejects_wrong_registry(
+    tmp_path: Path,
+) -> None:
+    """Synthetic regression for run 48889983778's custom REST `name` shape.
+
+    The live run reports its custom title in `run.name`; identity comes from the
+    workflow registry id/name/path. A wrong workflow id or path must still fail
+    even though the custom display title is correct.
+    """
+    if os.name != "nt" or not POWERSHELL:
+        pytest.skip("the publisher identity helper runs on the Windows release runner")
+    script = _read(RELEASE_DIR / "publish-release.ps1")
+    start = script.index("function Test-ExactRunPath {")
+    end = script.index("\n}\n", script.index("function Assert-RunWorkflowIdentity {")) + len("\n}\n")
+    helpers = script[start:end]
+    harness = f"""
+$ErrorActionPreference = 'Stop'
+function Assert-True([bool]$Condition, [string]$Message) {{
+    if (-not $Condition) {{ throw $Message }}
+}}
+{helpers}
+$path = '.github/workflows/release-future.yml'
+$cases = @(
+    [pscustomobject]@{{ name='live_shape'; ok=$true; run_id=777; run_path=$path; wf_id=777; wf_name='release-future'; wf_path=$path }},
+    [pscustomobject]@{{ name='exact_main_suffix'; ok=$true; run_id=777; run_path="$path@refs/heads/main"; wf_id=777; wf_name='release-future'; wf_path=$path }},
+    [pscustomobject]@{{ name='wrong_run_workflow_id'; ok=$false; run_id=778; run_path=$path; wf_id=777; wf_name='release-future'; wf_path=$path }},
+    [pscustomobject]@{{ name='wrong_registry_path'; ok=$false; run_id=777; run_path=$path; wf_id=777; wf_name='release-future'; wf_path='.github/workflows/release.yml' }},
+    [pscustomobject]@{{ name='wrong_registry_name'; ok=$false; run_id=777; run_path=$path; wf_id=777; wf_name='release'; wf_path=$path }},
+    [pscustomobject]@{{ name='wrong_run_path'; ok=$false; run_id=777; run_path='.github/workflows/release.yml@refs/heads/main'; wf_id=777; wf_name='release-future'; wf_path=$path }}
+)
+foreach ($case in $cases) {{
+    $run = [pscustomobject]@{{
+        workflow_id = $case.run_id
+        path = $case.run_path
+        display_title = 'Clipper release request 297e0bc4231b73a4b3a7403f9f169f13'
+    }}
+    $workflow = [pscustomobject]@{{
+        id = $case.wf_id
+        name = $case.wf_name
+        path = $case.wf_path
+    }}
+    $threw = $false
+    try {{
+        Assert-RunWorkflowIdentity -Run $run -Workflow $workflow -WorkflowPath $path -ExpectedName 'release-future' -Label 'Original build'
+    }}
+    catch {{
+        $threw = $true
+    }}
+    if ($threw -eq [bool]$case.ok) {{
+        throw "identity case '$($case.name)' accepted=$(-not $threw) but expected $($case.ok)."
+    }}
+}}
+Write-Host 'publisher identity helper synthetic cases ok'
+"""
+    harness_path = tmp_path / "publisher-identity.ps1"
+    harness_path.write_text(harness, encoding="utf-8")
+    result = subprocess.run(
+        [
+            POWERSHELL,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness_path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_publication_requires_exact_writer_tooling_block_and_preflight() -> None:

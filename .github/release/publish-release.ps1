@@ -82,8 +82,10 @@ $packagedQaPath = Join-Path $QaDir 'qa-packaged-report.json'
 $responseRunPath = Join-Path $ApiDir 'response-run.json'
 $responseJobsPath = Join-Path $ApiDir 'response-jobs.json'
 $responseArtifactsPath = Join-Path $ApiDir 'response-artifacts.json'
+$responseWorkflowJsonPath = Join-Path $ApiDir 'response-workflow.json'
 $buildRunPath = Join-Path $ApiDir 'build-run.json'
 $buildArtifactsPath = Join-Path $ApiDir 'build-artifacts.json'
+$buildWorkflowJsonPath = Join-Path $ApiDir 'build-workflow.json'
 
 function Assert-StrictTrue {
     param($Value, [string]$Message)
@@ -135,6 +137,16 @@ function Test-ExactRunPath {
     return ($Value -ceq $WorkflowPath -or $Value -ceq "$WorkflowPath@refs/heads/main")
 }
 
+function Assert-RunWorkflowIdentity {
+    param($Run, $Workflow, [string]$WorkflowPath, [string]$ExpectedName, [string]$Label)
+    Assert-True ($null -ne $Workflow) "$Label workflow registry metadata is missing."
+    Assert-True ([string]$Workflow.id -cmatch '^[1-9][0-9]*$') "$Label workflow registry id is not positive numeric."
+    Assert-True ([string]$Workflow.name -ceq $ExpectedName) "$Label workflow registry name is not '$ExpectedName'."
+    Assert-True ([string]$Workflow.path -ceq $WorkflowPath) "$Label workflow registry path is not the canonical '$WorkflowPath'."
+    Assert-True (Test-ExactRunPath ([string]$Run.path) $WorkflowPath) "$Label run path is not the canonical '$WorkflowPath' or its exact main ref suffix."
+    Assert-True ([string]$Run.workflow_id -ceq [string]$Workflow.id) "$Label run does not belong to the '$ExpectedName' workflow registry id $($Workflow.id)."
+}
+
 # ---------------------------------------------------------------------------
 # The published run and every artifact it exposes must be the exact response.
 # GitHub run permissions are not exposed by the API, so the read-only response
@@ -143,12 +155,19 @@ function Test-ExactRunPath {
 $responseRun = Read-JsonFile $responseRunPath
 $responseJobs = Read-JsonFile $responseJobsPath
 $responseArtifacts = Read-JsonFile $responseArtifactsPath
+$responseWorkflow = Read-JsonFile $responseWorkflowJsonPath
 $buildRun = Read-JsonFile $buildRunPath
 $buildArtifacts = Read-JsonFile $buildArtifactsPath
+$buildWorkflow = Read-JsonFile $buildWorkflowJsonPath
 
 Assert-True ([string]$responseRun.id -ceq $ResponseRunId) "The response run API returned a different run id."
-Assert-True ([string]$responseRun.name -ceq 'release-sign-response') "The published run is not release-sign-response."
-Assert-True (Test-ExactRunPath ([string]$responseRun.path) '.github/workflows/release-sign-response.yml') "The published run is not the canonical release-sign-response workflow path or its exact main ref suffix."
+# `run.name` is the workflow name only when `run-name:` is unset. Both
+# release-sign-response.yml and release-future.yml set deterministic custom
+# run titles, so the live API reports those titles in `run.name` and
+# `run.display_title`. The authoritative workflow identity is the registry
+# entry resolved by the canonical filename endpoint: exact numeric `id` plus
+# exact `name` and `path`.
+Assert-RunWorkflowIdentity -Run $responseRun -Workflow $responseWorkflow -WorkflowPath '.github/workflows/release-sign-response.yml' -ExpectedName 'release-sign-response' -Label 'Published response'
 Assert-True ([string]$responseRun.repository.full_name -ceq $repo) "The published response run belongs to a different repository."
 Assert-True ([string]$responseRun.event -ceq 'workflow_dispatch') "The published run is not a manual dispatch."
 Assert-True ([string]$responseRun.status -ceq 'completed') "The published run is not completed."
@@ -174,8 +193,7 @@ if ($null -ne $responseJobsNamed[0].PSObject.Properties['run_id']) {
 }
 
 Assert-True ([string]$buildRun.id -ceq $BuildRunId) "The original build run API returned a different run id."
-Assert-True ([string]$buildRun.name -ceq 'release-future') "The original run is not a release-future build."
-Assert-True (Test-ExactRunPath ([string]$buildRun.path) '.github/workflows/release-future.yml') "The original build run is not the canonical release-future workflow path or its exact main ref suffix."
+Assert-RunWorkflowIdentity -Run $buildRun -Workflow $buildWorkflow -WorkflowPath '.github/workflows/release-future.yml' -ExpectedName 'release-future' -Label 'Original build'
 Assert-True ([string]$buildRun.repository.full_name -ceq $repo) "The original build run belongs to a different repository."
 Assert-True ([string]$buildRun.event -ceq 'workflow_dispatch') "The original build run is not a manual dispatch."
 Assert-True ([string]$buildRun.status -ceq 'completed') "The original build run is not completed."

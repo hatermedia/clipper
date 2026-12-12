@@ -403,7 +403,10 @@ def _build_api(root: Path, commit: str, mode: str) -> Path:
                 {
                     "id": int(BUILD_RUN_ID),
                     "workflow_id": int(WORKFLOW_ID),
-                    "name": "release-future",
+                    # Live shape: because release-future.yml sets `run-name:`,
+                    # GitHub reports the custom title in both name and
+                    # display_title, not the workflow registry name.
+                    "name": f"Clipper release request {DISPATCH_NONCE}",
                     "path": ".github/workflows/release-future.yml",
                     "event": "workflow_dispatch",
                     "status": "completed",
@@ -1396,6 +1399,25 @@ METADATA_MUTATIONS = [
         lambda api: _rewrite_json(api / "run.json", lambda data: data.__setitem__("workflow_id", 778)),
     ),
     (
+        "workflow_name",
+        lambda api: _rewrite_json(
+            api / "workflow.json", lambda data: data.__setitem__("name", "release")
+        ),
+    ),
+    (
+        "workflow_path",
+        lambda api: _rewrite_json(
+            api / "workflow.json",
+            lambda data: data.__setitem__("path", ".github/workflows/release.yml"),
+        ),
+    ),
+    (
+        "workflow_id",
+        lambda api: _rewrite_json(
+            api / "workflow.json", lambda data: data.__setitem__("id", 778)
+        ),
+    ),
+    (
         "sign_request_missing",
         lambda api: _rewrite_json(
             api / "jobs.json",
@@ -2210,6 +2232,10 @@ def test_response_workflow_reads_the_exact_original_run_and_artifact() -> None:
         "ExpectedMaintainer",
         "release-future.yml@refs/heads/main",
         ".github/workflows/release-future.yml'",
+        "Test-ExactRunPath",
+        "$workflow.name -ceq 'release-future'",
+        "$run.workflow_id -ceq [string]$workflow.id",
+        "workflow registry id is not positive numeric",
         "The protected sign-request job did not succeed",
         "clipper-sign-request-$BuildRunId-1",
         "request.attestation.jsonl",
@@ -2219,6 +2245,11 @@ def test_response_workflow_reads_the_exact_original_run_and_artifact() -> None:
         "Exact main freeze",
     ):
         assert fragment in script, fragment
+
+    # The live API reports the custom run title in run.name; a literal workflow
+    # name comparison here is the deterministic live failure this test guards.
+    assert "$run.name -ceq 'release-future'" not in script
+    assert "Original run is not the release-future workflow" not in script
 
     assert "Main must not advance" in workflow
     assert "Exact main freeze" in workflow

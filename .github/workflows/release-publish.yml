@@ -293,12 +293,30 @@ jobs:
           Save-ApiJson 'response-artifacts.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_RESPONSE_RUN_ID/artifacts?per_page=100"
           Save-ApiJson 'build-run.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID"
           Save-ApiJson 'build-artifacts.json' "repos/$env:EXPECTED_REPOSITORY/actions/runs/$env:INPUT_BUILD_RUN_ID/artifacts?per_page=100"
+          Save-ApiJson 'response-workflow.json' "repos/$env:EXPECTED_REPOSITORY/actions/workflows/release-sign-response.yml"
+          Save-ApiJson 'build-workflow.json' "repos/$env:EXPECTED_REPOSITORY/actions/workflows/release-future.yml"
+
+          function Test-ExactRunPath([string]$Value, [string]$WorkflowPath) {
+            # The live Actions run API emits the canonical bare workflow path.
+            # Some documented/alternate shapes append the exact main ref.
+            return ($Value -ceq $WorkflowPath -or $Value -ceq "$WorkflowPath@refs/heads/main")
+          }
+          function Assert-RunWorkflowIdentity($Run, $Workflow, [string]$WorkflowPath, [string]$ExpectedName, [string]$Label) {
+            # `run.name` is the workflow name only when `run-name:` is unset.
+            # Both release workflows set deterministic custom run titles, so the
+            # authoritative identity is the registry id/name/path entry.
+            if ($null -eq $Workflow) { throw "$Label workflow registry metadata is missing." }
+            if ([string]$Workflow.id -cnotmatch '^[1-9][0-9]*$') { throw "$Label workflow registry id is not positive numeric." }
+            if ([string]$Workflow.name -cne $ExpectedName) { throw "$Label workflow registry name is not '$ExpectedName'." }
+            if ([string]$Workflow.path -cne $WorkflowPath) { throw "$Label workflow registry path is not the canonical '$WorkflowPath'." }
+            if (-not (Test-ExactRunPath ([string]$Run.path) $WorkflowPath)) { throw "$Label run path is not the canonical '$WorkflowPath' or its exact main ref suffix." }
+            if ([string]$Run.workflow_id -cne [string]$Workflow.id) { throw "$Label run does not belong to the '$ExpectedName' workflow registry id $($Workflow.id)." }
+          }
 
           $run = Get-Content (Join-Path $api 'response-run.json') -Raw | ConvertFrom-Json
+          $responseWorkflow = Get-Content (Join-Path $api 'response-workflow.json') -Raw | ConvertFrom-Json
           if ([string]$run.id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "The response run API returned a different run id." }
-          if ([string]$run.name -cne 'release-sign-response') { throw "Run $env:INPUT_RESPONSE_RUN_ID is not a release-sign-response run." }
-          $responseWorkflowPath = '.github/workflows/release-sign-response.yml'
-          if ([string]$run.path -cne $responseWorkflowPath -and [string]$run.path -cne "$responseWorkflowPath@refs/heads/main") { throw "The response run is not the canonical release-sign-response workflow path or its exact main ref suffix." }
+          Assert-RunWorkflowIdentity $run $responseWorkflow '.github/workflows/release-sign-response.yml' 'release-sign-response' 'The response run'
           if ([string]$run.repository.full_name -cne $env:EXPECTED_REPOSITORY) { throw "The response run belongs to a different repository." }
           if ([string]$run.event -cne 'workflow_dispatch') { throw "The response run is not a manual dispatch." }
           if ([string]$run.status -cne 'completed') { throw "The response run is not completed." }
@@ -323,10 +341,9 @@ jobs:
           if ($null -ne $responseJobs[0].PSObject.Properties['run_id'] -and [string]$responseJobs[0].run_id -cne $env:INPUT_RESPONSE_RUN_ID) { throw "The response job belongs to a different run." }
 
           $build = Get-Content (Join-Path $api 'build-run.json') -Raw | ConvertFrom-Json
+          $buildWorkflow = Get-Content (Join-Path $api 'build-workflow.json') -Raw | ConvertFrom-Json
           if ([string]$build.id -cne $env:INPUT_BUILD_RUN_ID) { throw "The original build run API returned a different run id." }
-          if ([string]$build.name -cne 'release-future') { throw "The original run is not a release-future build." }
-          $buildWorkflowPath = '.github/workflows/release-future.yml'
-          if ([string]$build.path -cne $buildWorkflowPath -and [string]$build.path -cne "$buildWorkflowPath@refs/heads/main") { throw "The original build run is not the canonical release-future workflow path or its exact main ref suffix." }
+          Assert-RunWorkflowIdentity $build $buildWorkflow '.github/workflows/release-future.yml' 'release-future' 'The original build run'
           if ([string]$build.repository.full_name -cne $env:EXPECTED_REPOSITORY) { throw "The original build run belongs to a different repository." }
           if ([string]$build.event -cne 'workflow_dispatch') { throw "The original build run is not a manual dispatch." }
           if ([string]$build.status -cne 'completed') { throw "The original build run is not completed." }

@@ -161,6 +161,14 @@ function Get-CertificateEnvironment {
     }
 }
 
+function Test-ExactRunPath {
+    param([string]$Value, [string]$WorkflowPath)
+    # The live GitHub Actions run API emits the canonical bare workflow path.
+    # Some documented/alternate shapes append the exact main ref. Accept only
+    # those two forms; never a different branch, tag or arbitrary suffix.
+    return ($Value -ceq $WorkflowPath -or $Value -ceq "$WorkflowPath@refs/heads/main")
+}
+
 function Test-DeploymentRef {
     param([string]$Ref)
     return ($Ref -ceq 'main' -or $Ref -ceq 'refs/heads/main')
@@ -225,16 +233,16 @@ if ($Stage -ceq 'request') {
     $artifacts = Read-JsonFile $ArtifactsJsonPath
 
     Assert-True ([string]$run.id -ceq $BuildRunId) "Original run id does not match build_run_id $BuildRunId."
-    Assert-True ([string]$run.name -ceq 'release-future') "Original run is not the release-future workflow."
+    # `run.name` is the workflow name only when `run-name:` is unset. This
+    # workflow sets a nonce title, so the live API reports that same title in
+    # both `run.name` and `run.display_title`. The authoritative workflow
+    # identity is the registry entry resolved by the canonical filename
+    # endpoint: exact numeric `id` plus exact `name` and `path`.
     # The live GET actions/runs/<id> response uses the canonical path without a
     # ref suffix. Older or alternate API shapes may append the exact main ref.
     # Either form is accepted only because head_branch, head_sha, workflow_id and
     # the event below are independently pinned.
-    $runPath = [string]$run.path
-    Assert-True (
-        $runPath -ceq '.github/workflows/release-future.yml' -or
-        $runPath -ceq '.github/workflows/release-future.yml@refs/heads/main'
-    ) "Original run workflow path is not the canonical release-future.yml or its exact main ref suffix."
+    Assert-True (Test-ExactRunPath ([string]$run.path) '.github/workflows/release-future.yml') "Original run workflow path is not the canonical release-future.yml or its exact main ref suffix."
     Assert-True ([string]$run.event -ceq 'workflow_dispatch') "Original run is not a manual dispatch."
     Assert-True ([string]$run.status -ceq 'completed') "Original run is not completed."
     Assert-True ([string]$run.conclusion -ceq 'success') "Original run did not succeed."
@@ -259,6 +267,7 @@ if ($Stage -ceq 'request') {
 
     Assert-True ([string]$workflow.name -ceq 'release-future') "The release-future workflow metadata has an unexpected name."
     Assert-True ([string]$workflow.path -ceq '.github/workflows/release-future.yml') "The release-future workflow metadata has an unexpected path."
+    Assert-True ([string]$workflow.id -cmatch '^[1-9][0-9]*$') "The release-future workflow registry id is not positive numeric."
     Assert-True ([string]$run.workflow_id -ceq [string]$workflow.id) "Original run does not belong to the release-future workflow id."
 
     Assert-True ([int]$jobs.total_count -le 100) "The original run has more jobs than this validator can enumerate."
