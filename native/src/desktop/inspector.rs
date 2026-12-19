@@ -855,7 +855,7 @@ fn audio_settings(
     for (i, clip) in scan.clips.iter().enumerate() {
         if (kept && clip.keep) || selected == Some(i) {
             available = available.max(clip.media.audio_tracks);
-            unknown |= clip.media.size_bytes == 0;
+            unknown |= !clip.media.audio_tracks_known;
         }
     }
     let caption = field(ui, "Export audio");
@@ -885,7 +885,7 @@ fn audio_settings(
     if unknown {
         help(
             ui,
-            "Imported scans lack track counts. Missing tracks fail at export.",
+            "Clipper checks imported recordings for the requested track at export.",
         );
     }
     if let Some(n) = export.audio_track {
@@ -904,16 +904,15 @@ fn audio_settings(
         }
     } else if available > 1 || unknown {
         let preview = current.map_or(String::new(), |clip| {
-            let tracks = clip.media.audio_tracks;
-            if tracks == 0 {
+            if !clip.media.can_select_audio(scan.settings.track) {
                 return "Preview is silent. ".into();
             }
-            let track = if scan.settings.track < tracks {
-                scan.settings.track + 1
+            let track = scan.settings.track + 1;
+            if clip.media.audio_tracks_known {
+                format!("Preview plays track {track}. ")
             } else {
-                1
-            };
-            format!("Preview plays track {track}. ")
+                format!("Preview uses track {track} if available. ")
+            }
         });
         ui.add(
             Label::new(
@@ -923,6 +922,13 @@ fn audio_settings(
         );
     } else if available == 0 {
         help(ui, "No audio in the selected recordings.");
+    } else if current.is_some_and(|clip| !clip.media.can_select_audio(scan.settings.track)) {
+        ui.add(
+            Label::new(
+                small("Preview is silent. Export includes all available audio.").color(CAUTION),
+            )
+            .wrap(),
+        );
     }
 }
 

@@ -132,13 +132,11 @@ impl Export {
     }
 
     /// Never substitute another track: it could contain a private conversation.
-    /// The 0.9 import has only has_audio, so let the strict FFmpeg map check it.
+    /// Unknown counts are checked again against the source before rendering.
     pub fn check_audio(&self, clip: &Clip) -> Result<()> {
-        if let Some(n) = self.audio_track
-            && clip.media.size_bytes != 0
-        {
+        if let Some(n) = self.audio_track {
             ensure!(
-                usize::from(n) <= clip.media.audio_tracks,
+                n > 0 && clip.media.can_select_audio(usize::from(n - 1)),
                 "{} has no audio track {n}. Choose another track or remove audio.",
                 label(&clip.source)
             );
@@ -465,14 +463,14 @@ fn attempt(
     );
     let verified = tools.probe(&temp, &job.stop)?;
     let expected = if options.mute {
-        Some(0)
+        0
     } else if options.audio_track.is_some() {
-        Some(1)
+        1
     } else {
-        (clip.media.size_bytes != 0).then_some(clip.media.audio_tracks)
+        clip.media.audio_tracks
     };
     ensure!(
-        expected.is_none_or(|n| verified.audio_tracks == n),
+        verified.audio_tracks == expected,
         "The exported audio track count is incorrect"
     );
     if let Some((w, h)) = options.format.dimensions() {
@@ -502,6 +500,17 @@ pub fn render(
     clip.validate()?;
     check_source(&clip.source, &clip.media)?;
     options.validate()?;
+    // 0.9 saved file size but no stream count. Probe the original, without
+    // mutating the imported review, before choosing an encoder or writing.
+    let mut probed;
+    let clip = if !clip.media.audio_tracks_known {
+        probed = clip.clone();
+        probed.media = tools.probe(&clip.source, &job.stop)?;
+        probed.validate()?;
+        &probed
+    } else {
+        clip
+    };
     options.check_audio(clip)?;
     let name = filename(clip, index, options)?;
     fs::create_dir_all(&options.folder).context("Could not create the export folder")?;

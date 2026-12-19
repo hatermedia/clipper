@@ -125,7 +125,7 @@ impl Profile {
     }
 
     fn read_scan(path: &Path, id: &str) -> Result<Scan> {
-        let record: Record = read_json(path, RECORD_LIMIT)?;
+        let mut record: Record = read_json(path, RECORD_LIMIT)?;
         ensure!(
             record.schema == 1
                 && record.scan.id == id
@@ -134,7 +134,12 @@ impl Profile {
             "Unsupported or damaged scan record"
         );
         record.scan.settings.validate()?;
-        for clip in &record.scan.clips {
+        for clip in &mut record.scan.clips {
+            // Native scans always used ffprobe. Earlier preview builds did
+            // not record whether the count came from a legacy presence flag.
+            if !record.scan.imported {
+                clip.media.audio_tracks_known = true;
+            }
             clip.validate()?;
         }
         Ok(record.scan)
@@ -560,6 +565,7 @@ fn legacy_scan(raw: &Value) -> Result<Scan> {
             height: info["height"].as_u64().unwrap_or(0) as u32,
             size_bytes: info["size_bytes"].as_u64().unwrap_or(0),
             audio_tracks: usize::from(info["has_audio"].as_bool().unwrap_or(false)),
+            audio_tracks_known: info["has_audio"].as_bool() == Some(false),
             video_codec: text(&info["video_codec"]),
             ..Default::default()
         };
@@ -640,6 +646,28 @@ fn legacy_scan(raw: &Value) -> Result<Scan> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn legacy_audio_presence_is_independent_of_recorded_file_size() {
+        for (flag, count, exact) in [
+            (json!(true), 1, false),
+            (json!(false), 0, true),
+            (Value::Null, 0, false),
+        ] {
+            let scan = legacy_scan(&json!({"files":[{
+                "path":"old.mp4",
+                "info":{"duration":10, "size_bytes":1024, "has_audio":flag},
+                "clips":[{"start":1,"end":4}]
+            }]}))
+            .unwrap();
+            let media = &scan.clips[0].media;
+            assert_eq!(media.audio_tracks, count);
+            assert_eq!(media.audio_tracks_known, exact);
+            assert_eq!(media.can_select_audio(31), !exact);
+            assert!(!media.can_select_audio(32));
+        }
+    }
+
     #[test]
     fn import_is_idempotent_and_never_mutates_original() {
         let temp = tempfile::tempdir().unwrap();

@@ -246,6 +246,7 @@ impl Tools {
                 .iter()
                 .filter(|s| s["codec_type"] == "audio")
                 .count(),
+            audio_tracks_known: true,
             video_codec: video["codec_name"].as_str().unwrap_or_default().to_owned(),
         })
     }

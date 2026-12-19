@@ -39,6 +39,7 @@ impl Screen {
                             duration: 90.,
                             width: 1280,
                             height: 720,
+                            audio_tracks_known: true,
                             ..Default::default()
                         },
                         start,
@@ -259,6 +260,40 @@ fn export_audio_previews_the_selected_track_and_blocks_missing_tracks() {
     assert_eq!(screen.app.preview_track(), Some(0));
     assert_eq!(screen.app.scan.as_ref().unwrap().settings.track, 0);
     assert!(screen.app.dirty_since.is_none());
+}
+
+#[test]
+fn preview_never_replaces_the_selected_scan_track_with_the_first_stream() {
+    let mut screen = Screen::review();
+    let scan = screen.app.scan.as_mut().unwrap();
+    scan.settings.track = 1;
+    for clip in &mut scan.clips {
+        clip.media.audio_tracks = 1;
+        clip.media.size_bytes = 42_000;
+    }
+    assert_eq!(screen.app.preview_track(), None);
+    screen.key(Key::E, Modifiers::COMMAND);
+    assert_eq!(screen.app.preview_track(), None);
+    // Show transport controls for one frame, without starting a decoder.
+    screen.app.tools = Some(clipper_core::media::Tools {
+        ffmpeg: "ffmpeg".into(),
+        ffprobe: "ffprobe".into(),
+    });
+    assert!(widget(&screen.frame(vec![]), "Silent").is_disabled());
+    screen.app.tools = None;
+    let scan = screen.app.scan.as_mut().unwrap();
+    scan.imported = true;
+    scan.clips[0].media.audio_tracks_known = false;
+    assert_eq!(screen.app.preview_track(), Some(1));
+    screen.click("All audio tracks");
+    screen.click("Track 3 only");
+    assert_eq!(screen.app.preview_track(), Some(2));
+    assert!(widget(&screen.frame(vec![]), "Export 8 kept").is_disabled());
+    screen.click("Current clip");
+    assert!(!widget(&screen.frame(vec![]), "Export current clip").is_disabled());
+    screen.click("Clip 2:");
+    assert_eq!(screen.app.preview_track(), None);
+    assert!(widget(&screen.frame(vec![]), "Export current clip").is_disabled());
 }
 
 #[test]

@@ -283,17 +283,47 @@ fn export_preserves_only_the_requested_audio_and_never_substitutes_a_track() -> 
     options.audio_track = Some(3);
     let error = export::render(&tools, &clip, 3, &options, &caps, &job).unwrap_err();
     assert!(error.to_string().contains("no audio track 3"));
-    // Imported history has only a legacy has_audio flag. The strict map
-    // must still reject a missing stream and accept a real second track.
-    clip.media.size_bytes = 0;
-    clip.media.audio_tracks = 1;
-    assert!(export::render(&tools, &clip, 3, &options, &caps, &job).is_err());
+    // Import the actual 0.9 shape: a nonzero file size and a presence flag.
+    // There may be more streams. Probing cannot rewrite the imported review.
+    let profile = Profile::isolated(root.path().join("native"));
+    let library = root.path().join("library.json");
+    let legacy = serde_json::json!({"schema":1,"scans":[{"files":[{
+        "path":clip.source,
+        "info":{"size_bytes":clip.media.size_bytes,"duration":clip.media.duration,"has_audio":true},
+        "clips":[{"start":clip.start,"end":clip.end,"peak":clip.peak}]
+    }]}]});
+    fs::write(&library, legacy.to_string())?;
+    assert_eq!(profile.import(&library, &job)?.imported, 1);
+    let id = profile.list()?.scans.remove(0).id;
+    let clip = profile.load(&id)?.clips.remove(0);
+    assert!(clip.media.size_bytes > 0 && !clip.media.audio_tracks_known);
+    let mut samples = 0;
+    let mut decode = |track| {
+        preview::audio(&tools, &clip, track, clip.start, &job.stop, |packet| {
+            samples += packet.len();
+            Ok(())
+        })
+    };
+    assert!(decode(2).is_err());
+    assert_eq!(samples, 0);
+    preview::audio(&tools, &clip, 1, clip.start, &job.stop, |packet| {
+        samples += packet.len();
+        Ok(())
+    })?;
+    assert!(samples > 40_000);
+    let error = export::render(&tools, &clip, 3, &options, &caps, &job).unwrap_err();
+    assert!(error.to_string().contains("no audio track 3"));
     options.audio_track = Some(2);
     let imported = export::render(&tools, &clip, 4, &options, &caps, &job)?;
     check(&imported.path, 0, 300., 800.)?;
     options.mute = true;
     assert!(options.validate().is_err());
-    assert_eq!(fs::read_dir(&options.folder)?.count(), 5);
+    options.mute = false;
+    options.audio_track = None;
+    let both = export::render(&tools, &clip, 5, &options, &caps, &job)?;
+    assert_eq!(tools.probe(&both.path, &job.stop)?.audio_tracks, 2);
+    assert_eq!(fs::read_dir(&options.folder)?.count(), 6);
+    assert!(!profile.load(&id)?.clips[0].media.audio_tracks_known);
     Ok(())
 }
 

@@ -402,15 +402,10 @@ impl Workbench {
             }
             if let Some(n) = export.audio_track {
                 let track = usize::from(n.checked_sub(1)?);
-                return (track < 32 && (track < media.audio_tracks || media.size_bytes == 0))
-                    .then_some(track);
+                return media.can_select_audio(track).then_some(track);
             }
         }
-        (media.audio_tracks > 0).then_some(if scan_track < media.audio_tracks {
-            scan_track
-        } else {
-            0
-        })
+        media.can_select_audio(scan_track).then_some(scan_track)
     }
 
     pub(super) fn seek(&mut self, at: f64, play: bool) {

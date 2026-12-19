@@ -223,10 +223,19 @@ pub struct Media {
     pub duration: f64,
     pub width: u32,
     pub height: u32,
+    /// The number of streams, or a lower bound when 0.9 supplied only has_audio.
     pub audio_tracks: usize,
+    pub audio_tracks_known: bool,
     pub video_codec: String,
     pub size_bytes: u64,
     pub modified_ms: u64,
+}
+
+impl Media {
+    /// Unknown counts go through the same strict stream map as probed files.
+    pub fn can_select_audio(&self, index: usize) -> bool {
+        index < 32 && (!self.audio_tracks_known || index < self.audio_tracks)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]

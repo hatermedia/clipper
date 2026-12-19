@@ -104,7 +104,7 @@ pub fn audio(
     mut emit: impl FnMut(Vec<f32>) -> Result<()> + Send,
 ) -> Result<()> {
     ensure!(
-        track < clip.media.audio_tracks || (clip.media.size_bytes == 0 && track < 32),
+        clip.media.can_select_audio(track),
         "Missing preview audio track"
     );
     let mut cmd = input(tools, clip, at)?;
