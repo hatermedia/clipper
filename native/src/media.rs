@@ -2,7 +2,7 @@
 //! a command line, a network request, or a filter expression.
 use crate::job::{self, Stop};
 use crate::model::{Media, label};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::env;
@@ -165,22 +165,39 @@ impl Tools {
             dirs.push(dir.join("bin"));
             dirs.push(dir.to_owned());
         }
+        if let Ok(profile) = crate::storage::Profile::discover() {
+            let package = crate::assets::Package::Ffmpeg;
+            if package.status(&profile).installed {
+                if let Some(pair) = Self::pair(&dirs) {
+                    return Ok(pair);
+                }
+                dirs.push(
+                    package
+                        .verify(&profile, &job::Job::default())
+                        .context("Run FFmpeg setup to repair the media tools")?,
+                );
+            }
+        }
         if let Some(base) = env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(base).join("Programs/Clipper/bin"));
         }
         if let Some(paths) = env::var_os("PATH") {
             dirs.extend(env::split_paths(&paths));
         }
+        Self::pair(&dirs).context(
+            "FFmpeg and ffprobe are missing. Use Set up FFmpeg, run `clipper setup --ffmpeg`, or set CLIPPER_FFMPEG_DIR."
+        )
+    }
+
+    fn pair(dirs: &[PathBuf]) -> Option<Self> {
         for dir in dirs.iter().filter(|dir| dir.is_absolute()) {
             let ffmpeg = dir.join(format!("ffmpeg{}", env::consts::EXE_SUFFIX));
             let ffprobe = dir.join(format!("ffprobe{}", env::consts::EXE_SUFFIX));
             if ffmpeg.is_file() && ffprobe.is_file() {
-                return Ok(Self { ffmpeg, ffprobe });
+                return Some(Self { ffmpeg, ffprobe });
             }
         }
-        bail!(
-            "FFmpeg and ffprobe are missing. Extract the entire portable ZIP, including bin, or set CLIPPER_FFMPEG_DIR."
-        )
+        None
     }
 
     pub fn ff(&self) -> Command {
@@ -262,12 +279,14 @@ impl Tools {
         Ok(data)
     }
 
-    /// One bounded decode per window instead of nine seeks, files and processes.
+    /// One bounded decode per window. Pin the first sample to time zero: after
+    /// a seek between frames, rounding the first positive PTS up otherwise
+    /// skips an entire sample interval (two seconds for a typical sheet).
     pub fn sheet(&self, path: &Path, start: f64, end: f64, stop: &Stop) -> Result<Vec<u8>> {
         local_file(path)?;
         let length = (end - start).max(0.1);
         let filter = format!(
-            "fps={:.8}:round=up,scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=3x2:nb_frames=6:padding=2:color=black",
+            "fps={:.8}:start_time=0:round=up,scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=3x2:nb_frames=6:padding=2:color=black",
             6. / length
         );
         let mut cmd = self.ff();

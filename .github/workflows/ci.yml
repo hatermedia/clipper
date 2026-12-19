@@ -9,6 +9,46 @@ permissions:
   contents: read
 
 jobs:
+  rust:
+    name: Rust / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    env:
+      CLIPPER_MEDIA_TESTS: "1"
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.94.1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux desktop and media dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+      - name: Windows media dependencies
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
+      - name: Rust toolchain
+        run: rustup toolchain install 1.94.1 --profile minimal --component rustfmt,clippy
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('Cargo.lock') }}
+      - name: Formatting
+        run: cargo fmt --all --check
+      - name: Lints, desktop, CLI and benchmarks
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Engine, UI and real media tests
+        run: cargo test --locked --workspace
+      - name: CLI without desktop dependencies
+        run: cargo check --locked --no-default-features --bin clipper
+
   test:
     runs-on: ubuntu-latest
     strategy:

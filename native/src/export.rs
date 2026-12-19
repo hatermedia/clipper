@@ -3,7 +3,8 @@
 use crate::hardware::{Capabilities, Codec, encode_args};
 use crate::job::{self, Job};
 use crate::media::{Tools, check_source, seconds};
-use crate::model::{Clip, Export, Format, Framing, Hardware, clock, label};
+use crate::model::{Clip, Export, Format, Framing, Hardware, Scan, clock, label};
+use crate::storage::Profile;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -20,8 +21,108 @@ pub struct Output {
     pub subtitles: Option<PathBuf>,
 }
 
+#[derive(Default, Debug, Serialize)]
+pub struct Batch {
+    pub outputs: Vec<Output>,
+    pub errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub cancelled: bool,
+}
+
+/// Publish one file at a time. Completed files and review history survive a
+/// later encoder failure or cancellation. Never publish the staging file.
+pub fn batch(
+    tools: &Tools,
+    profile: &Profile,
+    scan: &mut Scan,
+    indices: &[usize],
+    options: &Export,
+    job: &Job,
+) -> Result<Batch> {
+    ensure!(!indices.is_empty(), "Keep at least one clip to export");
+    options.validate()?;
+    ensure!(
+        indices.iter().all(|&i| i < scan.clips.len()),
+        "The clip selection changed. Select the clips again."
+    );
+    let mut report = Batch::default();
+    let caps = match options.capabilities(tools, &job.part(0., 0.05)) {
+        Ok(caps) => caps,
+        Err(e) => {
+            job.check()?;
+            report
+                .warnings
+                .push(format!("Could not test GPU encoders. Using CPU. {e:#}"));
+            Capabilities::default()
+        }
+    };
+    let mut save_history = true;
+    for (i, &index) in indices.iter().enumerate() {
+        if job.stop.cancelled() {
+            report.cancelled = true;
+            break;
+        }
+        let part = job.part(0.05, 1.).item(i, indices.len());
+        let clip = &mut scan.clips[index];
+        match render(tools, clip, index + 1, options, &caps, &part) {
+            Ok(output) => {
+                clip.exports.push(output.path.clone());
+                if !output.warning.is_empty() {
+                    report.warnings.push(output.warning.clone());
+                }
+                report.outputs.push(output);
+                if save_history && let Err(e) = profile.save(scan) {
+                    report.warnings.push(format!(
+                        "Video saved, but could not update the library. {e:#}"
+                    ));
+                    save_history = false;
+                }
+            }
+            Err(_) if job.stop.cancelled() => {
+                report.cancelled = true;
+                break;
+            }
+            Err(e) => report.errors.push(format!(
+                "Clip {} ({}): {e:#}",
+                index + 1,
+                label(&clip.source)
+            )),
+        }
+    }
+    Ok(report)
+}
+
 impl Export {
+    pub fn codec(&self) -> Codec {
+        if matches!(self.format, Format::Hevc | Format::VerticalHevc) {
+            Codec::Hevc
+        } else {
+            Codec::H264
+        }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.folder.as_os_str().is_empty(),
+            "Choose an export folder"
+        );
+        ensure!(
+            (12..=36).contains(&self.quality),
+            "Choose a quality between 12 and 36"
+        );
+        ensure!(
+            !self.subtitles || self.format != Format::Copy,
+            "Subtitle timing needs a precise cut. Choose H.264, HEVC or a resized format."
+        );
+        ensure!(
+            self.template.chars().count() <= 256,
+            "Shorten the filename template to 256 characters"
+        );
+        Ok(())
+    }
+
     pub fn capabilities(&self, tools: &Tools, job: &Job) -> Result<Capabilities> {
+        self.validate()?;
         if self.format == Format::Copy || self.hardware == Hardware::Cpu {
             Ok(Capabilities::default())
         } else {
@@ -31,6 +132,10 @@ impl Export {
 }
 
 pub fn filename(clip: &Clip, index: usize, options: &Export) -> Result<String> {
+    ensure!(
+        options.template.chars().count() <= 256,
+        "Shorten the filename template to 256 characters"
+    );
     let mut text = String::new();
     let mut rest = options.template.trim();
     while let Some((literal, after)) = rest.split_once('{') {
@@ -52,6 +157,14 @@ pub fn filename(clip: &Clip, index: usize, options: &Export) -> Result<String> {
             "index" | "index:02d" => format!("{index:02}"),
             "start" => clock(clip.start).replace(':', "-"),
             "end" => clock(clip.end).replace(':', "-"),
+            "peak" => clock(clip.peak).replace(':', "-"),
+            "duration" => clock(clip.duration()).replace(':', "-"),
+            "date" => time::OffsetDateTime::now_utc().date().to_string(),
+            "game" => clip
+                .source
+                .parent()
+                .and_then(Path::file_name)
+                .map_or_else(|| "game".into(), |s| s.to_string_lossy().into_owned()),
             "score" => clip.score.to_string(),
             "tag" => clip
                 .tags
@@ -70,6 +183,14 @@ pub fn filename(clip: &Clip, index: usize, options: &Export) -> Result<String> {
         "Unmatched bracket in the filename template"
     );
     text.push_str(rest);
+    if let Some((stem, ext)) = text.rsplit_once('.')
+        && crate::media::EXTENSIONS
+            .iter()
+            .any(|e| e.eq_ignore_ascii_case(ext))
+        && !stem.is_empty()
+    {
+        text.truncate(stem.len());
+    }
     let mut limit = 0;
     let mut safe: String = text
         .chars()
@@ -229,11 +350,7 @@ fn attempt(
         cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
         "copy"
     } else {
-        let codec = if options.format == Format::Hevc {
-            Codec::Hevc
-        } else {
-            Codec::H264
-        };
+        let codec = options.codec();
         cmd.args(["-vf", &video_filter(clip, options)]);
         encode_args(&mut cmd, codec, hw, options.quality);
         if codec == Codec::Hevc {
@@ -294,18 +411,11 @@ pub fn render(
     job.check()?;
     clip.validate()?;
     check_source(&clip.source, &clip.media)?;
-    ensure!(
-        !options.folder.as_os_str().is_empty(),
-        "Choose an export folder"
-    );
+    options.validate()?;
     let name = filename(clip, index, options)?;
     fs::create_dir_all(&options.folder).context("Could not create the export folder")?;
     let path = options.folder.canonicalize()?.join(name);
-    let codec = if options.format == Format::Hevc {
-        Codec::Hevc
-    } else {
-        Codec::H264
-    };
+    let codec = options.codec();
     let hw = if options.format == Format::Copy {
         Hardware::Cpu
     } else {
@@ -433,6 +543,32 @@ mod tests {
                 }
             )
             .is_err()
+        );
+    }
+    #[test]
+    fn vertical_hevc_uses_its_own_probe_and_copy_cannot_drift_from_captions() {
+        let mut opts = Export {
+            folder: "clips".into(),
+            subtitles: true,
+            ..Default::default()
+        };
+        assert!(opts.validate().is_err());
+        opts.format = Format::VerticalHevc;
+        opts.validate().unwrap();
+        assert_eq!(opts.codec(), Codec::Hevc);
+        assert_eq!(opts.format.dimensions(), Some((1080, 1920)));
+        opts.template = "{game}_{index:02d}_{peak}_{duration}_{tag}".into();
+        let clip = Clip {
+            source: "Rounds/clip.mp4".into(),
+            start: 1.,
+            peak: 3.,
+            end: 6.,
+            tags: "win, game".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            filename(&clip, 2, &opts).unwrap(),
+            "Rounds_02_00-03_00-05_win.mp4"
         );
     }
     #[test]

@@ -3,13 +3,19 @@
 use anyhow::{Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use clipper_core::{
+    ai,
+    assets::{self, Package},
     export,
     hardware::Capabilities,
-    job::Job,
+    job::{self, Job, Stop},
     media::Tools,
-    model::{Clip, Export, Format, Framing, Hardware, NAME_TEMPLATE},
+    model::{
+        Compute, Detection, Export, Format, Framing, Hardware, Mode, NAME_TEMPLATE, Speech, Vision,
+    },
+    scan,
+    storage::Profile,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser)]
 #[command(
@@ -27,9 +33,47 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Analyze files or folders. Results are saved to the local review library.
+    Scan(ScanArgs),
+    /// Export kept clips from an existing library scan.
+    Export {
+        /// Scan ID from `clipper library`.
+        id: String,
+        /// Only export this one-based clip number, regardless of keep state.
+        #[arg(long)]
+        clip: Option<usize>,
+        #[command(flatten)]
+        output: OutputArgs,
+    },
     /// Test video encoders with three real frames per codec and driver.
     #[command(alias = "gpu")]
     Doctor,
+    /// List available optional downloads, sizes, licenses and install status.
+    Models,
+    /// Download and check just the selected packages. See `models` for terms.
+    Setup {
+        /// Install a verified copy of FFmpeg and ffprobe in the native profile.
+        #[arg(long)]
+        ffmpeg: bool,
+        #[arg(long, value_enum)]
+        model: Option<Vision>,
+        #[arg(long, value_enum)]
+        compute: Option<Compute>,
+        #[arg(long, value_enum)]
+        speech: Option<Speech>,
+        /// Also install the LFM3 model for reaction audio.
+        #[arg(long)]
+        ears: bool,
+        /// Verify the existing installation without downloading.
+        #[arg(long)]
+        verify: bool,
+    },
+    /// List models on a loopback-only OpenAI-compatible server.
+    ServerModels { address: String },
+    /// Read a catalog or one complete scan by ID.
+    Library { id: Option<String> },
+    /// Copy the review history from a Clipper 0.9 library.json.
+    Import { library: PathBuf },
     /// Inspect an existing recording without decoding the whole file.
     Probe { source: PathBuf },
     /// Cut one interval, specified in seconds, without running a scan.
@@ -42,6 +86,115 @@ enum Action {
         #[command(flatten)]
         output: OutputArgs,
     },
+}
+
+#[derive(Args)]
+struct ScanArgs {
+    #[arg(required = true)]
+    inputs: Vec<PathBuf>,
+    /// signals: local audio/motion. director: managed model. server: loopback only.
+    #[arg(long, value_enum, default_value = "signals")]
+    mode: Mode,
+    #[arg(long, value_enum, default_value = "qwen")]
+    model: Vision,
+    #[arg(long, value_enum, default_value = "auto")]
+    compute: Compute,
+    #[arg(long, default_value = "http://127.0.0.1:1234")]
+    server: String,
+    #[arg(long, default_value = "")]
+    server_model: String,
+    /// Padding before the event, in seconds.
+    #[arg(long, default_value_t = 8.)]
+    before: f64,
+    /// Padding after the event, in seconds.
+    #[arg(long, default_value_t = 5.)]
+    after: f64,
+    /// More sensitive scans keep weaker events.
+    #[arg(long, default_value_t = 50)]
+    sensitivity: u8,
+    /// Maximum highlights per input file.
+    #[arg(long, default_value_t = 12)]
+    limit: usize,
+    #[arg(short, long)]
+    recursive: bool,
+    /// Exclude this output folder from recursive discovery.
+    #[arg(long)]
+    exclude: Option<PathBuf>,
+    /// Review every overlapping AI window in long recordings.
+    #[arg(long)]
+    thorough: bool,
+    #[arg(long)]
+    low_power: bool,
+    /// Allow AI work while a known game is running.
+    #[arg(long)]
+    ignore_games: bool,
+    /// Transcribe speech using a previously installed local model.
+    #[arg(long, value_enum)]
+    speech: Option<Speech>,
+    #[arg(long, default_value = "en")]
+    language: String,
+    /// Analyze reactions with LFM3 after selecting highlights.
+    #[arg(long)]
+    ears: bool,
+    /// One-based audio track for analysis.
+    #[arg(long, default_value_t = 1)]
+    track: usize,
+    /// AI editing preference or literal phrase to find in transcribed speech.
+    #[arg(long, default_value = "")]
+    focus: String,
+    /// Only print the scan JSON, without reading or changing the library.
+    #[arg(long)]
+    no_library: bool,
+}
+
+impl ScanArgs {
+    fn run(self, profile: &Profile, job: &Job) -> Result<()> {
+        let settings = Detection {
+            mode: self.mode,
+            model: self.model,
+            compute: self.compute,
+            server: self.server,
+            server_model: self.server_model,
+            before: self.before,
+            after: self.after,
+            sensitivity: self.sensitivity,
+            limit: self.limit,
+            recursive: self.recursive,
+            thorough: self.thorough,
+            low_power: self.low_power,
+            game_guard: !self.ignore_games,
+            transcribe: self.speech.is_some(),
+            speech: self.speech.unwrap_or_default(),
+            language: self.language,
+            ears: self.ears,
+            track: self
+                .track
+                .checked_sub(1)
+                .ok_or_else(|| anyhow::anyhow!("Audio tracks begin at 1"))?,
+            focus: self.focus,
+        };
+        let exclude = self.exclude.as_deref().unwrap_or_else(|| Path::new(""));
+        let mut result = scan::scan(
+            &Tools::locate()?,
+            profile,
+            &self.inputs,
+            exclude,
+            &settings,
+            &job.part(0., 0.98),
+        )?;
+        if !self.no_library {
+            profile.inherit(&mut result, job)?;
+            job.check()?;
+            profile.save(&mut result)?;
+        }
+        job.progress(1., "Scan complete");
+        print_json(&result)?;
+        ensure!(
+            result.errors.is_empty(),
+            "One or more files could not be scanned. See errors in the JSON report."
+        );
+        Ok(())
+    }
 }
 
 #[derive(Args)]
@@ -89,36 +242,132 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let job = Job::new(Default::default(), move |p, message| {
+    let stop = Stop::default();
+    let signal = stop.clone();
+    let runtime = job::runtime()?;
+    std::thread::spawn(move || {
+        if runtime.block_on(tokio::signal::ctrl_c()).is_ok() {
+            signal.cancel();
+        }
+    });
+    let job = Job::new(stop, move |p, message| {
         if !cli.quiet {
             eprintln!("{:3.0}%  {message}", p * 100.);
         }
     });
-    let tools = Tools::locate()?;
+    let profile = Profile::discover()?;
     match cli.action {
-        Action::Doctor => print_json(&Capabilities::probe(&tools, &job)?),
-        Action::Probe { source } => print_json(&tools.probe(&source.canonicalize()?, &job.stop)?),
+        Action::Scan(args) => args.run(&profile, &job),
+        Action::Export { id, clip, output } => {
+            let mut scan = profile.load(&id)?;
+            let selected = match clip {
+                Some(n) if n > 0 && n <= scan.clips.len() => vec![n - 1],
+                Some(_) => anyhow::bail!("Clip number is outside the scan"),
+                None => scan
+                    .clips
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, c)| c.keep.then_some(i))
+                    .collect(),
+            };
+            let report = export::batch(
+                &Tools::locate()?,
+                &profile,
+                &mut scan,
+                &selected,
+                &output.options(),
+                &job,
+            )?;
+            print_json(&report)?;
+            ensure!(!report.cancelled, "Export cancelled");
+            ensure!(
+                report.errors.is_empty(),
+                "Some clips could not be exported. See errors in the JSON report."
+            );
+            Ok(())
+        }
+        Action::Doctor => print_json(&Capabilities::probe(&Tools::locate()?, &job)?),
+        Action::Probe { source } => {
+            print_json(&Tools::locate()?.probe(&source.canonicalize()?, &job.stop)?)
+        }
+        Action::Library { id: None } => print_json(&profile.list()?),
+        Action::Library { id: Some(id) } => print_json(&profile.load(&id)?),
+        Action::Import { library } => print_json(&profile.import(&library, &job)?),
+        Action::Models => print_json(&assets::all(&profile)),
+        Action::ServerModels { address } => print_json(&ai::server_models(&address, &job.stop)?),
+        Action::Setup {
+            ffmpeg,
+            model,
+            compute,
+            speech,
+            ears,
+            verify,
+        } => {
+            let mut packages = Vec::new();
+            if ffmpeg {
+                packages.push(Package::Ffmpeg);
+            }
+            if model.is_some() || compute.is_some() || ears {
+                packages.push(Package::Runtime(assets::backend(
+                    &profile,
+                    compute.unwrap_or_default(),
+                )));
+            }
+            if let Some(model) = model {
+                packages.push(Package::Model(model));
+            }
+            if ears && model != Some(Vision::Lite) {
+                packages.push(Package::Model(Vision::Lite));
+            }
+            if let Some(speech) = speech {
+                packages.extend([Package::Whisper, Package::Speech(speech)]);
+            }
+            ensure!(
+                !packages.is_empty(),
+                "Choose --ffmpeg, --model, --compute, --speech or --ears. Run `clipper models` for details."
+            );
+            if verify {
+                for (i, package) in packages.iter().enumerate() {
+                    package.verify(&profile, &job.item(i, packages.len()))?;
+                }
+            } else {
+                if !cli.quiet {
+                    for pkg in &packages {
+                        let detail = pkg.status(&profile);
+                        if !detail.installed {
+                            eprintln!(
+                                "{}: {} / {} ({})",
+                                detail.name,
+                                assets::size(detail.bytes),
+                                detail.license,
+                                detail.terms
+                            );
+                        }
+                    }
+                }
+                assets::setup(&profile, &packages, &job)?;
+            }
+            print_json(
+                &packages
+                    .into_iter()
+                    .map(|p| p.status(&profile))
+                    .collect::<Vec<_>>(),
+            )
+        }
         Action::Cut {
             source,
             start,
             end,
             output,
         } => {
+            let tools = Tools::locate()?;
             ensure!(
                 start.is_finite() && end.is_finite() && start >= 0. && end > start,
                 "Use 0 <= start < end, in seconds"
             );
             let source = source.canonicalize()?;
             let media = tools.probe(&source, &job.stop)?;
-            let clip = Clip {
-                source,
-                media,
-                start,
-                end,
-                peak: start.midpoint(end),
-                keep: true,
-                ..Default::default()
-            };
+            let clip = scan::manual(source, media, start, end)?;
             let options = output.options();
             let caps = options.capabilities(&tools, &job.part(0., 0.1))?;
             print_json(&export::render(

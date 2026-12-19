@@ -46,17 +46,18 @@ macro_rules! choices {
     }
 }
 
-choices!(Mode, Director => "AI director", Signals => "Quick scan", Server => "Local server");
-choices!(Vision, Lite => "LFM3-Omni 2B", Qwen => "Qwen3.5 4B", Standard => "MiniCPM-o 4.5", Gemma => "Gemma 4 12B");
+choices!(Mode, Signals => "Quick scan", Director => "AI director", Server => "Local server");
+choices!(Vision, Qwen => "Qwen3.5 4B", Compact => "Qwen3.5 2B", Large => "Qwen3.5 9B", Lite => "LFM3-Omni 2B", Standard => "MiniCPM-o 4.5", Gemma => "Gemma 4 12B");
+choices!(Speech, Small => "Small multilingual", English => "Base English");
 choices!(Compute, Auto => "Automatic", Vulkan => "Vulkan / Radeon", Cuda => "NVIDIA CUDA", Cpu => "CPU");
 choices!(Hardware, Auto => "Automatic", Amf => "AMD AMF", Nvenc => "NVIDIA NVENC", Qsv => "Intel Quick Sync", Cpu => "CPU");
-choices!(Format, Copy => "Lossless cut", H264 => "H.264 MP4", Hevc => "HEVC MP4", Vertical => "Shorts / Reels / TikTok", Square => "Square", Landscape => "Landscape");
+choices!(Format, Copy => "Lossless cut", H264 => "H.264 MP4", Hevc => "HEVC MP4", Vertical => "Vertical / Shorts", VerticalHevc => "Vertical HEVC", Square => "Square", Landscape => "Landscape");
 choices!(Framing, Action => "Follow action", Center => "Center crop", Fit => "Fit full frame", Left => "Left focus", Right => "Right focus");
 
 impl Format {
     pub fn dimensions(self) -> Option<(u32, u32)> {
         match self {
-            Self::Vertical => Some((1080, 1920)),
+            Self::Vertical | Self::VerticalHevc => Some((1080, 1920)),
             Self::Square => Some((1080, 1080)),
             Self::Landscape => Some((1920, 1080)),
             _ => None,
@@ -68,6 +69,7 @@ impl Format {
             Self::H264 => "Source size, precise cuts, H.264 + AAC.",
             Self::Hevc => "Source size, precise cuts, HEVC + AAC.",
             Self::Vertical => "9:16, 1080 x 1920, H.264 + AAC.",
+            Self::VerticalHevc => "9:16, 1080 x 1920, HEVC + AAC.",
             Self::Square => "1:1, 1080 x 1080, H.264 + AAC.",
             Self::Landscape => "16:9, 1920 x 1080, H.264 + AAC.",
         }
@@ -90,6 +92,8 @@ pub struct Detection {
     pub low_power: bool,
     pub game_guard: bool,
     pub transcribe: bool,
+    pub speech: Speech,
+    pub language: String,
     pub ears: bool,
     pub focus: String,
     pub track: usize,
@@ -99,8 +103,8 @@ pub struct Detection {
 impl Default for Detection {
     fn default() -> Self {
         Self {
-            mode: Mode::Director,
-            model: Vision::Lite,
+            mode: Mode::Signals,
+            model: Vision::Qwen,
             compute: Compute::Auto,
             server: "http://127.0.0.1:1234".into(),
             server_model: String::new(),
@@ -112,6 +116,8 @@ impl Default for Detection {
             low_power: false,
             game_guard: true,
             transcribe: false,
+            speech: Speech::Small,
+            language: "en".to_string(),
             ears: false,
             focus: String::new(),
             track: 0,
@@ -122,6 +128,11 @@ impl Default for Detection {
 
 impl Detection {
     pub fn validate(&self) -> Result<()> {
+        crate::ai::loopback(&self.server)?;
+        ensure!(
+            self.server_model.len() <= 512 && !self.server_model.chars().any(char::is_control),
+            "Choose a valid local model name"
+        );
         ensure!(
             (1..=200).contains(&self.limit),
             "Choose between 1 and 200 highlights per file"
@@ -137,6 +148,18 @@ impl Detection {
             "Set at least one second of padding and at most 90 per side"
         );
         ensure!(self.track < 32, "Audio track must be between 1 and 32");
+        ensure!(
+            self.language == "auto"
+                || ((2..=3).contains(&self.language.len())
+                    && self.language.bytes().all(|c| c.is_ascii_lowercase())),
+            "Use a language code like en, fr or auto"
+        );
+        if self.transcribe && self.speech == Speech::English {
+            ensure!(
+                self.language == "en",
+                "Choose a multilingual speech model for other languages"
+            );
+        }
         ensure!(
             self.focus.chars().count() <= 240,
             "Shorten the search to 240 characters"
@@ -273,7 +296,11 @@ impl Clip {
 #[serde(default)]
 pub struct Scan {
     pub id: String,
+    pub revision: u64,
     pub created: String,
+    pub updated: String,
+    pub imported: bool,
+    pub backend: String,
     pub inputs: Vec<PathBuf>,
     pub settings: Detection,
     pub files: usize,

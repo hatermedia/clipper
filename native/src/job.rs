@@ -8,16 +8,41 @@ use std::sync::{
 };
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+
+pub fn runtime() -> Result<Runtime> {
+    Ok(tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?)
+}
+
+/// Keep a single future across checks. On cancellation the pending network
+/// operation is dropped, even when a server has stopped sending data.
+pub fn wait<T>(runtime: &Runtime, stop: &Stop, work: impl Future<Output = Result<T>>) -> Result<T> {
+    runtime.block_on(async {
+        let mut task = std::pin::pin!(work);
+        loop {
+            stop.check()?;
+            if let Ok(value) = tokio::time::timeout(Duration::from_millis(60), &mut task).await {
+                stop.check()?;
+                return value;
+            }
+        }
+    })
+}
 
 #[derive(Clone, Default)]
-pub struct Stop(Arc<AtomicBool>);
+pub struct Stop {
+    flag: Arc<AtomicBool>,
+    parent: Option<Arc<Stop>>,
+}
 
 impl Stop {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.flag.store(true, Ordering::Release);
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.flag.load(Ordering::Acquire) || self.parent.as_ref().is_some_and(|p| p.cancelled())
     }
     pub fn check(&self) -> Result<()> {
         ensure!(!self.cancelled(), "Cancelled");
@@ -67,6 +92,18 @@ impl Job {
     pub fn check(&self) -> Result<()> {
         self.stop.check()
     }
+
+    /// An interrupted part can be restarted without cancelling its parent.
+    /// Cancelling the parent always propagates, including during a retry.
+    pub(crate) fn interruptible(&self) -> Self {
+        Self {
+            stop: Stop {
+                parent: Some(Arc::new(self.stop.clone())),
+                ..Default::default()
+            },
+            ..self.clone()
+        }
+    }
 }
 
 pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
@@ -92,7 +129,7 @@ impl Drop for OwnedChild {
     }
 }
 
-fn last_error(mut reader: impl Read) -> String {
+pub(crate) fn last_error(mut reader: impl Read) -> String {
     // Drivers often put the only useful diagnosis (e.g. a missing AMF DLL)
     // before a cascade of generic filter and muxer failures.
     let mut first = Vec::with_capacity(2048);
@@ -217,6 +254,14 @@ pub fn run(cmd: &mut Command, stop: &Stop, secs: u64) -> Result<()> {
 /// Persist settings only after serialization and a successful flush. The
 /// temporary file lives on the same volume as the destination.
 pub fn store(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    store_limited(path, value, u64::MAX)
+}
+
+pub fn store_limited(
+    path: &std::path::Path,
+    value: &impl serde::Serialize,
+    limit: u64,
+) -> Result<()> {
     let dir = path.parent().context("Choose a folder for the file")?;
     std::fs::create_dir_all(dir)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
@@ -225,6 +270,10 @@ pub fn store(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()
         serde_json::to_writer(&mut writer, value)?;
         writer.flush()?;
     }
+    ensure!(
+        temp.as_file().metadata()?.len() <= limit,
+        "Record too large to save safely"
+    );
     temp.as_file().sync_all()?;
     temp.persist(path)
         .with_context(|| format!("Saving {}", path.display()))?;

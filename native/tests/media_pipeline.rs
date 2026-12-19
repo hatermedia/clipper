@@ -5,9 +5,18 @@ use clipper_core::{
     hardware::Capabilities,
     job::{self, Job},
     media::{self, Tools},
-    model::{Clip, Export, Format, Hardware, Line},
+    model::{Clip, Detection, Export, Format, Hardware, Line, Mode},
+    scan,
+    storage::Profile,
 };
-use std::{fs, path::Path};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
 
 fn ffmpeg() -> Option<Tools> {
     match Tools::locate() {
@@ -65,6 +74,44 @@ fn recording(tools: &Tools, folder: &Path) -> Result<Clip> {
 }
 
 #[test]
+fn contact_sheet_starts_at_the_requested_time_even_between_frames() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("steps.mp4");
+    let stop = Default::default();
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=320x180:r=10:d=14",
+        "-vf",
+        "drawbox=color=white:t=fill:enable='between(t,0,1)+between(t,9.5,11)'",
+        "-threads",
+        "2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+    ]);
+    job::run(cmd.arg(&source), &stop, 30)?;
+    for offset in [0., 0.017, 0.45] {
+        let bytes = tools.sheet(&source, offset, 12. + offset, &stop)?;
+        let sheet = image::load_from_memory(&bytes)?.into_luma8();
+        assert_eq!(sheet.dimensions(), (1252, 470));
+        for panel in 0..6 {
+            let luma = sheet.get_pixel(208 + panel % 3 * 418, 117 + panel / 3 * 236)[0];
+            assert_eq!(
+                luma > 200,
+                matches!(panel, 0 | 5),
+                "panel {panel}, seek {offset}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
     let Some(tools) = ffmpeg() else { return Ok(()) };
     let root = tempfile::tempdir()?;
@@ -113,5 +160,201 @@ fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
     fs::remove_file(&clip.source)?;
     assert!(export::render(&tools, &clip, 1, &options, &caps, &job).is_err());
     assert_eq!(fs::read_dir(options.folder)?.count(), 4);
+    Ok(())
+}
+
+#[test]
+fn real_peaks_reopen_rescan_and_export_only_kept_clips() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let source = root.path().join("Quiet then loud.mp4");
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:size=320x180:rate=12:duration=18",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=500:sample_rate=32000:duration=18",
+        "-af",
+        "volume=0:enable='not(between(t,3,5)+between(t,12,14))'",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "12",
+        "-c:a",
+        "aac",
+    ]);
+    let job = Job::default();
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    fs::write(root.path().join("unfinished.webm"), "not a video")?;
+    let output = Export {
+        folder: root.path().join("clips"),
+        format: Format::H264,
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    let options = Detection {
+        before: 1.5,
+        after: 1.5,
+        recursive: true,
+        ..Default::default()
+    };
+    let run = || {
+        scan::scan(
+            &tools,
+            &profile,
+            &[root.path().to_owned()],
+            &output.folder,
+            &options,
+            &job,
+        )
+    };
+    let mut original = run()?;
+    assert_eq!(original.files, 2);
+    assert_eq!(original.errors.len(), 1);
+    assert!(original.errors[0].contains("unfinished.webm"));
+    assert_eq!(original.clips.len(), 2);
+    for (clip, expected) in original.clips.iter().zip([3.0, 12.0]) {
+        assert!((clip.peak - expected).abs() < 1.);
+        assert_eq!(clip.reason, "Audio peak");
+    }
+    assert!(!profile.root.exists());
+    original.clips[0].keep = false;
+    original.clips[1].tags = "finish".into();
+    profile.save(&mut original)?;
+    let report = export::batch(&tools, &profile, &mut original, &[1], &output, &job)?;
+    assert!(report.errors.is_empty());
+    assert_eq!(report.outputs.len(), 1);
+    let reloaded = profile.load(&original.id)?;
+    assert_eq!(reloaded.kept(), 1);
+    assert_eq!(reloaded.clips[1].exports, [report.outputs[0].path.clone()]);
+    let mut again = run()?;
+    assert_eq!(
+        again.files, 2,
+        "must exclude previous exports from discovery"
+    );
+    profile.inherit(&mut again, &job)?;
+    assert_eq!(again.kept(), 1);
+    assert!(again.clips[1].matches("finish"));
+    assert_eq!(again.clips[1].exports, reloaded.clips[1].exports);
+    Ok(())
+}
+
+/// Real HTTP on an ephemeral loopback port. Only the model's response is
+/// scripted. No remote endpoint, model download or external service needed.
+fn serve_review(listener: TcpListener, response: &str) -> Result<()> {
+    listener.set_nonblocking(true)?;
+    let start = Instant::now();
+    let mut stream = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(15) =>
+            {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    stream.set_nonblocking(false)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(&mut stream);
+    let mut header = String::new();
+    reader.read_line(&mut header)?;
+    assert!(header.starts_with("POST /v1/chat/completions HTTP/"));
+    let mut length = 0;
+    loop {
+        header.clear();
+        if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
+            break;
+        }
+        if let Some(n) = header.to_lowercase().strip_prefix("content-length:") {
+            length = n.trim().parse::<usize>()?;
+        }
+    }
+    assert!((100..2_000_000).contains(&length));
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body)?;
+    let payload: serde_json::Value = serde_json::from_slice(&body)?;
+    assert_eq!(payload["model"], "local-test");
+    let image = &payload["messages"][0]["content"][0]["image_url"]["url"];
+    assert!(
+        image
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,")
+    );
+    assert!(!payload.to_string().contains("Round 1 - test"));
+    let answer = serde_json::json!({"choices":[{"message":{"content":response}}]}).to_string();
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+        answer.len()
+    )?;
+    Ok(())
+}
+
+#[test]
+fn server_scan_requires_a_valid_response_and_concrete_event_evidence() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let clip = recording(&tools, root.path())?;
+    for (response, expected) in [
+        (
+            r#"{"kind":"round_win","frame":4,"confidence":98,"evidence":"ROUND WON"}"#,
+            Some(1),
+        ),
+        (
+            r#"{"kind":"round_win","frame":4,"confidence":100,"evidence":"REPLAY"}"#,
+            Some(0),
+        ),
+        ("I don't know", None),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let settings = Detection {
+            mode: Mode::Server,
+            server: format!("http://{}/v1", listener.local_addr()?),
+            server_model: "local-test".into(),
+            game_guard: false,
+            ..Default::default()
+        };
+        let server = thread::spawn(move || serve_review(listener, response));
+        let result = scan::scan(
+            &tools,
+            &profile,
+            std::slice::from_ref(&clip.source),
+            Path::new(""),
+            &settings,
+            &Job::default(),
+        );
+        server.join().unwrap()?;
+        if let Some(expected) = expected {
+            let scan = result?;
+            assert_eq!(scan.clips.len(), expected);
+            assert_eq!(scan.backend, "Local server / local-test");
+            if expected == 1 {
+                let cut = &scan.clips[0];
+                assert_eq!(cut.reason, "Round won");
+                assert!((cut.peak - 2.5).abs() < 0.01);
+            }
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("No AI review succeeded")
+            );
+        }
+    }
     Ok(())
 }
