@@ -1,12 +1,13 @@
 use super::{
-    Dialog, Inspector, Notice, Outcome, Workbench, count, human_path, review::timecode, theme::*,
+    Dialog, Inspector, Notice, Outcome, Workbench, human_path, review::timecode, theme::*,
 };
 use clipper_core::{
     ai,
     assets::{self, Package},
     export,
     model::{
-        Compute, Detection, Format, Framing, Hardware, Mode, NAME_TEMPLATE, Speech, Vision, label,
+        Compute, Detection, Export, Format, Framing, Hardware, Mode, NAME_TEMPLATE, Scan, Speech,
+        Vision, label,
     },
 };
 use eframe::egui::{
@@ -262,7 +263,7 @@ impl Workbench {
                         prefs.track = track - 1;
                     }
                 });
-                help(ui, "Used for analysis and preview. Export keeps all tracks unless muted.");
+                help(ui, "Used for analysis and review. Choose which tracks to save in Export.");
                 ui.checkbox(&mut prefs.low_power, "Limit CPU threads")
                     .on_hover_text("Limit supported analysis work to two threads.");
                 ui.checkbox(&mut prefs.game_guard, "Game Guard");
@@ -618,7 +619,13 @@ impl Workbench {
             export.subtitles = false;
         }
         let copy = export.format == Format::Copy;
-        help(ui, export.format.description());
+        let description = export.format.description();
+        if export.mute {
+            help(ui, description.replace(" + AAC", ""));
+        } else {
+            help(ui, description);
+        }
+        audio_settings(ui, scan, self.selected, self.export_kept, export);
         if let Some((w, h)) = export.format.dimensions() {
             choice(
                 ui,
@@ -660,23 +667,22 @@ impl Workbench {
                 }
             }
         }
-        ui.collapsing("Audio, subtitles and quality", |ui| {
-            ui.checkbox(&mut export.mute, "Remove audio");
-            if copy {
-                help(
-                    ui,
-                    "Choose a precise cut format for SRT subtitles or quality controls.",
-                );
-            } else {
-                ui.checkbox(&mut export.subtitles, "Save .srt subtitles");
-                if export.subtitles {
-                    help(ui, "A subtitle file requires transcript lines in the clip.");
-                }
+        if copy {
+            help(
+                ui,
+                "Choose a precise cut format for SRT subtitles or quality controls.",
+            );
+        } else {
+            ui.checkbox(&mut export.subtitles, "Save .srt subtitles");
+            if export.subtitles {
+                ui.add(Label::new(small("Subtitles include the scan transcript, even if you leave out that audio.").color(CAUTION)).wrap());
+            }
+            ui.collapsing("Video quality", |ui| {
                 let caption = field(ui, "Quality (lower is better)");
                 ui.spacing_mut().slider_width = ui.available_width() - 75.;
                 slider(ui, Slider::new(&mut export.quality, 12..=36)).labelled_by(caption.id);
-            }
-        });
+            });
+        }
         ui.collapsing("Filenames", |ui| {
             single_line(ui, "Template", &mut export.template, NAME_TEMPLATE, 256);
             help(ui, "{source}, {game}, {index}, {start}, {end}, {peak}, {duration}, {score}, {tag}, {date}, {preset}");
@@ -718,12 +724,137 @@ impl Workbench {
         } else {
             "Export current clip".into()
         };
-        let fmt = self.prefs.export.format;
-        let summary = format!("{}  ·  {}", fmt.label(), count(n, "file"));
-        ui.add(Label::new(small(summary)).truncate());
-        if primary(ui, &label, ui.available_width(), !self.busy() && n > 0).clicked() {
+        let options = &self.prefs.export;
+        let issue = scan.clips.iter().enumerate().find_map(|(i, clip)| {
+            let included = if self.export_kept {
+                clip.keep
+            } else {
+                Some(i) == self.selected
+            };
+            if included {
+                options.check_audio(clip).err()
+            } else {
+                None
+            }
+        });
+        let summary = if issue.is_some() {
+            small("Missing audio track. Check Export audio.").color(CAUTION)
+        } else {
+            let subtitles = if options.subtitles { " + SRT" } else { "" };
+            small(format!(
+                "{}  ·  {}{subtitles}",
+                options.format.label(),
+                audio_label(options)
+            ))
+        };
+        let caption = ui.add(Label::new(summary).truncate());
+        if let Some(error) = &issue {
+            caption.on_hover_text(error.to_string());
+        }
+        if primary(
+            ui,
+            &label,
+            ui.available_width(),
+            !self.busy() && n > 0 && issue.is_none(),
+        )
+        .clicked()
+        {
             self.export(self.export_kept);
         }
+    }
+}
+
+fn audio_label(export: &Export) -> String {
+    if export.mute {
+        "No audio".into()
+    } else if let Some(n) = export.audio_track {
+        format!("Track {n} only")
+    } else {
+        "All audio tracks".into()
+    }
+}
+
+fn audio_settings(
+    ui: &mut Ui,
+    scan: &Scan,
+    selected: Option<usize>,
+    kept: bool,
+    export: &mut Export,
+) {
+    let current = selected.and_then(|i| scan.clips.get(i));
+    let mut available = 0;
+    let mut unknown = false;
+    for (i, clip) in scan.clips.iter().enumerate() {
+        if (kept && clip.keep) || selected == Some(i) {
+            available = available.max(clip.media.audio_tracks);
+            unknown |= clip.media.size_bytes == 0;
+        }
+    }
+    let caption = field(ui, "Export audio");
+    let mut choice = (export.mute, export.audio_track);
+    egui::ComboBox::from_id_salt("export-audio")
+        .selected_text(audio_label(export))
+        .width(ui.available_width())
+        .truncate()
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut choice, (false, None), "All audio tracks");
+            ui.selectable_value(&mut choice, (true, None), "No audio");
+            let limit = if unknown { 32 } else { available.min(32) as u8 };
+            for n in 1..=limit {
+                ui.selectable_value(&mut choice, (false, Some(n)), format!("Track {n} only"));
+            }
+        })
+        .response
+        .labelled_by(caption.id);
+    if choice != (export.mute, export.audio_track) {
+        (export.mute, export.audio_track) = choice;
+        // A transcript can carry speech from a track the user just excluded.
+        export.subtitles = false;
+    }
+    if export.mute {
+        return;
+    }
+    if unknown {
+        help(
+            ui,
+            "Imported scans lack track counts. Missing tracks fail at export.",
+        );
+    }
+    if let Some(n) = export.audio_track {
+        if current.is_some_and(|clip| export.check_audio(clip).is_err()) {
+            ui.add(
+                Label::new(
+                    small(format!("This clip has no track {n}. Preview is silent.")).color(CAUTION),
+                )
+                .wrap(),
+            );
+        } else if scan.files > 1 {
+            help(
+                ui,
+                "Check that this track has the same role in each recording.",
+            );
+        }
+    } else if available > 1 || unknown {
+        let preview = current.map_or(String::new(), |clip| {
+            let tracks = clip.media.audio_tracks;
+            if tracks == 0 {
+                return "Preview is silent. ".into();
+            }
+            let track = if scan.settings.track < tracks {
+                scan.settings.track + 1
+            } else {
+                1
+            };
+            format!("Preview plays track {track}. ")
+        });
+        ui.add(
+            Label::new(
+                small(format!("{preview}All tracks may include your mic or chat.")).color(CAUTION),
+            )
+            .wrap(),
+        );
+    } else if available == 0 {
+        help(ui, "No audio in the selected recordings.");
     }
 }
 

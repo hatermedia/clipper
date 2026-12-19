@@ -232,7 +232,7 @@ impl Player {
         Ok(Sink::connect_new(self.device.as_ref().unwrap().mixer()))
     }
 
-    pub fn play(&mut self, tools: &Tools, clip: &Clip, track: usize, at: f64, volume: f32) {
+    pub fn play(&mut self, tools: &Tools, clip: &Clip, track: Option<usize>, at: f64, volume: f32) {
         self.pause();
         self.error.clear();
         self.sound_note.clear();
@@ -257,7 +257,7 @@ impl Player {
                 let _ = video_errors.send((true, format!("{e:#}")));
             }
         }));
-        let audio = if clip.media.audio_tracks > 0 {
+        let audio = if let Some(track) = track {
             match self.output() {
                 Ok(sink) => {
                     sink.set_volume(volume);
@@ -265,7 +265,6 @@ impl Player {
                     let stop = self.stop.clone();
                     let tools = tools.clone();
                     let clip = clip.clone();
-                    let track = track.min(clip.media.audio_tracks - 1);
                     self.workers.push(thread::spawn(move || {
                         if let Err(e) =
                             preview::audio(&tools, &clip, track, from, &stop, |packet| {
@@ -289,7 +288,6 @@ impl Player {
                 }
             }
         } else {
-            self.sound_note = "No audio track".into();
             None
         };
         self.live = Some(Streaming {

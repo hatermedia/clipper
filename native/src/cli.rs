@@ -232,11 +232,15 @@ struct OutputArgs {
     quality: u8,
     #[arg(long, default_value = NAME_TEMPLATE)]
     template: String,
-    /// Write a matching .srt when the scan contains transcription.
+    /// Write the scan transcript as .srt, even if you exclude its audio.
     #[arg(long)]
     subtitles: bool,
+    /// Leave all audio out of the exported video.
     #[arg(long)]
     mute: bool,
+    /// Export only this audio track (1-32). By default all tracks are kept.
+    #[arg(long, conflicts_with = "mute", value_parser = clap::value_parser!(u8).range(1..=32))]
+    audio_track: Option<u8>,
 }
 
 impl OutputArgs {
@@ -250,6 +254,7 @@ impl OutputArgs {
             template: self.template,
             subtitles: self.subtitles,
             mute: self.mute,
+            audio_track: self.audio_track,
         }
     }
 }
@@ -418,5 +423,20 @@ mod tests {
     #[test]
     fn commands_are_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn export_track_is_one_based_and_exclusive_with_mute() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["clipper", "cut", "demo.mp4", "--end", "4", "-o", "out"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        assert!(parse(&["--audio-track", "2"]).is_ok());
+        assert!(parse(&["--audio-track", "0"]).is_err());
+        assert!(parse(&["--audio-track", "33"]).is_err());
+        assert!(parse(&["--audio-track", "1", "--mute"]).is_err());
     }
 }

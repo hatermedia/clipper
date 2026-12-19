@@ -392,9 +392,7 @@ impl Workbench {
     }
 
     fn transport(&mut self, ui: &mut Ui) {
-        let Some((start, end, tracks)) =
-            self.video().map(|c| (c.start, c.end, c.media.audio_tracks))
-        else {
+        let Some((start, end)) = self.video().map(|c| (c.start, c.end)) else {
             return;
         };
         if self.tools.is_none() {
@@ -462,7 +460,8 @@ impl Workbench {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.checkbox(&mut self.prefs.loop_playback, "Loop")
                 .on_hover_text("Repeat this range (L)");
-            let sound = if tracks == 0 {
+            let track = self.preview_track();
+            let sound = if track.is_none() {
                 "Silent"
             } else if !self.player.sound_note.is_empty() {
                 "No audio"
@@ -471,7 +470,7 @@ impl Workbench {
             } else {
                 "Mute"
             };
-            if !compact && tracks > 0 {
+            if !compact && track.is_some() {
                 ui.spacing_mut().slider_width = 72.;
                 let response = slider(
                     ui,
@@ -481,13 +480,21 @@ impl Workbench {
                     WidgetInfo::slider(true, self.prefs.volume as f64, "Preview volume")
                 });
             }
-            let hint = if self.player.sound_note.is_empty() {
-                "Preview audio only"
+            let hint = if !self.player.sound_note.is_empty() {
+                self.player.sound_note.clone()
+            } else if let Some(track) = track {
+                format!(
+                    "Preview volume for track {}. Does not change the export.",
+                    track + 1
+                )
             } else {
-                &self.player.sound_note
+                "No preview audio for this selection.".into()
             };
             if ui
-                .add_enabled(tracks > 0, Button::new(sound).frame_when_inactive(false))
+                .add_enabled(
+                    track.is_some(),
+                    Button::new(sound).frame_when_inactive(false),
+                )
                 .on_hover_text(hint)
                 .clicked()
             {

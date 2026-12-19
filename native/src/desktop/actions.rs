@@ -387,17 +387,40 @@ impl Workbench {
         }
     }
 
+    /// Preview the chosen stream in Export. A missing or excluded track
+    /// must never cause another stream to play in its place.
+    pub(super) fn preview_track(&self) -> Option<usize> {
+        let media = &self.video()?.media;
+        let scan_track = self
+            .scan
+            .as_ref()
+            .map_or(self.prefs.detection.track, |s| s.settings.track);
+        if self.inspector == Inspector::Export {
+            let export = &self.prefs.export;
+            if export.mute {
+                return None;
+            }
+            if let Some(n) = export.audio_track {
+                let track = usize::from(n.checked_sub(1)?);
+                return (track < 32 && (track < media.audio_tracks || media.size_bytes == 0))
+                    .then_some(track);
+            }
+        }
+        (media.audio_tracks > 0).then_some(if scan_track < media.audio_tracks {
+            scan_track
+        } else {
+            0
+        })
+    }
+
     pub(super) fn seek(&mut self, at: f64, play: bool) {
         if let Some(clip) = self.video().cloned()
             && let Some(tools) = &self.tools
         {
             self.from_poster = false;
             let at = at.clamp(clip.start, clip.end);
-            let track = self
-                .scan
-                .as_ref()
-                .map_or(self.prefs.detection.track, |s| s.settings.track);
             if play && at < clip.end - 0.05 {
+                let track = self.preview_track();
                 self.player.play(tools, &clip, track, at, self.prefs.volume);
             } else {
                 self.player.still(tools, &clip, at, &self.ctx);
@@ -610,6 +633,13 @@ impl Workbench {
                 "Choose a clip or keep one before exporting.",
                 theme::CAUTION,
             );
+            return;
+        }
+        if let Some(error) = indices
+            .iter()
+            .find_map(|&i| self.prefs.export.check_audio(&scan.clips[i]).err())
+        {
+            self.report_error("Check export audio", error);
             return;
         }
         if self.prefs.export.folder.as_os_str().is_empty() && !self.output_folder() {

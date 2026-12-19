@@ -28,6 +28,11 @@ the current clip from the kept set when exporting, including during a search.
 Report what was written, the encoder actually used and any fallback or partial
 failure. Cancelling preserves finished files.
 
+Keep preview volume separate from the audio saved to disk. Before export,
+show whether a clip will include every audio track, a specific track or none.
+Preview the chosen track, never substitute a different one for a missing
+selection, and flag that subtitles can contain speech from an excluded track.
+
 Test AMD AMF, NVIDIA NVENC and Intel Quick Sync independently for H.264 and
 HEVC. Make Vulkan easy to find for Radeon owners. Driver and memory checks
 decide what works on each PC. No performance or compatibility claims about

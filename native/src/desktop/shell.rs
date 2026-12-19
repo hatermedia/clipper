@@ -11,6 +11,7 @@ use eframe::egui::{
 
 impl Workbench {
     pub(super) fn draw(&mut self, ctx: &Context) {
+        let previous_track = self.preview_track();
         if !self.close_allowed
             && ctx.input(|input| input.viewport().close_requested())
             && (self.busy() || self.draft.is_some() || !self.flush())
@@ -66,6 +67,12 @@ impl Workbench {
                 .frame(Frame::new().fill(PANEL))
                 .show(ctx, |ui| self.inspector(ui));
             self.prefs.inspector_width = rail.response.rect.width().clamp(276., max);
+        }
+        if previous_track != self.preview_track() {
+            self.player.sound_note.clear();
+            if self.player.playing() {
+                self.seek(self.player.position, true);
+            }
         }
         egui::CentralPanel::default()
             .frame(Frame::new().fill(GROUP))

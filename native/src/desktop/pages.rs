@@ -632,6 +632,7 @@ impl Workbench {
                         "3. Select a row to see a still frame. Press Space to play the clip from its start. Use New cut to select your own range.",
                         "4. Mark the clips to keep. Export can save the current clip or every kept clip, even those hidden by a filter.",
                         "5. Choose a resized format to compare the crop with the original. Expand the viewer to see just the output framing.",
+                        "6. Check Export audio. All audio tracks can include separate mic and chat streams. Select one to preview and export it, or choose No audio. Subtitles use the scan transcript.",
                     ] {
                         ui.add(Label::new(RichText::new(step).size(14.).color(SECONDARY)).wrap());
                         ui.add_space(4.);

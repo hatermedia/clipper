@@ -416,7 +416,7 @@ pub(crate) fn corroborate(clip: &mut Clip, reaction: Reaction) {
         _ => return,
     };
     clip.evidence.push_str(&format!(" / {tag} near the peak"));
-    clip.score = clip.score.saturating_add(4).min(99);
+    clip.score = clip.score.saturating_add(4).min(100);
 }
 
 pub(crate) fn select(
@@ -638,5 +638,14 @@ mod tests {
             },
         );
         assert_eq!(clip.score, 4);
+        clip.score = 100;
+        corroborate(
+            &mut clip,
+            Reaction {
+                reaction: "surprise".into(),
+                words: "Clip that".into(),
+            },
+        );
+        assert_eq!(clip.score, 100);
     }
 }

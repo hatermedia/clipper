@@ -198,6 +198,106 @@ fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
 }
 
 #[test]
+fn export_preserves_only_the_requested_audio_and_never_substitutes_a_track() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let job = Job::default();
+    let caps = Capabilities::default();
+    let mut clip = recording(&tools, root.path())?;
+    let multi = root.path().join("game and chat.mp4");
+    let mut cmd = tools.ff();
+    Tools::input(&mut cmd, &clip.source);
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=300:sample_rate=48000:duration=5",
+        "-map",
+        "0:v",
+        "-map",
+        "0:a",
+        "-map",
+        "1:a",
+        "-c:v",
+        "copy",
+        "-c:a",
+        "aac",
+        "-ac",
+        "2",
+    ]);
+    job::run(cmd.arg(&multi), &job.stop, 30)?;
+    clip.media = tools.probe(&multi, &job.stop)?;
+    clip.source = multi;
+    assert_eq!(clip.media.audio_tracks, 2);
+    let mut options = Export {
+        folder: root.path().join("exports"),
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    // Compare the actual tones in decoded stereo samples. A stream count
+    // alone would also pass for an accidental downmix or the wrong stream.
+    let check = |source: &Path, track: usize, tone: f32, excluded: f32| -> Result<()> {
+        let media = tools.probe(source, &job.stop)?;
+        let cut = scan::manual(source.to_owned(), media, 0.25, 0.75)?;
+        let mut samples = Vec::new();
+        preview::audio(&tools, &cut, track, cut.start, &job.stop, |packet| {
+            samples.extend(packet);
+            Ok(())
+        })?;
+        assert!(samples.len() > 40_000);
+        for channel in 0..2 {
+            let amplitude = |hz: f32| {
+                let mut sin = 0.;
+                let mut cos = 0.;
+                for (i, frame) in samples.chunks_exact(2).enumerate() {
+                    let phase = std::f32::consts::TAU * hz * i as f32 / preview::AUDIO_HZ as f32;
+                    sin += frame[channel] * phase.sin();
+                    cos += frame[channel] * phase.cos();
+                }
+                sin.hypot(cos) * 4. / samples.len() as f32
+            };
+            assert!(
+                amplitude(tone) > 0.05,
+                "missing {tone} Hz on channel {channel}"
+            );
+            assert!(
+                amplitude(excluded) < 0.002,
+                "leaked {excluded} Hz on channel {channel}"
+            );
+        }
+        Ok(())
+    };
+    check(&clip.source, 1, 300., 800.)?;
+    for format in [Format::Copy, Format::H264] {
+        options.format = format;
+        options.audio_track = None;
+        let both = export::render(&tools, &clip, 1, &options, &caps, &job)?;
+        assert_eq!(tools.probe(&both.path, &job.stop)?.audio_tracks, 2);
+        check(&both.path, 0, 800., 300.)?;
+        check(&both.path, 1, 300., 800.)?;
+        options.audio_track = Some(2);
+        let solo = export::render(&tools, &clip, 2, &options, &caps, &job)?;
+        assert_eq!(tools.probe(&solo.path, &job.stop)?.audio_tracks, 1);
+        check(&solo.path, 0, 300., 800.)?;
+    }
+    options.audio_track = Some(3);
+    let error = export::render(&tools, &clip, 3, &options, &caps, &job).unwrap_err();
+    assert!(error.to_string().contains("no audio track 3"));
+    // Imported history has only a legacy has_audio flag. The strict map
+    // must still reject a missing stream and accept a real second track.
+    clip.media.size_bytes = 0;
+    clip.media.audio_tracks = 1;
+    assert!(export::render(&tools, &clip, 3, &options, &caps, &job).is_err());
+    options.audio_track = Some(2);
+    let imported = export::render(&tools, &clip, 4, &options, &caps, &job)?;
+    check(&imported.path, 0, 300., 800.)?;
+    options.mute = true;
+    assert!(options.validate().is_err());
+    assert_eq!(fs::read_dir(&options.folder)?.count(), 5);
+    Ok(())
+}
+
+#[test]
 fn preview_framing_tracks_the_pixels_in_a_vertical_export() -> Result<()> {
     let Some(tools) = ffmpeg() else { return Ok(()) };
     let root = tempfile::tempdir()?;

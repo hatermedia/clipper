@@ -120,9 +120,29 @@ impl Export {
             "Subtitle timing needs a precise cut. Choose H.264, HEVC or a resized format."
         );
         ensure!(
+            self.audio_track
+                .is_none_or(|n| (1..=32).contains(&n) && !self.mute),
+            "Choose all audio, one track from 1 to 32, or no audio"
+        );
+        ensure!(
             self.template.chars().count() <= 256,
             "Shorten the filename template to 256 characters"
         );
+        Ok(())
+    }
+
+    /// Never substitute another track: it could contain a private conversation.
+    /// The 0.9 import has only has_audio, so let the strict FFmpeg map check it.
+    pub fn check_audio(&self, clip: &Clip) -> Result<()> {
+        if let Some(n) = self.audio_track
+            && clip.media.size_bytes != 0
+        {
+            ensure!(
+                usize::from(n) <= clip.media.audio_tracks,
+                "{} has no audio track {n}. Choose another track or remove audio.",
+                label(&clip.source)
+            );
+        }
         Ok(())
     }
 
@@ -393,6 +413,8 @@ fn attempt(
     ]);
     if options.mute {
         cmd.arg("-an");
+    } else if let Some(number) = options.audio_track {
+        cmd.args(["-map", &format!("0:a:{}", number - 1)]);
     } else {
         cmd.args(["-map", "0:a?"]);
     }
@@ -435,6 +457,17 @@ fn attempt(
         "FFmpeg returned an empty file"
     );
     let verified = tools.probe(&temp, &job.stop)?;
+    let expected = if options.mute {
+        Some(0)
+    } else if options.audio_track.is_some() {
+        Some(1)
+    } else {
+        (clip.media.size_bytes != 0).then_some(clip.media.audio_tracks)
+    };
+    ensure!(
+        expected.is_none_or(|n| verified.audio_tracks == n),
+        "The exported audio track count is incorrect"
+    );
     if let Some((w, h)) = options.format.dimensions() {
         ensure!(
             (verified.width, verified.height) == (w, h),
@@ -462,6 +495,7 @@ pub fn render(
     clip.validate()?;
     check_source(&clip.source, &clip.media)?;
     options.validate()?;
+    options.check_audio(clip)?;
     let name = filename(clip, index, options)?;
     fs::create_dir_all(&options.folder).context("Could not create the export folder")?;
     let path = options.folder.canonicalize()?.join(name);

@@ -196,6 +196,9 @@ pub struct Export {
     pub quality: u8,
     pub subtitles: bool,
     pub mute: bool,
+    /// One-based, like the track number in the UI and CLI. None retains
+    /// every audio stream unless mute is set.
+    pub audio_track: Option<u8>,
 }
 
 impl Default for Export {
@@ -209,6 +212,7 @@ impl Default for Export {
             quality: 20,
             subtitles: false,
             mute: false,
+            audio_track: None,
         }
     }
 }

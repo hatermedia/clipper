@@ -143,6 +143,11 @@ fn widget<'a>(tree: &'a TreeUpdate, prefix: &str) -> &'a Node {
     nodes
         .clone()
         .find(|n| n.label() == Some(prefix))
+        .or_else(|| {
+            nodes
+                .clone()
+                .find(|n| n.role() == Role::ComboBox && n.value() == Some(prefix))
+        })
         .or_else(|| nodes.find(|n| n.label().is_some_and(|name| name.starts_with(prefix))))
         .unwrap_or_else(|| panic!("Missing control: {prefix}"))
 }
@@ -208,6 +213,43 @@ fn resized_exports_offer_a_framing_preview_without_changing_the_review() {
     assert!(screen.app.preview_framing);
     assert_eq!(screen.app.selected, Some(0));
     assert_eq!(screen.app.scan.as_ref().unwrap().kept(), 8);
+    assert!(screen.app.dirty_since.is_none());
+}
+
+#[test]
+fn export_audio_previews_the_selected_track_and_blocks_missing_tracks() {
+    let mut screen = Screen::review();
+    for clip in &mut screen.app.scan.as_mut().unwrap().clips {
+        clip.media.audio_tracks = 2;
+        clip.media.size_bytes = 1234;
+    }
+    screen.app.prefs.export.format = clipper_core::model::Format::H264;
+    screen.app.prefs.export.subtitles = true;
+    screen.key(Key::E, Modifiers::COMMAND);
+    assert_eq!(screen.app.preview_track(), Some(0));
+    screen.click("All audio tracks");
+    screen.click("Track 2 only");
+    assert_eq!(screen.app.prefs.export.audio_track, Some(2));
+    assert!(!screen.app.prefs.export.subtitles);
+    assert_eq!(screen.app.preview_track(), Some(1));
+    screen.app.scan.as_mut().unwrap().clips[0]
+        .media
+        .audio_tracks = 1;
+    let tree = screen.frame(vec![]);
+    assert_eq!(screen.app.preview_track(), None);
+    assert!(widget(&tree, "Export 8 kept").is_disabled());
+    screen.click("Clip 2:");
+    assert_eq!(screen.app.preview_track(), Some(1));
+    screen.click("Current clip");
+    assert!(!widget(&screen.frame(vec![]), "Export current clip").is_disabled());
+    screen.click("Track 2 only");
+    screen.click("No audio");
+    assert_eq!(screen.app.preview_track(), None);
+    assert!(screen.app.prefs.export.mute);
+    assert!(screen.app.prefs.export.audio_track.is_none());
+    screen.click("Clip");
+    assert_eq!(screen.app.preview_track(), Some(0));
+    assert_eq!(screen.app.scan.as_ref().unwrap().settings.track, 0);
     assert!(screen.app.dirty_since.is_none());
 }
 
