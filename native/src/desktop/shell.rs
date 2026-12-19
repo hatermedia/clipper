@@ -212,6 +212,21 @@ impl Workbench {
                 if subtle(ui, "Discard").clicked() {
                     self.dialog = Some(Dialog::Discard);
                 }
+            } else if self.page == Page::Review
+                && let Some(draft) = &self.draft
+            {
+                let (message, color) = match draft.check() {
+                    Ok(()) => ("Ctrl+S to save the range  ·  Esc to cancel", SECONDARY),
+                    Err(_) => ("Check the start and end times before saving.", CAUTION),
+                };
+                if self.expanded {
+                    ui.label(small("Press F to return to the range controls."));
+                } else {
+                    ui.label(RichText::new(message).color(color).size(13.));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(small("Unsaved range"));
+                });
             } else {
                 let reserve = if self.notice.folder.is_some() {
                     225.
@@ -266,7 +281,13 @@ impl Workbench {
             self.focus_search = true;
         }
         if key(Modifiers::COMMAND, Key::S) {
-            self.flush();
+            if self.page == Page::Review && self.draft.is_some() {
+                if self.draft.as_ref().is_some_and(|d| d.check().is_ok()) {
+                    self.save_manual();
+                }
+            } else {
+                self.flush();
+            }
             self.persist_settings();
         }
         if ctx.wants_keyboard_input() {
@@ -318,6 +339,16 @@ impl Workbench {
             && let Some(i) = self.selected
         {
             self.toggle_keep(i);
+        }
+        if key(Modifiers::NONE, Key::T) {
+            self.begin_trim();
+        }
+        if self.draft.is_some() {
+            if key(Modifiers::NONE, Key::I) {
+                self.set_boundary(true);
+            } else if key(Modifiers::NONE, Key::O) {
+                self.set_boundary(false);
+            }
         }
         if key(Modifiers::NONE, Key::L) {
             self.prefs.loop_playback = !self.prefs.loop_playback;
@@ -382,7 +413,7 @@ impl Workbench {
                             ui.label("This stops the current task. Completed exports are kept. An unfinished queued scan can resume on the next launch.");
                         }
                         if self.draft.is_some() {
-                            ui.label("The manual cut has not been added yet.");
+                            ui.label("The start and end times you are editing have not been saved.");
                         }
                         if !self.save_error.is_empty() || self.dirty_since.is_some() {
                             ui.colored_label(CAUTION, "Closing can discard unsaved changes. Return to Review to save them first.");

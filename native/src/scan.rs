@@ -410,7 +410,7 @@ pub fn manual(source: PathBuf, media: Media, start: f64, end: f64) -> Result<Cli
         end,
         peak: start.midpoint(end),
         reason: "Manual cut".into(),
-        engine: "Manual".into(),
+        engine: crate::model::MANUAL_ENGINE.into(),
         focus_x: 0.5,
         keep: true,
         ..Default::default()

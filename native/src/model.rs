@@ -237,6 +237,28 @@ pub struct Line {
     pub text: String,
 }
 
+/// The bounds before the first edit. Camera samples remain relative to
+/// this start, so repeated trims never accumulate timing or rounding errors.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipRange {
+    pub start: f64,
+    pub peak: f64,
+    pub end: f64,
+}
+
+impl ClipRange {
+    fn valid(self, duration: f64) -> bool {
+        self.start.is_finite()
+            && self.end.is_finite()
+            && self.start >= 0.
+            && self.end - self.start >= 0.1 - 1e-9
+            && self.end <= duration + 0.02
+            && (self.start..=self.end).contains(&self.peak)
+    }
+}
+
+pub const MANUAL_ENGINE: &str = "Manual";
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Clip {
@@ -245,6 +267,8 @@ pub struct Clip {
     pub start: f64,
     pub end: f64,
     pub peak: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original_range: Option<ClipRange>,
     pub score: u8,
     pub reason: String,
     pub evidence: String,
@@ -264,14 +288,64 @@ impl Clip {
     pub fn duration(&self) -> f64 {
         self.end - self.start
     }
+
+    pub fn range(&self) -> ClipRange {
+        ClipRange {
+            start: self.start,
+            peak: self.peak,
+            end: self.end,
+        }
+    }
+
+    pub fn original(&self) -> ClipRange {
+        self.original_range.unwrap_or_else(|| self.range())
+    }
+
+    /// Keep the event that earned the score and evidence inside a detected
+    /// clip. A manual cut has no such constraint.
+    pub fn check_range(&self, start: f64, end: f64) -> Result<()> {
+        ensure!(
+            start.is_finite()
+                && start >= 0.
+                && end.is_finite()
+                && end <= self.media.duration + 0.02,
+            "Choose times inside the recording."
+        );
+        ensure!(
+            end - start >= 0.1 - 1e-9,
+            "End must be at least 0.1 seconds after start."
+        );
+        let peak = self.original().peak;
+        ensure!(
+            self.engine == MANUAL_ENGINE || (start..=end).contains(&peak),
+            "Include the detected peak at {peak:.2} s, or use New cut for a different moment."
+        );
+        Ok(())
+    }
+
+    pub fn set_range(&mut self, start: f64, end: f64) -> Result<()> {
+        self.check_range(start, end)?;
+        let original = self.original();
+        self.start = start;
+        self.end = end;
+        self.peak = original.peak.clamp(start, end);
+        self.original_range = (self.range() != original).then_some(original);
+        Ok(())
+    }
+
+    pub fn visible_lines(&self) -> impl Iterator<Item = &Line> {
+        self.transcript
+            .iter()
+            .filter(|l| l.end > self.start && l.start < self.end)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.start.is_finite()
-                && self.end.is_finite()
-                && self.start >= 0.
-                && self.duration() >= 0.1
-                && self.end <= self.media.duration + 0.02
-                && (self.start..=self.end).contains(&self.peak),
+            self.range().valid(self.media.duration)
+                && self.original_range.is_none_or(|original| {
+                    original.valid(self.media.duration)
+                        && (self.engine == MANUAL_ENGINE || original.peak == self.peak)
+                }),
             "Invalid time range for {}",
             label(&self.source)
         );
@@ -288,8 +362,7 @@ impl Clip {
             self.evidence,
             self.note,
             self.tags,
-            self.transcript
-                .iter()
+            self.visible_lines()
                 .map(|l| l.text.as_str())
                 .collect::<Vec<_>>()
                 .join(" ")
@@ -355,5 +428,53 @@ mod tests {
         };
         assert!(c.matches("Rush ROUND"));
         assert!(!c.matches("rush overtime"));
+    }
+
+    #[test]
+    fn trim_retains_the_detected_peak_and_can_restore_transcript_context() {
+        let mut clip = Clip {
+            start: 2.,
+            peak: 5.,
+            end: 8.,
+            media: Media {
+                duration: 12.,
+                ..Default::default()
+            },
+            transcript: vec![Line {
+                start: 2.,
+                end: 3.,
+                text: "early".into(),
+            }],
+            ..Default::default()
+        };
+        let original = clip.range();
+        for (start, end) in [
+            (1., 4.),
+            (6., 8.),
+            (5., 5.01),
+            (-1., 6.),
+            (5., 20.),
+            (f64::NAN, 6.),
+        ] {
+            assert!(clip.set_range(start, end).is_err());
+            assert_eq!(clip.range(), original);
+            assert!(clip.original_range.is_none());
+        }
+        clip.set_range(3., 7.).unwrap();
+        assert!(!clip.matches("early"));
+        clip.set_range(4., 8.).unwrap();
+        assert_eq!(clip.original(), original);
+        let mut saved: Clip = serde_json::from_str(&serde_json::to_string(&clip).unwrap()).unwrap();
+        let range = saved.original();
+        saved.set_range(range.start, range.end).unwrap();
+        assert!(saved.original_range.is_none() && saved.matches("early"));
+        assert_eq!(saved.range(), original);
+        saved.engine = MANUAL_ENGINE.into();
+        saved.set_range(8., 8.1).unwrap();
+        assert!(saved.validate().is_ok());
+        assert_eq!(saved.peak, 8.);
+        saved.set_range(2., 8.).unwrap();
+        assert_eq!(saved.range(), original);
+        assert!(saved.original_range.is_none());
     }
 }

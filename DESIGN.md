@@ -23,6 +23,10 @@ still apply to the installed 0.9 line. The preview uses the system window frame.
   clip details, or export settings. Default to 318 points and keep at least
   600 points for review where possible. Scroll the settings, keeping the action
   and job status accessible. Opening export settings should cost no table rows.
+- Open Trim clip (T) and New cut in that inspector. Show seconds alongside
+  timecodes and provide explicit start (I), end (O) and range preview actions.
+  Keep the table in place while editing. Label the full recording and the
+  proposed cut separately. Show the saved range only after confirmation.
 - On first launch show one file target with explicit file and folder buttons.
   Keep shortcuts visible where they help. Report empty results, missing
   downloads, lost media, stopped work and successful output in context. Never

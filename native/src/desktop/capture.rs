@@ -25,6 +25,11 @@ enum View {
     Expand,
     Manual,
     AddCut,
+    Trim,
+    InvalidRange,
+    Tighten,
+    PreviewRange,
+    SaveTrim,
     ToggleKeep,
     Locate,
     Relink,
@@ -244,7 +249,7 @@ impl Workbench {
                 }
             }
         }
-        if view == View::Play {
+        if matches!(view, View::Play | View::PreviewRange) {
             ensure!(self.player.error.is_empty(), "{}", self.player.error);
             if self.player.shown < 6 && self.player.playing() {
                 return Ok(());
@@ -264,7 +269,16 @@ impl Workbench {
     fn drive_view(&mut self, view: View) -> Result<()> {
         self.dialog = None;
         self.expanded = false;
-        if self.draft.is_some() && view != View::AddCut {
+        if self.draft.is_some()
+            && !matches!(
+                view,
+                View::AddCut
+                    | View::InvalidRange
+                    | View::Tighten
+                    | View::PreviewRange
+                    | View::SaveTrim
+            )
+        {
             self.cancel_manual();
         }
         let page = match view {
@@ -314,6 +328,47 @@ impl Workbench {
             View::Expand => self.expanded = true,
             View::Manual => self.begin_manual(false),
             View::AddCut => self.save_manual(),
+            View::Trim => {
+                self.begin_trim();
+                ensure!(self.draft.is_some(), "No clip to trim");
+            }
+            View::InvalidRange => {
+                let draft = self.draft.as_ref().context("No active edit")?;
+                self.seek(draft.video.peak.midpoint(draft.end), false);
+                self.set_boundary(true);
+                ensure!(
+                    self.draft.as_ref().unwrap().check().is_err(),
+                    "Expected to reject a missed peak"
+                );
+            }
+            View::Tighten => {
+                let draft = self.draft.as_ref().context("No active edit")?;
+                let start = draft.start.midpoint(draft.video.peak);
+                let end = draft.end.midpoint(draft.video.peak);
+                self.seek(start, false);
+                self.set_boundary(true);
+                self.seek(end, false);
+                self.set_boundary(false);
+                self.draft.as_ref().unwrap().check()?;
+            }
+            View::PreviewRange => {
+                ensure!(self.draft.is_some(), "No range to preview");
+                self.toggle_range_preview();
+                ensure!(self.player.playing(), "No preview started");
+            }
+            View::SaveTrim => {
+                let draft = self.draft.as_ref().context("No active edit")?;
+                let i = draft.editing.context("Not trimming a saved clip")?;
+                let bounds = (draft.start, draft.end);
+                self.save_manual();
+                ensure!(
+                    self.draft.is_none() && self.save_error.is_empty(),
+                    "Save failed"
+                );
+                let saved = self.profile.load(&self.scan.as_ref().unwrap().id)?;
+                let clip = &saved.clips[i];
+                ensure!((clip.start, clip.end) == bounds, "Trim did not persist");
+            }
             View::ToggleKeep => self.toggle_keep(self.selected.context("No selected clip")?),
             View::Locate | View::Relink => {
                 let index = self.selected.context("No selected clip")?;

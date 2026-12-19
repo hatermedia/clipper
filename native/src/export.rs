@@ -302,12 +302,13 @@ fn camera(clip: &Clip, framing: Framing) -> (f32, &[[f32; 2]]) {
         _ => 0.5,
     };
     let path = &clip.focus_path;
+    let original = clip.original();
     if framing == Framing::Action
         && (2..=17).contains(&path.len())
         && path.iter().all(|&[t, x]| {
             t.is_finite()
                 && t >= 0.
-                && t <= clip.duration() as f32 + 0.01
+                && t <= (original.end - original.start) as f32 + 0.01
                 && (0.0..=1.).contains(&x)
         })
         && path.windows(2).all(|pair| pair[1][0] - pair[0][0] >= 0.001)
@@ -319,12 +320,18 @@ fn camera(clip: &Clip, framing: Framing) -> (f32, &[[f32; 2]]) {
 
 fn focus_expr(clip: &Clip, framing: Framing) -> String {
     let (last, path) = camera(clip, framing);
+    let offset = clip.start - clip.original().start;
+    let time = if offset == 0. {
+        "t".into()
+    } else {
+        format!("(t{offset:+.6})")
+    };
     let mut expr = format!("{last:.4}");
     for pair in path.windows(2).rev() {
         let [a, x] = pair[0];
         let [b, y] = pair[1];
         let slope = (y - x) / (b - a);
-        expr = format!("if(lt(t,{b:.3}),{x:.4}+{slope:.8}*max(0,t-{a:.3}),{expr})");
+        expr = format!("if(lt({time},{b:.3}),{x:.4}+{slope:.8}*max(0,{time}-{a:.3}),{expr})");
     }
     expr
 }
@@ -341,7 +348,7 @@ pub fn preview_crop(clip: &Clip, options: &Export, aspect: f32, at: f64) -> [f32
         return FULL;
     }
     let (last, path) = camera(clip, options.framing);
-    let t = (at - clip.start) as f32;
+    let t = (at - clip.original().start) as f32;
     let focus = path
         .windows(2)
         .find_map(|pair| {
@@ -565,7 +572,7 @@ fn write_srt(clip: &Clip, video: &Path) -> Result<PathBuf> {
         .suffix(".srt")
         .tempfile_in(video.parent().context("No export folder")?)?;
     let mut count = 0;
-    for line in &clip.transcript {
+    for line in clip.visible_lines() {
         let start = line.start.max(clip.start) - clip.start;
         let end = line.end.min(clip.end) - clip.start;
         let text = line.text.split_whitespace().collect::<Vec<_>>().join(" ");

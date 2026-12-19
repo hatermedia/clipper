@@ -311,6 +311,14 @@ impl Profile {
                     {
                         continue;
                     }
+                    if previous.original_range.is_some()
+                        && ((previous.original().peak - current.peak).abs() > 0.01
+                            || current.set_range(previous.start, previous.end).is_err())
+                    {
+                        // Two different moments near an edge can have identical
+                        // padded bounds. Don't transfer a trim to another event.
+                        continue;
+                    }
                     current.keep = previous.keep;
                     current.tags = previous.tags;
                     current.note = previous.note;
@@ -368,10 +376,11 @@ fn clip_key(clip: &Clip) -> (String, i64, i64) {
         .trim_start_matches(r"\\?\")
         .replace('/', "\\")
         .to_lowercase();
+    let original = clip.original();
     (
         path.to_string(),
-        (clip.start * 100.).round() as i64,
-        (clip.end * 100.).round() as i64,
+        (original.start * 100.).round() as i64,
+        (original.end * 100.).round() as i64,
     )
 }
 

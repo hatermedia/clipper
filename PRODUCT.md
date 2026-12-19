@@ -23,8 +23,11 @@ which data is sent. A proxy running there may forward the data elsewhere.
 Prioritize the selected recording, one large paused frame, and a searchable
 list of ranges. A single click selects a range without playing it. Keep state,
 notes, tags, transcript lines and the model's evidence belong to that range.
-The reviewer can also make a manual cut if detection misses something. Distinguish
-the current clip from the kept set when exporting, including during a search.
+Reviewers can adjust a suggestion's start and end, preview the proposed cut
+and restore the original range. Keep the scored event inside the clip. For a
+different moment, create a separate manual cut. Earlier exports stay intact.
+Distinguish the current clip from the kept set when exporting, including
+during a search.
 Report what was written, the encoder actually used and any fallback or partial
 failure. Cancelling preserves finished files.
 

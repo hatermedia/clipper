@@ -26,6 +26,7 @@ impl Workbench {
             .as_ref()
             .is_some_and(|scan| !scan.clips.is_empty());
         let manual = self.draft.is_some();
+        let editing = self.draft.as_ref().and_then(|draft| draft.editing);
         let header = Rect::from_min_max(pos2(x, bounds.top()), pos2(right, bounds.top() + 52.));
         region(
             ui,
@@ -33,7 +34,9 @@ impl Workbench {
             header,
             Layout::left_to_right(Align::Center),
             |ui| {
-                if manual {
+                if let Some(index) = editing {
+                    ui.heading(format!("Trim clip {:02}", index + 1));
+                } else if manual {
                     ui.heading("Manual cut");
                 } else if has_clips {
                     ui.spacing_mut().item_spacing.x = 4.;
@@ -107,8 +110,13 @@ impl Workbench {
                     if manual {
                         ui.horizontal(|ui| {
                             let width = ui.available_width() - 96.;
-                            let valid = self.draft.as_ref().is_some_and(|d| d.end - d.start >= 0.1);
-                            if primary(ui, "Add cut", width, valid && !self.reviewing_locked())
+                            let valid = self.draft.as_ref().is_some_and(|d| d.check().is_ok());
+                            let action = if editing.is_some() {
+                                "Save trim"
+                            } else {
+                                "Add cut"
+                            };
+                            if primary(ui, action, width, valid && !self.reviewing_locked())
                                 .clicked()
                             {
                                 self.save_manual();
@@ -381,7 +389,12 @@ impl Workbench {
         let clip = &mut self.scan.as_mut().unwrap().clips[index];
         ui.push_id(index, |ui| {
             ui.horizontal(|ui| {
-                ui.label(small(format!("Clip {:02}", index + 1)));
+                let status = if clip.original_range.is_some() {
+                    "  ·  Trimmed"
+                } else {
+                    ""
+                };
+                ui.label(small(format!("Clip {:02}{status}", index + 1)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(mono(format!("{:.1} s", clip.duration())));
                 });
@@ -448,9 +461,9 @@ impl Workbench {
                 .inner
             })
             .inner;
-        if !clip.transcript.is_empty() {
+        if clip.visible_lines().next().is_some() {
             section(ui, "Transcript");
-            for line in &clip.transcript {
+            for line in clip.visible_lines() {
                 ui.horizontal_top(|ui| {
                     if subtle(ui, timecode(line.start))
                         .on_hover_text("Jump to this line")
@@ -518,22 +531,28 @@ impl Workbench {
         let draft = self.draft.as_mut().unwrap();
         let cursor = self.player.position;
         let duration = draft.video.media.duration;
+        let previous = (draft.start, draft.end);
         ui.add(Label::new(strong(label(&draft.video.source))).truncate())
             .on_hover_text(human_path(&draft.video.source));
         help(
             ui,
-            "Seek in the full recording, then set each boundary. You can also type times in seconds.",
+            "Set start (I) and end (O) at the playhead, or type times in seconds.",
         );
-        section(ui, "Playhead");
-        ui.label(mono(format!(
-            "{}  /  {}",
-            timecode(cursor),
-            timecode(duration)
-        )));
+        ui.horizontal(|ui| {
+            field(ui, "Playhead");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(mono(format!(
+                    "{} / {}",
+                    timecode(cursor),
+                    timecode(duration)
+                )));
+            });
+        });
         let mut jump = None;
         for (title, t) in [("Start", &mut draft.start), ("End", &mut draft.end)] {
-            let caption = section(ui, title);
+            ui.separator();
             ui.horizontal(|ui| {
+                let caption = slot_label(ui, 44., 30., strong(title));
                 ui.label(mono(timecode(*t)));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add(
@@ -559,16 +578,65 @@ impl Workbench {
             }
         }
         ui.separator();
-        if draft.end - draft.start < 0.1 {
-            ui.colored_label(CAUTION, "End must be at least 0.1 seconds after start.");
+        let mut preview = false;
+        ui.horizontal(|ui| {
+            let playing = draft.preview.is_some();
+            let title = if playing {
+                "Full recording"
+            } else {
+                "Play range"
+            };
+            preview = ui
+                .add_enabled(
+                    self.tools.is_some() && (playing || draft.check().is_ok()),
+                    Button::new(title),
+                )
+                .on_hover_text(if playing {
+                    "Return to the full recording"
+                } else {
+                    "Preview just the proposed range before saving"
+                })
+                .clicked();
+            if draft.editing.is_some()
+                && subtle(ui, "Reset range")
+                    .on_hover_text("Restore the start and end from before the first trim")
+                    .clicked()
+            {
+                let original = draft.video.original();
+                draft.start = original.start;
+                draft.end = original.end;
+                jump = Some(original.peak);
+            }
+        });
+        if let Err(e) = draft.check() {
+            ui.add(Label::new(small(e.to_string()).color(CAUTION)).wrap());
         } else {
             ui.label(strong(format!("{:.2} seconds", draft.end - draft.start)));
-            help(
-                ui,
-                "The cut will be kept. Your original recording stays unchanged.",
-            );
+            if draft.editing.is_some() {
+                let original = draft.video.original();
+                if !draft.video.transcript.is_empty()
+                    && (draft.start < original.start || draft.end > original.end)
+                {
+                    help(
+                        ui,
+                        "Added footage has no new transcript. Scan again to transcribe it.",
+                    );
+                } else {
+                    help(ui, "Only the start and end times will change.");
+                }
+            } else {
+                help(
+                    ui,
+                    "The new cut will be kept. Your recording stays unchanged.",
+                );
+            }
         }
-        if let Some(t) = jump {
+        if previous != (draft.start, draft.end) && draft.preview.take().is_some() {
+            jump.get_or_insert(cursor);
+        }
+        if preview {
+            self.toggle_range_preview();
+        } else if let Some(t) = jump {
             self.seek(t, false);
         }
     }

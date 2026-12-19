@@ -5,7 +5,7 @@ use anyhow::{Context as _, Result, ensure};
 use clipper_core::{
     assets::Package,
     export, job, media,
-    model::{Scan, label},
+    model::{MANUAL_ENGINE, Scan, label},
     scan,
     storage::Summary,
     workflow::List,
@@ -446,6 +446,8 @@ impl Workbench {
             };
             let duration = clip.media.duration;
             let mut video = clip;
+            video.engine = MANUAL_ENGINE.into();
+            video.original_range = None;
             video.start = 0.;
             video.end = duration;
             video.peak = pos.clamp(0., duration);
@@ -455,13 +457,71 @@ impl Workbench {
                 start = (pos - 3.).max(0.);
                 end = (pos + 3.).min(duration);
             }
-            self.draft = Some(Draft { video, start, end });
+            self.draft = Some(Draft {
+                video,
+                start,
+                end,
+                editing: None,
+                preview: None,
+            });
             self.inspector = Inspector::Details;
             self.seek(pos, false);
         } else if let Some(path) = self.files.first() {
             self.manual_from(path.clone());
         } else {
             self.pick(false, false);
+        }
+    }
+
+    pub(super) fn begin_trim(&mut self) {
+        if self.reviewing_locked() || self.draft.is_some() {
+            return;
+        }
+        let Some((index, mut video)) = self.selected.zip(self.current().cloned()) else {
+            return;
+        };
+        let (start, end) = (video.start, video.end);
+        let pos = self.player.position.clamp(start, end);
+        video.original_range = Some(video.original());
+        video.start = 0.;
+        video.end = video.media.duration;
+        self.draft = Some(Draft {
+            video,
+            start,
+            end,
+            editing: Some(index),
+            preview: None,
+        });
+        self.expanded = false;
+        self.inspector = Inspector::Details;
+        self.seek(pos, false);
+    }
+
+    pub(super) fn set_boundary(&mut self, start: bool) {
+        let Some(draft) = &mut self.draft else { return };
+        let time = self.player.position.clamp(0., draft.video.media.duration);
+        if start {
+            draft.start = time;
+        } else {
+            draft.end = time;
+        }
+        if draft.preview.take().is_some() {
+            self.seek(time, false);
+        }
+    }
+
+    pub(super) fn toggle_range_preview(&mut self) {
+        let Some(draft) = &mut self.draft else { return };
+        if draft.preview.take().is_some() {
+            self.seek(self.player.position, false);
+        } else if draft.check().is_ok() {
+            let mut range = draft.video.clone();
+            range.start = draft.start;
+            range.end = draft.end;
+            range.peak = range.peak.clamp(range.start, range.end);
+            let at = range.start;
+            draft.preview = Some(range);
+            self.seek(at, true);
         }
     }
 
@@ -487,7 +547,38 @@ impl Workbench {
     }
 
     pub(super) fn save_manual(&mut self) {
+        if self.reviewing_locked() {
+            return;
+        }
         let Some(draft) = &self.draft else { return };
+        if let Some(index) = draft.editing {
+            let Some(clip) = self
+                .scan
+                .as_mut()
+                .and_then(|scan| scan.clips.get_mut(index))
+            else {
+                return;
+            };
+            if let Err(e) = clip.set_range(draft.start, draft.end) {
+                self.report_error("Check the start and end times", e);
+                return;
+            }
+            self.draft = None;
+            self.expanded = false;
+            self.filter();
+            self.show_poster();
+            self.mark_dirty();
+            if self.flush() {
+                self.notice = Notice::new(
+                    format!(
+                        "Clip {:02} saved. Previous exports are unchanged.",
+                        index + 1
+                    ),
+                    theme::OK,
+                );
+            }
+            return;
+        }
         let clip = scan::manual(
             draft.video.source.clone(),
             draft.video.media.clone(),
@@ -512,6 +603,7 @@ impl Workbench {
         let index = scan.clips.len();
         scan.clips.push(clip);
         self.draft = None;
+        self.expanded = false;
         self.search.clear();
         self.kept_only = false;
         self.selected = Some(index);

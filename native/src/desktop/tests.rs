@@ -169,6 +169,14 @@ fn accessible_rows_select_without_playing_and_keep_has_a_separate_target() {
     assert!(!screen.app.current().unwrap().keep);
     screen.key(Key::ArrowDown, Modifiers::NONE);
     assert_eq!(screen.app.selected, Some(2));
+    let after = screen.frame(vec![]);
+    for i in 1..=4 {
+        let name = format!("Keep clip {i}");
+        assert_eq!(
+            widget(&tree, &name).bounds(),
+            widget(&after, &name).bounds()
+        );
+    }
 }
 
 #[test]
@@ -251,6 +259,56 @@ fn export_audio_previews_the_selected_track_and_blocks_missing_tracks() {
     assert_eq!(screen.app.preview_track(), Some(0));
     assert_eq!(screen.app.scan.as_ref().unwrap().settings.track, 0);
     assert!(screen.app.dirty_since.is_none());
+}
+
+#[test]
+fn trim_edit_previews_the_range_and_preserves_notes_history_and_keep_state() {
+    let mut screen = Screen::review();
+    let scan = screen.app.scan.as_mut().unwrap();
+    let id = scan.id.clone();
+    let clip = &mut scan.clips[0];
+    let original = clip.range();
+    clip.note = "final round".into();
+    clip.keep = false;
+    clip.exports.push("first.mp4".into());
+    screen.click("Trim clip");
+    assert_eq!(screen.app.draft.as_ref().unwrap().editing, Some(0));
+    screen.app.player.position = 3.;
+    let invalid = screen.key(Key::I, Modifiers::NONE);
+    assert!(widget(&invalid, "Save trim").is_disabled());
+    screen.key(Key::S, Modifiers::COMMAND);
+    assert!(screen.app.draft.is_some());
+    assert_eq!(screen.app.current().unwrap().range(), original);
+    screen.app.player.position = 1.;
+    screen.key(Key::I, Modifiers::NONE);
+    screen.app.player.position = 4.5;
+    screen.key(Key::O, Modifiers::NONE);
+    screen.app.toggle_range_preview();
+    let range = screen.app.video().unwrap().range();
+    assert_eq!((range.start, range.peak, range.end), (1., 2., 4.5));
+    screen.app.toggle_range_preview();
+    assert_eq!(screen.app.video().unwrap().end, 90.);
+    screen.click("Save trim");
+    assert!(screen.app.draft.is_none());
+    assert_eq!(screen.app.selected, Some(0));
+    let saved = screen.app.profile.load(&id).unwrap();
+    assert_eq!(saved.clips.len(), 8);
+    let trimmed = &saved.clips[0];
+    assert_eq!(trimmed.range(), range);
+    assert_eq!(trimmed.original_range, Some(original));
+    assert_eq!(trimmed.note, "final round");
+    assert!(!trimmed.keep);
+    assert_eq!(trimmed.exports, [PathBuf::from("first.mp4")]);
+    screen.key(Key::T, Modifiers::NONE);
+    screen.click("Reset range");
+    screen.click("Cancel");
+    assert_eq!(screen.app.current().unwrap().range(), range);
+    screen.key(Key::T, Modifiers::NONE);
+    screen.click("Reset range");
+    screen.key(Key::S, Modifiers::COMMAND);
+    let reset = screen.app.profile.load(&id).unwrap();
+    assert_eq!(reset.clips[0].range(), original);
+    assert!(reset.clips[0].original_range.is_none());
 }
 
 #[test]

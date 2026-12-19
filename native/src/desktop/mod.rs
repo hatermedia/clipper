@@ -81,6 +81,14 @@ struct Draft {
     video: Clip,
     start: f64,
     end: f64,
+    editing: Option<usize>,
+    preview: Option<Clip>,
+}
+
+impl Draft {
+    fn check(&self) -> Result<()> {
+        self.video.check_range(self.start, self.end)
+    }
 }
 
 pub struct Workbench {
@@ -227,7 +235,7 @@ impl Workbench {
     fn video(&self) -> Option<&Clip> {
         self.draft
             .as_ref()
-            .map(|d| &d.video)
+            .map(|d| d.preview.as_ref().unwrap_or(&d.video))
             .or_else(|| self.current())
             .or_else(|| {
                 if self.scan.as_ref().is_none_or(|s| s.clips.is_empty()) {

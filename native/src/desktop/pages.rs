@@ -119,7 +119,7 @@ impl Workbench {
             if self.draft.is_some() {
                 ui.colored_label(
                     CAUTION,
-                    "Finish or cancel the manual cut in Review before opening another scan.",
+                    "Finish or cancel the cut in Review before opening another scan.",
                 );
             }
             let query = self.library_query.trim().to_lowercase();
@@ -629,7 +629,7 @@ impl Workbench {
                     for step in [
                         "1. Drop a recording or folder into Review. Quick scan looks for audio and motion peaks. AI director looks at sampled frames.",
                         "2. Click Find highlights. Each scan is saved in Library. Check the evidence before relying on an AI suggestion.",
-                        "3. Select a row to see a still frame. Press Space to play the clip from its start. Use New cut to select your own range.",
+                        "3. Select a row to see a still frame. Space plays the clip. Trim clip adjusts its bounds. New cut creates a separate clip.",
                         "4. Mark the clips to keep. Export can save the current clip or every kept clip, even those hidden by a filter.",
                         "5. Choose a resized format to compare the crop with the original. Expand the viewer to see just the output framing.",
                         "6. Check Export audio. All audio tracks can include separate mic and chat streams. Select one to preview and export it, or choose No audio. Subtitles use the scan transcript.",
@@ -661,6 +661,8 @@ impl Workbench {
                         ("Up / Down", "Previous or next clip"),
                         ("Space", "Play or pause"),
                         ("Left / Right", "Seek five seconds"),
+                        ("T", "Trim selected clip"),
+                        ("I / O", "Set start or end while editing"),
                         ("K", "Toggle keep"),
                         ("L", "Toggle loop"),
                         ("F", "Expand or restore the viewer"),

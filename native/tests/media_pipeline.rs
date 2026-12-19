@@ -352,6 +352,82 @@ fn preview_framing_tracks_the_pixels_in_a_vertical_export() -> Result<()> {
         midpoints.push(frame.get_pixel(frame.width() / 2, frame.height() / 2)[0]);
     }
     assert!(midpoints[0] < 12 && (112..=144).contains(&midpoints[1]) && midpoints[2] > 240);
+    // The camera path keeps its original time base when start is moved in
+    // either direction. Compare real trimmed pixels at the same source time.
+    for start in [1.75, 0.5] {
+        clip.set_range(start, 2.875)?;
+        let saved = export::render(&tools, &clip, 2, &options, &Default::default(), &job)?;
+        for (at, expected) in [(2., 128u8), (2.75, 255)] {
+            let frame =
+                image::load_from_memory(&tools.frame(&saved.path, at - start, &job.stop)?)?
+                    .into_luma8();
+            let actual = frame.get_pixel(frame.width() / 2, frame.height() / 2)[0];
+            assert!(
+                actual.abs_diff(expected) <= 12,
+                "trim start={start} at={at}: {actual}"
+            );
+            let [left, _, right, _] = export::preview_crop(&clip, &options, 16. / 9., at);
+            let focus = (left + right) * 0.5;
+            assert!((focus - if at == 2. { 0.5 } else { 0.74 }).abs() < 0.001);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_rescan_recovers_an_edited_range_only_for_the_same_recording_and_peak() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let job = Job::default();
+    let original = recording(&tools, root.path())?;
+    let mut edited = original.clone();
+    edited.set_range(1.7, 2.)?;
+    edited.note = "tighter edit".into();
+    let mut saved = Scan {
+        clips: vec![edited.clone()],
+        ..Default::default()
+    };
+    profile.save(&mut saved)?;
+    for (peak, changed, restored) in [
+        (1.8, false, true),
+        (1.9, false, false),
+        (2.25, false, false),
+        (1.8, true, false),
+    ] {
+        let mut next = original.clone();
+        next.peak = peak;
+        if changed {
+            next.media.modified_ms += 20;
+        }
+        let mut scan = Scan {
+            clips: vec![next],
+            ..Default::default()
+        };
+        profile.inherit(&mut scan, &job)?;
+        assert_eq!(scan.clips[0].note == "tighter edit", restored);
+        assert_eq!(scan.clips[0].original_range.is_some(), restored);
+        if restored {
+            assert_eq!(scan.clips[0].range(), edited.range());
+            let options = Export {
+                folder: root.path().join("out"),
+                format: Format::H264,
+                hardware: Hardware::Cpu,
+                subtitles: true,
+                ..Default::default()
+            };
+            let result = export::render(
+                &tools,
+                &scan.clips[0],
+                1,
+                &options,
+                &Default::default(),
+                &job,
+            )?;
+            let srt = fs::read_to_string(result.subtitles.unwrap())?;
+            assert!(srt.contains("00:00:00,000 --> 00:00:00,300"));
+        }
+    }
     Ok(())
 }
 

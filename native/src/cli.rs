@@ -35,6 +35,8 @@ struct Cli {
 enum Action {
     /// Analyze files or folders. Results are saved to the local review library.
     Scan(ScanArgs),
+    /// Edit one saved clip without touching the recording or earlier exports.
+    Edit(EditArgs),
     /// Export kept clips from an existing library scan.
     Export {
         /// Scan ID from `clipper library`.
@@ -105,6 +107,90 @@ enum Action {
         #[command(flatten)]
         output: OutputArgs,
     },
+}
+
+#[derive(Args)]
+struct EditArgs {
+    /// Scan ID from `clipper library`.
+    id: String,
+    /// Revision of the scan you reviewed.
+    #[arg(long)]
+    revision: u64,
+    /// One-based clip number within the scan.
+    #[arg(long)]
+    clip: usize,
+    /// New start time in the source recording, in seconds.
+    #[arg(long)]
+    start: Option<f64>,
+    /// New end time in the source recording, in seconds.
+    #[arg(long)]
+    end: Option<f64>,
+    /// Restore both bounds from before the first trim.
+    #[arg(long, conflicts_with_all = ["start", "end"])]
+    reset_range: bool,
+    /// Include this clip in the next kept export (true or false).
+    #[arg(long)]
+    keep: Option<bool>,
+    /// Replace the review note. Use an empty value to clear it.
+    #[arg(long)]
+    note: Option<String>,
+    /// Replace the comma-separated tags.
+    #[arg(long)]
+    tags: Option<String>,
+}
+
+impl EditArgs {
+    fn run(self, profile: &Profile) -> Result<()> {
+        ensure!(
+            self.reset_range
+                || self.start.is_some()
+                || self.end.is_some()
+                || self.keep.is_some()
+                || self.note.is_some()
+                || self.tags.is_some(),
+            "Specify a range, --reset-range, --keep, --note or --tags"
+        );
+        let mut scan = profile.load(&self.id)?;
+        ensure!(
+            scan.revision == self.revision,
+            "This scan changed. Review the latest revision with `clipper library {}`.",
+            self.id
+        );
+        ensure!(
+            (1..=scan.clips.len()).contains(&self.clip),
+            "Clip number is outside the scan"
+        );
+        let clip = &mut scan.clips[self.clip - 1];
+        if self.reset_range {
+            let original = clip.original();
+            clip.set_range(original.start, original.end)?;
+        } else if self.start.is_some() || self.end.is_some() {
+            clip.set_range(
+                self.start.unwrap_or(clip.start),
+                self.end.unwrap_or(clip.end),
+            )?;
+        }
+        if let Some(keep) = self.keep {
+            clip.keep = keep;
+        }
+        if let Some(text) = self.note {
+            ensure!(
+                text.chars().count() <= 5000,
+                "Limit the note to 5000 characters"
+            );
+            clip.note = text;
+        }
+        if let Some(tags) = self.tags {
+            ensure!(tags.chars().count() <= 500, "Limit tags to 500 characters");
+            clip.tags = tags;
+        }
+        let range = clip.range();
+        let keep = clip.keep;
+        profile.save(&mut scan)?;
+        print_json(&serde_json::json!({
+            "id":scan.id, "revision":scan.revision, "clip":self.clip, "range":range, "keep":keep
+        }))
+    }
 }
 
 #[derive(Args)]
@@ -282,6 +368,7 @@ fn main() -> Result<()> {
     let profile = Profile::discover()?;
     match cli.action {
         Action::Scan(args) => args.run(&profile, &job),
+        Action::Edit(args) => args.run(&profile),
         Action::Export { id, clip, output } => {
             let mut scan = profile.load(&id)?;
             let selected = match clip {

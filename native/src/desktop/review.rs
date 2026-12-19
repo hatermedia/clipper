@@ -18,14 +18,26 @@ const COLUMNS: f32 = 28.;
 
 fn viewer_height(height: f32, share: f32) -> f32 {
     let free = (height - TITLE - TRANSPORT - SPLIT).max(1.);
-    let max = (free - TABLE_TITLE - COLUMNS - 2. * ROW).max(1.);
-    let initial = (free - TABLE_TITLE - COLUMNS - 4. * ROW).max(240.);
+    let content = free - TABLE_TITLE - COLUMNS;
+    let max = (content - 2. * ROW).max(1.);
     let target = if (share - 0.59).abs() < 0.001 {
-        (free * share).min(initial)
+        // Fit whole rows on launch. After the user drags the splitter, the
+        // viewer should follow the pointer without snapping.
+        let initial = (free * share).min((content - 4. * ROW).max(240.));
+        let rows = ((content - initial) / ROW).round();
+        content - rows * ROW
     } else {
         free * share
     };
     target.clamp(185_f32.min(max), max)
+}
+
+fn row_offset(index: usize, count: usize, height: f32) -> f32 {
+    let rows = ((height / ROW).floor() as usize).max(1);
+    let first = index
+        .saturating_sub(rows / 2)
+        .min(count.saturating_sub(rows));
+    first as f32 * ROW
 }
 
 pub(super) fn timecode(t: f64) -> String {
@@ -221,10 +233,18 @@ impl Workbench {
         let resizable = self.inspector == Inspector::Export
             && self.prefs.export.format.dimensions().is_some()
             && self.current().is_some();
+        let can_trim =
+            !resizable && self.current().is_some() && self.draft.is_none() && !self.expanded;
         let wide = ui.available_width() > 675.;
         let name_width = ui.available_width()
             - if wide { 372. } else { 202. }
-            - if resizable { 64. } else { 0. };
+            - if resizable {
+                64.
+            } else if can_trim {
+                92.
+            } else {
+                0.
+            };
         slot_label(ui, name_width.max(40.), 26., strong(text)).on_hover_text(path);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let expand = if self.expanded { "Restore" } else { "Expand" };
@@ -253,8 +273,15 @@ impl Workbench {
                 {
                     self.begin_manual(false);
                 }
-            } else if self.draft.is_some() {
-                ui.label(small("Full recording"));
+                if can_trim && ui
+                    .add_enabled(!self.reviewing_locked(), Button::new("Trim clip"))
+                    .on_hover_text("Edit this clip's start and end (T)")
+                    .clicked()
+                {
+                    self.begin_trim();
+                }
+            } else if let Some(draft) = &self.draft {
+                ui.label(small(if draft.preview.is_some() { "Cut preview" } else { "Full recording" }));
             }
             if wide && let Some(meta) = meta {
                 ui.label(small(meta));
@@ -544,14 +571,18 @@ impl Workbench {
                 .auto_shrink([false, false]);
             if self.scroll_to_selection {
                 if let Some(index) = self.visible.iter().position(|i| Some(*i) == self.selected) {
-                    let center = (index as f32 + 0.5) * ROW - body.height() * 0.5;
-                    scroll = scroll.vertical_scroll_offset(center.max(0.));
+                    scroll = scroll.vertical_scroll_offset(row_offset(
+                        index,
+                        self.visible.len(),
+                        body.height(),
+                    ));
                 }
                 self.scroll_to_selection = false;
             }
             let mut select = None;
             let mut toggle = None;
-            let editable = !self.reviewing_locked() && self.draft.is_none();
+            let selectable = self.draft.is_none();
+            let editable = !self.reviewing_locked() && selectable;
             let scan = self.scan.as_ref().unwrap();
             scroll.show_rows(ui, ROW, self.visible.len(), |ui, rows| {
                 for row in rows {
@@ -564,9 +595,12 @@ impl Workbench {
                     let keep_cell = band(rect, rect.top(), ROW, 0.);
                     let keep_cell = Rect::from_min_size(keep_cell.min, vec2(56., ROW));
                     let main = Rect::from_min_max(keep_cell.right_top(), rect.max);
-                    let r = ui
-                        .interact(main, id, Sense::click())
-                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let r = if selectable {
+                        ui.interact(main, id, Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                    } else {
+                        ui.interact(main, id, Sense::hover())
+                    };
                     let check = ui.interact(
                         keep_cell,
                         id.with("keep"),
@@ -579,7 +613,7 @@ impl Workbench {
                     r.widget_info(|| {
                         WidgetInfo::selected(
                             WidgetType::SelectableLabel,
-                            true,
+                            selectable,
                             current,
                             format!(
                                 "Clip {}: {}, {} to {}, score {}",
@@ -951,6 +985,31 @@ mod tests {
             assert!(expanded.height() > result.height());
         }
         assert!(comparison_rects(rect, 1., 1., false).0.is_none());
+    }
+
+    #[test]
+    fn navigating_the_table_keeps_whole_rows_under_the_header() {
+        for height in [640., 720., 768., 840., 960., 1080.] {
+            let space = height - 58. - 46.;
+            let body = space
+                - viewer_height(space, 0.59)
+                - TITLE
+                - TRANSPORT
+                - SPLIT
+                - TABLE_TITLE
+                - COLUMNS;
+            assert_eq!(body % ROW, 0.);
+            for count in [1, 4, 7, 110] {
+                for selected in 0..count {
+                    let scroll = row_offset(selected, count, body);
+                    assert_eq!(scroll % ROW, 0.);
+                    let top = selected as f32 * ROW - scroll;
+                    assert!(top >= 0. && top + ROW <= body);
+                    assert!(scroll <= (count as f32 * ROW - body).max(0.));
+                }
+            }
+        }
+        assert_eq!(row_offset(2, 7, 4. * ROW), 0.);
     }
 
     #[test]
