@@ -6,7 +6,7 @@ use clipper_core::{
     job::{self, Job},
     media::{self, Tools},
     model::{Clip, Detection, Export, Format, Hardware, Line, Mode},
-    scan,
+    preview, scan,
     storage::Profile,
 };
 use std::{
@@ -71,6 +71,39 @@ fn recording(tools: &Tools, folder: &Path) -> Result<Clip> {
         keep: true,
         ..Default::default()
     })
+}
+
+#[test]
+fn preview_uses_the_same_seek_and_end_for_sound_and_picture() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let clip = recording(&tools, root.path())?;
+    let stop = Default::default();
+    for at in [clip.start, 1.307, clip.end - 0.35] {
+        let mut frames = 0;
+        let mut samples = 0;
+        let mut audible = false;
+        preview::video(&tools, &clip, at, &stop, |frame| {
+            assert_eq!(frame.number, frames);
+            assert_eq!(frame.size, [960, 540]);
+            assert_eq!(frame.rgb.len(), 960 * 540 * 3);
+            frames += 1;
+            Ok(())
+        })?;
+        preview::audio(&tools, &clip, 0, at, &stop, |packet| {
+            assert!(packet.iter().all(|v| v.is_finite()));
+            samples += packet.len();
+            audible |= packet.iter().any(|v| v.abs() > 0.01);
+            Ok(())
+        })?;
+        let video_time = frames as f64 / f64::from(preview::FPS);
+        let audio_time =
+            samples as f64 / f64::from(preview::AUDIO_HZ * u32::from(preview::CHANNELS));
+        assert!(audible && (clip.end - at - audio_time).abs() < 0.025);
+        assert!((video_time - audio_time).abs() < 0.08);
+    }
+    assert!(preview::audio(&tools, &clip, 1, clip.start, &stop, |_| Ok(())).is_err());
+    Ok(())
 }
 
 #[test]
@@ -180,7 +213,10 @@ fn real_peaks_reopen_rescan_and_export_only_kept_clips() -> Result<()> {
         "-i",
         "sine=frequency=500:sample_rate=32000:duration=18",
         "-af",
-        "volume=0:enable='not(between(t,3,5)+between(t,12,14))'",
+        // Equal-volume plateaus do not have a unique peak. Different AAC
+        // encoders can put their loudest packet anywhere within the plateau.
+        // Center each burst on a single half-second measurement bin instead.
+        "volume=0:enable='not(between(t,3.05,3.45)+between(t,12.05,12.45))'",
         "-c:v",
         "libx264",
         "-threads",
@@ -222,8 +258,12 @@ fn real_peaks_reopen_rescan_and_export_only_kept_clips() -> Result<()> {
     assert_eq!(original.errors.len(), 1);
     assert!(original.errors[0].contains("unfinished.webm"));
     assert_eq!(original.clips.len(), 2);
-    for (clip, expected) in original.clips.iter().zip([3.0, 12.0]) {
-        assert!((clip.peak - expected).abs() < 1.);
+    for (clip, expected) in original.clips.iter().zip([3.25, 12.25]) {
+        assert!(
+            (clip.peak - expected).abs() < 0.25,
+            "peak at {}, expected {expected}",
+            clip.peak
+        );
         assert_eq!(clip.reason, "Audio peak");
     }
     assert!(!profile.root.exists());

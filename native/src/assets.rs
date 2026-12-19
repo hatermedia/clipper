@@ -649,8 +649,9 @@ fn install(
         .tempdir_in(parent)?;
     let mut parts = Vec::new();
     let mut names = HashSet::new();
+    let files_job = job.part(0., 0.96);
     for (i, &asset) in package.files().iter().enumerate() {
-        let part = job.item(i, package.files().len());
+        let part = files_job.item(i, package.files().len());
         let path = job::wait(
             runtime,
             &part.stop,
@@ -678,7 +679,7 @@ fn install(
         package.name()
     );
     if package.executable().is_some() {
-        verify_runtime(package, staging.path(), &job.part(0.98, 1.))?;
+        verify_runtime(package, staging.path(), &job.part(0.96, 0.999))?;
     }
     job.check()?;
     // The old install stays in place until every file in the new one passes.
@@ -888,6 +889,7 @@ fn copy_checked(
 ) -> Result<()> {
     let mut buf = vec![0; 1 << 20];
     let mut done = 0;
+    let mut last = std::time::Instant::now();
     loop {
         job.check()?;
         let n = input.read(&mut buf)?;
@@ -897,10 +899,15 @@ fn copy_checked(
         ensure!(n as u64 <= size - done, "Unexpected file size");
         output.write_all(&buf[..n])?;
         done += n as u64;
-        job.progress(
-            done as f32 / size.max(1) as f32,
-            "Installing verified files",
-        );
+        // A compressed stream may return just a few bytes per read. Reporting
+        // every chunk can flood a GUI event queue or saturate redirected stderr.
+        if last.elapsed().as_millis() >= 100 || done == size {
+            job.progress(
+                done as f32 / size.max(1) as f32,
+                "Installing verified files",
+            );
+            last = std::time::Instant::now();
+        }
     }
     ensure!(done == size, "Incomplete file in the runtime archive");
     Ok(())
@@ -999,6 +1006,27 @@ mod tests {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn short_reads_do_not_generate_a_progress_event_per_byte() {
+        struct Tiny(usize);
+        impl Read for Tiny {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Ok(0);
+                }
+                self.0 -= 1;
+                buf[0] = b'.';
+                Ok(1)
+            }
+        }
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = count.clone();
+        let job = Job::new(Default::default(), move |_, _| {
+            sink.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        copy_checked(&mut Tiny(10_000), &mut Vec::new(), 10_000, &job).unwrap();
+        assert!((1..10).contains(&count.load(std::sync::atomic::Ordering::Relaxed)));
     }
     #[test]
     fn new_profiles_use_vulkan_and_never_double_count_ears() {

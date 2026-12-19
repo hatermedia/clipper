@@ -317,7 +317,7 @@ fn clip_key(clip: &Clip) -> (String, i64, i64) {
     )
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path, limit: u64) -> Result<T> {
     let file = File::open(path).with_context(|| format!("Opening {}", path.display()))?;
     ensure!(
         file.metadata()?.len() <= limit,

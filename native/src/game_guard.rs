@@ -31,7 +31,7 @@ fn game_name(name: &str) -> Option<String> {
 
 /// Only process names are examined. No inventory, window titles or command
 /// lines are stored or transmitted.
-fn game_running() -> Option<String> {
+pub(crate) fn game_running() -> Option<String> {
     let mut system = System::new();
     system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     system
