@@ -271,26 +271,71 @@ fn publish(mut temp: TempPath, target: &Path) -> Result<PathBuf> {
     bail!("Too many files with the same name. Change the filename template.")
 }
 
-fn focus_expr(clip: &Clip, framing: Framing) -> String {
+// Both the live framing preview and the FFmpeg filter use this bounded path.
+// Reject a malformed path as a whole so a partially valid sequence cannot
+// produce momentary camera jumps or non-finite filter arguments.
+fn camera(clip: &Clip, framing: Framing) -> (f32, &[[f32; 2]]) {
     let fixed = match framing {
         Framing::Left => 0.2,
         Framing::Right => 0.8,
         Framing::Action if clip.focus_x > 0. => clip.focus_x.clamp(0.05, 0.95),
         _ => 0.5,
     };
-    if framing != Framing::Action || clip.focus_path.len() < 2 {
-        return format!("{fixed:.4}");
+    let path = &clip.focus_path;
+    if framing == Framing::Action
+        && (2..=17).contains(&path.len())
+        && path.iter().all(|&[t, x]| {
+            t.is_finite()
+                && t >= 0.
+                && t <= clip.duration() as f32 + 0.01
+                && (0.0..=1.).contains(&x)
+        })
+        && path.windows(2).all(|pair| pair[1][0] - pair[0][0] >= 0.001)
+    {
+        return (path[path.len() - 1][1], path);
     }
-    let mut expr = format!("{:.4}", clip.focus_path.last().unwrap()[1].clamp(0., 1.));
-    for pair in clip.focus_path.windows(2).take(16).rev() {
+    (fixed, &[])
+}
+
+fn focus_expr(clip: &Clip, framing: Framing) -> String {
+    let (last, path) = camera(clip, framing);
+    let mut expr = format!("{last:.4}");
+    for pair in path.windows(2).rev() {
         let [a, x] = pair[0];
         let [b, y] = pair[1];
-        if b > a && a >= 0. && b.is_finite() && (0.0..=1.).contains(&x) && (0.0..=1.).contains(&y) {
-            let slope = (y - x) / (b - a);
-            expr = format!("if(lt(t,{b:.3}),{x:.4}+{slope:.5}*max(0,t-{a:.3}),{expr})");
-        }
+        let slope = (y - x) / (b - a);
+        expr = format!("if(lt(t,{b:.3}),{x:.4}+{slope:.8}*max(0,t-{a:.3}),{expr})");
     }
     expr
+}
+
+/// Normalized left, top, right, bottom of the picture included in the output.
+/// Use the displayed aspect after autorotation. The renderer works from a
+/// scaled preview, so final even-pixel crop rounding can differ slightly.
+pub fn preview_crop(clip: &Clip, options: &Export, aspect: f32, at: f64) -> [f32; 4] {
+    const FULL: [f32; 4] = [0., 0., 1., 1.];
+    let Some((w, h)) = options.format.dimensions() else {
+        return FULL;
+    };
+    if options.framing == Framing::Fit || !aspect.is_finite() || aspect <= 0. {
+        return FULL;
+    }
+    let (last, path) = camera(clip, options.framing);
+    let t = (at - clip.start) as f32;
+    let focus = path
+        .windows(2)
+        .find_map(|pair| {
+            let [a, x] = pair[0];
+            let [b, y] = pair[1];
+            (t < b).then(|| x + (y - x) * (t - a).max(0.) / (b - a))
+        })
+        .unwrap_or(last);
+    let output_aspect = w as f32 / h as f32;
+    let width = (output_aspect / aspect).min(1.);
+    let height = (aspect / output_aspect).min(1.);
+    let left = (focus - width * 0.5).clamp(0., 1. - width);
+    let top = (1. - height) * 0.5;
+    [left, top, left + width, top + height]
 }
 
 pub fn video_filter(clip: &Clip, options: &Export) -> String {
@@ -575,6 +620,36 @@ mod tests {
             filename(&clip, 2, &opts).unwrap(),
             "Rounds_02_00-03_00-05_win.mp4"
         );
+    }
+    #[test]
+    fn framing_preview_uses_local_time_and_ignores_invalid_camera_paths() {
+        let mut clip = Clip {
+            start: 36.,
+            end: 42.,
+            focus_x: 0.4,
+            focus_path: vec![[0., 0.05], [3., 0.5], [6., 0.95]],
+            ..Default::default()
+        };
+        let mut opt = Export {
+            format: Format::Vertical,
+            ..Default::default()
+        };
+        let aspect = 16. / 9.;
+        let center = |uv: [f32; 4]| (uv[0] + uv[2]) / 2.;
+        assert_eq!(preview_crop(&clip, &opt, aspect, 36.)[0], 0.);
+        assert!((center(preview_crop(&clip, &opt, aspect, 37.5)) - 0.275).abs() < 0.001);
+        assert_eq!(preview_crop(&clip, &opt, aspect, 42.)[2], 1.);
+        assert!(video_filter(&clip, &opt).contains("if(lt(t,3.000)"));
+        clip.focus_path[1][0] = f32::NAN;
+        assert!((center(preview_crop(&clip, &opt, aspect, 39.)) - 0.4).abs() < 0.001);
+        assert!(!video_filter(&clip, &opt).contains("if(lt"));
+        opt.framing = Framing::Fit;
+        assert_eq!(preview_crop(&clip, &opt, aspect, 39.), [0., 0., 1., 1.]);
+        opt.framing = Framing::Right;
+        opt.format = Format::Landscape;
+        let tall = preview_crop(&clip, &opt, 9. / 16., 39.);
+        assert_eq!([tall[0], tall[2]], [0., 1.]);
+        assert!((tall[1] + tall[3] - 1.).abs() < 0.001);
     }
     #[test]
     fn publishing_never_clobbers_a_sibling() {

@@ -197,6 +197,21 @@ fn shortcuts_yield_to_search_and_never_toggle_hidden_clips() {
 }
 
 #[test]
+fn resized_exports_offer_a_framing_preview_without_changing_the_review() {
+    let mut screen = Screen::review();
+    screen.app.prefs.export.format = clipper_core::model::Format::Vertical;
+    screen.key(Key::E, Modifiers::COMMAND);
+    assert!(screen.app.preview_framing);
+    screen.click("Preview framing");
+    assert!(!screen.app.preview_framing);
+    screen.click("Preview framing");
+    assert!(screen.app.preview_framing);
+    assert_eq!(screen.app.selected, Some(0));
+    assert_eq!(screen.app.scan.as_ref().unwrap().kept(), 8);
+    assert!(screen.app.dirty_since.is_none());
+}
+
+#[test]
 fn focus_moves_by_tab_and_activates_a_named_destination() {
     let mut screen = Screen::review();
     let mut visited = vec![];
@@ -356,14 +371,24 @@ fn locating_a_moved_recording_checks_every_cut_and_keeps_the_old_review() -> Res
     clipper_core::job::run(cmd.arg(&old), &job.stop, 30)?;
     let mut clip = work::source(&tools, old.canonicalize()?, &job)?;
     clip.note = "Keep the ending".into();
+    let sibling = dir.path().join("second recording");
+    std::fs::create_dir(&sibling)?;
+    let alias = sibling.join("../race.mp4");
     let other = Clip {
-        source: dir.path().join("other.mp4"),
+        source: sibling.join("race.mp4"),
         ..clip.clone()
     };
     let mut original = Scan {
-        inputs: vec![old.clone(), other.source.clone()],
+        inputs: vec![old.clone(), other.source.clone(), alias.clone()],
         files: 2,
-        clips: vec![clip.clone(), other.clone(), clip],
+        clips: vec![
+            Clip {
+                source: alias,
+                ..clip.clone()
+            },
+            other.clone(),
+            clip,
+        ],
         ..Default::default()
     };
     profile.save(&mut original)?;

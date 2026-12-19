@@ -1,7 +1,8 @@
-use super::{Dialog, Page, Workbench, clip_title, count, human_path, theme::*};
+use super::{Dialog, Inspector, Page, Workbench, clip_title, count, human_path, theme::*};
 use clipper_core::{
     assets::Package,
-    model::{Clip, clock, label},
+    export,
+    model::{Clip, Framing, clock, label},
 };
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CursorIcon, FontId, Frame, Label, Layout, Margin, Pos2,
@@ -217,8 +218,13 @@ impl Workbench {
                 clock(clip.media.duration)
             )
         });
+        let resizable = self.inspector == Inspector::Export
+            && self.prefs.export.format.dimensions().is_some()
+            && self.current().is_some();
         let wide = ui.available_width() > 675.;
-        let name_width = ui.available_width() - if wide { 372. } else { 202. };
+        let name_width = ui.available_width()
+            - if wide { 372. } else { 202. }
+            - if resizable { 64. } else { 0. };
         slot_label(ui, name_width.max(40.), 26., strong(text)).on_hover_text(path);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let expand = if self.expanded { "Restore" } else { "Expand" };
@@ -232,7 +238,10 @@ impl Workbench {
             {
                 self.expanded = !self.expanded;
             }
-            if self.draft.is_none() && !self.expanded {
+            if resizable {
+                ui.checkbox(&mut self.preview_framing, "Preview framing")
+                    .on_hover_text("Compare the selected crop with the recording. The final export rounds to even pixels.");
+            } else if self.draft.is_none() && !self.expanded {
                 if ui
                     .add_enabled(
                         !self.reviewing_locked()
@@ -315,14 +324,53 @@ impl Workbench {
         }
         if let Some(texture) = &self.player.texture {
             let image_size = texture.size_vec2();
-            let factor = (rect.width() / image_size.x).min(rect.height() / image_size.y);
-            let target = Rect::from_center_size(rect.center(), image_size * factor);
-            ui.painter().image(
-                texture.id(),
-                target,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            let full = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
+            if self.inspector == Inspector::Export
+                && self.preview_framing
+                && let Some(clip) = self.current()
+                && let Some((w, h)) = self.prefs.export.format.dimensions()
+            {
+                let aspect = image_size.x / image_size.y;
+                let [x0, y0, x1, y1] =
+                    export::preview_crop(clip, &self.prefs.export, aspect, self.player.position);
+                let uv = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+                let output_aspect = w as f32 / h as f32;
+                let (source, output) = comparison_rects(rect, aspect, output_aspect, self.expanded);
+                let painter = ui.painter();
+                if let Some(source) = source {
+                    let visible = Rect::from_min_max(
+                        source.min + vec2(source.width() * x0, source.height() * y0),
+                        source.min + vec2(source.width() * x1, source.height() * y1),
+                    );
+                    painter.image(texture.id(), source, full, Color32::from_gray(105));
+                    painter.image(texture.id(), visible, uv, Color32::WHITE);
+                    painter.rect_stroke(visible, 0., Stroke::new(1.5, HOVER), StrokeKind::Inside);
+                    for (frame, text) in [(source, "Original"), (output, "Export")] {
+                        painter.text(
+                            pos2(frame.center().x, frame.top() - 14.),
+                            Align2::CENTER_CENTER,
+                            text,
+                            FontId::proportional(12.),
+                            SECONDARY,
+                        );
+                    }
+                }
+                painter.rect_filled(output, 0., Color32::BLACK);
+                let target = if self.prefs.export.framing == Framing::Fit {
+                    fitted(output, aspect)
+                } else {
+                    output
+                };
+                painter.image(texture.id(), target, uv, Color32::WHITE);
+                painter.rect_stroke(output, 0., Stroke::new(1., BORDER), StrokeKind::Inside);
+            } else {
+                ui.painter().image(
+                    texture.id(),
+                    fitted(rect, image_size.x / image_size.y),
+                    full,
+                    Color32::WHITE,
+                );
+            }
             let response = ui
                 .interact(rect, ui.id().with("preview-picture"), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
@@ -779,6 +827,31 @@ impl Columns {
     }
 }
 
+fn fitted(rect: Rect, aspect: f32) -> Rect {
+    let height = rect.height().min(rect.width() / aspect);
+    Rect::from_center_size(rect.center(), vec2(height * aspect, height))
+}
+
+/// Compare the original and the actual crop without encoding another video.
+/// A matching aspect or an expanded viewer gives the whole area to the result.
+fn comparison_rects(rect: Rect, input: f32, output: f32, expanded: bool) -> (Option<Rect>, Rect) {
+    let gap = 22.;
+    let available = rect.shrink2(vec2(EDGE, 4.));
+    let height = (available.height() - 25.).min((available.width() - gap) / (input + output));
+    if expanded || (input - output).abs() < 0.01 || height * input.min(output).min(1.) < 62. {
+        return (None, fitted(rect, output));
+    }
+    let width = height * (input + output) + gap;
+    let left = rect.center().x - width * 0.5;
+    let top = rect.center().y + (25. - height) * 0.5;
+    let original = Rect::from_min_size(pos2(left, top), vec2(height * input, height));
+    let target = Rect::from_min_size(
+        pos2(original.right() + gap, top),
+        vec2(height * output, height),
+    );
+    (Some(original), target)
+}
+
 fn paint_text(ui: &Ui, rect: Rect, x: f32, text: &str, font: FontId, color: Color32) {
     ui.painter().text(
         pos2(rect.left() + x, rect.center().y),
@@ -853,6 +926,25 @@ fn film_mark(ui: &Ui, rect: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_comparison_preserves_both_aspects_and_fits_the_compact_viewer() {
+        let rect = Rect::from_min_size(pos2(319., 102.), vec2(600., 185.));
+        for (input, output) in [(16. / 9., 9. / 16.), (9. / 16., 16. / 9.), (21. / 9., 1.)] {
+            let (original, result) = comparison_rects(rect, input, output, false);
+            let original = original.unwrap();
+            assert!(original.right() < result.left());
+            for (frame, aspect) in [(original, input), (result, output)] {
+                assert!(frame.left() >= rect.left() && frame.right() <= rect.right());
+                assert!(frame.top() - 23. >= rect.top() && frame.bottom() <= rect.bottom());
+                assert!((frame.width() / frame.height() - aspect).abs() < 0.001);
+            }
+            let (hidden, expanded) = comparison_rects(rect, input, output, true);
+            assert!(hidden.is_none());
+            assert!(expanded.height() > result.height());
+        }
+        assert!(comparison_rects(rect, 1., 1., false).0.is_none());
+    }
 
     #[test]
     fn default_split_shows_four_complete_rows_even_at_compact_height() {

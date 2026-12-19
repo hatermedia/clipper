@@ -631,6 +631,7 @@ impl Workbench {
                         "2. Click Find highlights. Each scan is saved in Library. Check the evidence before relying on an AI suggestion.",
                         "3. Select a row to see a still frame. Press Space to play the clip from its start. Use New cut to select your own range.",
                         "4. Mark the clips to keep. Export can save the current clip or every kept clip, even those hidden by a filter.",
+                        "5. Choose a resized format to compare the crop with the original. Expand the viewer to see just the output framing.",
                     ] {
                         ui.add(Label::new(RichText::new(step).size(14.).color(SECONDARY)).wrap());
                         ui.add_space(4.);

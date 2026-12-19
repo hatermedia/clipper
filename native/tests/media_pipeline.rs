@@ -198,6 +198,64 @@ fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
 }
 
 #[test]
+fn preview_framing_tracks_the_pixels_in_a_vertical_export() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("three-zones.mp4");
+    let job = Job::default();
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:s=640x360:r=24:d=4",
+        "-vf",
+        "drawbox=x=212:w=216:h=360:color=gray:t=fill,drawbox=x=428:w=212:h=360:color=white:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "2",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let mut clip = scan::manual(source.clone(), tools.probe(&source, &job.stop)?, 1., 3.)?;
+    clip.focus_path = vec![[0., 0.18], [1., 0.5], [2., 0.82]];
+    let options = Export {
+        format: Format::Vertical,
+        hardware: Hardware::Cpu,
+        folder: root.path().join("cuts"),
+        ..Default::default()
+    };
+    let out = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+    let mut midpoints = vec![];
+    for position in [0.1, 1., 1.9] {
+        let frame =
+            image::load_from_memory(&tools.frame(&out.path, position, &job.stop)?)?.into_luma8();
+        let original =
+            image::load_from_memory(&tools.frame(&source, position + clip.start, &job.stop)?)?
+                .into_luma8();
+        let [x0, _, x1, _] = export::preview_crop(&clip, &options, 16. / 9., position + clip.start);
+        for (fraction, x) in [
+            (0.25, frame.width() / 4),
+            (0.5, frame.width() / 2),
+            (0.75, frame.width() * 3 / 4),
+        ] {
+            let output_gray = frame.get_pixel(x, frame.height() / 2)[0];
+            let u = (x0 + fraction * (x1 - x0)) * original.width() as f32;
+            let expected = original.get_pixel(u as u32, original.height() / 2)[0];
+            assert!(
+                output_gray.abs_diff(expected) <= 12,
+                "at {position}, {fraction}: output {output_gray}, preview {expected}"
+            );
+        }
+        midpoints.push(frame.get_pixel(frame.width() / 2, frame.height() / 2)[0]);
+    }
+    assert!(midpoints[0] < 12 && (112..=144).contains(&midpoints[1]) && midpoints[2] > 240);
+    Ok(())
+}
+
+#[test]
 fn failed_clip_does_not_lose_other_files_or_override_concurrent_edits() -> Result<()> {
     let Some(tools) = ffmpeg() else { return Ok(()) };
     let root = tempfile::tempdir()?;

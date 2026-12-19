@@ -13,7 +13,7 @@ use clipper_core::{
 };
 use std::{
     collections::HashSet,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -79,6 +79,27 @@ pub fn source(tools: &Tools, file: PathBuf, job: &Job) -> Result<Clip> {
     Ok(video)
 }
 
+// Inputs retain the chosen path, whereas discovery expands directory aliases
+// (including Windows 8.3 names). The recording itself may already be gone.
+fn same_recording(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if a.file_name().is_none() || a.file_name() != b.file_name() {
+        return false;
+    }
+    let directory = |p: &Path| {
+        let parent = p.parent()?;
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        parent.canonicalize().ok()
+    };
+    matches!((directory(a), directory(b)), (Some(left), Some(right)) if left == right)
+}
+
 /// Save a copy so that a moved recording can be reviewed without rewriting
 /// history. Matching metadata catches obvious mistakes but does not prove that
 /// the bytes are identical; the user confirms the replacement in the dialog.
@@ -101,7 +122,11 @@ pub fn relink(
         .context("Could not open the selected file")?;
     job.progress(0.1, "Checking the recording");
     let media = tools.probe(&path, &job.stop)?;
-    for clip in scan.clips.iter_mut().filter(|c| c.source == previous) {
+    for clip in scan
+        .clips
+        .iter_mut()
+        .filter(|c| same_recording(&c.source, &previous))
+    {
         job.check()?;
         let old = &clip.media;
         ensure!(
@@ -115,12 +140,19 @@ pub fn relink(
         clip.source.clone_from(&path);
         clip.media.clone_from(&media);
     }
-    for input in &mut scan.inputs {
-        if super::human_path(input) == super::human_path(&previous) {
-            input.clone_from(&path);
+    let mut included = false;
+    scan.inputs.retain_mut(|input| {
+        if !same_recording(input, &previous) && !same_recording(input, &path) {
+            return true;
         }
-    }
-    if !scan.inputs.contains(&path) {
+        if included {
+            return false;
+        }
+        input.clone_from(&path);
+        included = true;
+        true
+    });
+    if !included {
         scan.inputs.push(path);
     }
     scan.id.clear();
