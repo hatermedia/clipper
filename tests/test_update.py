@@ -8,6 +8,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -1120,6 +1121,9 @@ def test_installed_release_proof_reads_the_payload_build_info(
     exe = root / "Clipper.exe"
     exe.write_bytes(b"MZ")
     (root / "BUILD_INFO.txt").write_text("Clipper 9.9.8\n", encoding="utf-8")
+    # Simulate Windows in this module only; changing os.name globally changes
+    # pathlib's concrete path type on POSIX, including inside pytest itself.
+    monkeypatch.setattr(update, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
     monkeypatch.setattr(update, "is_installed_build", lambda: True)
     monkeypatch.setattr(update, "installed_exe", lambda: exe)
 
@@ -2451,7 +2455,7 @@ def test_install_folder_mirrors_setup_registry_precedence(
         HKEY_CURRENT_USER=0, OpenKey=_open_key, QueryValueEx=_query
     )
     monkeypatch.setitem(sys.modules, "winreg", fake)
-    monkeypatch.setattr(update.os, "name", "nt")
+    monkeypatch.setattr(update, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
 
     # The uninstall entry outranks the primary key, exactly as .onInit does.

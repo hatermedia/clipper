@@ -26,11 +26,20 @@ requires_windows = pytest.mark.skipif(
 
 
 @pytest.fixture()
-def pinned(monkeypatch):
+def pinned(monkeypatch, simulated_activation):
     secret = os.urandom(32)
     public = signing.public_key(secret).hex()
     monkeypatch.setattr(launcher_entry, "BUILTIN_PUBLIC_KEYS", (public,))
     return secret, public
+
+
+@pytest.mark.skipif(os.name == "nt", reason="non-Windows activation guard")
+def test_real_activation_gate_rejects_other_platforms() -> None:
+    from clipper import update_activate
+
+    assert not update_activate.activation_supported()
+    with pytest.raises(update_activate.ActivationBlocked, match="Windows"):
+        update_activate._require_windows()
 
 
 def _write(root: Path, rel: str, data: bytes) -> Path:

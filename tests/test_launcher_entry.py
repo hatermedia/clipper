@@ -70,7 +70,7 @@ def test_config_requires_both_paths(tmp_path: Path) -> None:
 def test_config_rejects_malformed_key(tmp_path: Path) -> None:
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
-        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "schema": 1, "install_dir": str(tmp_path / "x"), "transaction_root": str(tmp_path / "y"),
         "public_keys": ["nothex"],
     }), encoding="utf-8")
     with pytest.raises(launcher_entry.EntryError):
@@ -80,7 +80,7 @@ def test_config_rejects_malformed_key(tmp_path: Path) -> None:
 def test_recovery_without_keys_is_forced_disabled(tmp_path: Path) -> None:
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
-        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "schema": 1, "install_dir": str(tmp_path / "x"), "transaction_root": str(tmp_path / "y"),
         "recovery_enabled": True, "public_keys": [],
     }), encoding="utf-8")
     config = launcher_entry.load_config(path)
@@ -101,7 +101,7 @@ def test_config_pinned_key_is_accepted(tmp_path: Path, pinned) -> None:
     _secret, public = pinned
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
-        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "schema": 1, "install_dir": str(tmp_path / "x"), "transaction_root": str(tmp_path / "y"),
         "public_keys": [public],
     }), encoding="utf-8")
     config = launcher_entry.load_config(path)
@@ -115,7 +115,7 @@ def test_config_key_that_differs_from_pinned_is_refused(tmp_path: Path, pinned) 
     attacker = signing.public_key(os.urandom(32)).hex()
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
-        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "schema": 1, "install_dir": str(tmp_path / "x"), "transaction_root": str(tmp_path / "y"),
         "public_keys": [attacker],
     }), encoding="utf-8")
     with pytest.raises(launcher_entry.EntryError):
@@ -128,7 +128,7 @@ def test_recovery_disabled_when_no_key_is_pinned(tmp_path: Path) -> None:
     attacker = signing.public_key(os.urandom(32)).hex()
     path = tmp_path / "launcher.json"
     path.write_text(json.dumps({
-        "schema": 1, "install_dir": "C:/x", "transaction_root": "C:/y",
+        "schema": 1, "install_dir": str(tmp_path / "x"), "transaction_root": str(tmp_path / "y"),
         "recovery_enabled": True, "public_keys": [attacker],
     }), encoding="utf-8")
     with pytest.raises(launcher_entry.EntryError):

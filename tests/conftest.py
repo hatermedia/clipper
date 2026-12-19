@@ -14,6 +14,18 @@ from clipper import update_activate  # noqa: E402
 
 
 @pytest.fixture()
+def simulated_activation(monkeypatch, _fail_closed_registry):
+    """Exercise the swap on disposable trees even on a non-Windows CI runner.
+
+    Keep the native filesystem, lock implementation and registry test adapter.
+    Only the activation platform check is simulated, and only for tests that
+    opt in. The real platform gate is tested independently.
+    """
+    if sys.platform != "win32":
+        monkeypatch.setattr(update_activate, "activation_supported", lambda **_: True)
+
+
+@pytest.fixture()
 def registry_writes() -> list[tuple[str, str]]:
     """Writes captured by the fail-closed test adapter for this test."""
 

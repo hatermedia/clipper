@@ -72,7 +72,7 @@ class FakeTransport:
 
 
 @pytest.fixture()
-def signed_release(tmp_path, keypair, monkeypatch):
+def signed_release(tmp_path, keypair, monkeypatch, simulated_activation):
     """Build a signed 9.9.9 compact release whose base is the current install."""
 
     secret, public = keypair
