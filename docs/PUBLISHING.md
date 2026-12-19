@@ -1,5 +1,11 @@
 # Publishing Clipper
 
+For the unsigned Rust preview, follow the separate
+[Windows preview build and publication checklist](../packaging/native/BUILD.md).
+It uses `native-` tags and has no installer or signed updater.
+
+## Installed 0.9 edition
+
 Clipper ships two ways from the same version:
 
 - Windows installer and portable zip from GitHub Releases

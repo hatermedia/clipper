@@ -1,0 +1,37 @@
+Clipper Windows x64 portable preview: third-party notices
+=========================================================
+
+The Clipper code is provided under the MIT license in LICENSE.txt.
+The two executables use the Rust standard library and third-party software.
+See licenses/rust/COPYRIGHT-library.html and licenses/rust/licenses/ for
+the Rust project's notices and license texts. The build uses static linking
+for the MSVC runtime. Windows system components retain their own terms.
+
+DEPENDENCIES.json lists the exact registry packages Cargo compiled for
+these binaries, including build dependencies and procedural macros. Some
+listed packages run only during compilation. Cargo.lock also covers other
+platforms and development builds. Each inventory entry lists the package's
+declared license expression and the included notices under licenses/crates/.
+The crate sources are available from the listed crates.io URLs. Where a
+crate omitted its workspace licenses, the license texts come from the same
+upstream revision as the published crate. The packaging script verifies
+the additional license files against native/license-sources.json.
+
+Inter and IBM Plex Mono are covered by licenses/fonts/OFL.txt. The egui
+fallback font notices for Hack, Noto Emoji, Ubuntu Light and the emoji icon
+font are included with the epaint_default_fonts package. OpenGL bindings
+use Khronos registry data, Copyright (c) 2013-2018 The Khronos Group Inc.,
+under Apache-2.0. See the license with khronos_api.
+
+FFmpeg, ffprobe, llama.cpp, whisper.cpp, NVIDIA CUDA redistributables and
+model weights are separate components. None are inside this portable ZIP.
+Review the source, download size and terms shown in Hardware before setup,
+or run "clipper.exe models". See the versioned source for download pins:
+https://github.com/hatermedia/clipper/blob/native-__VERSION__/native/src/assets.rs
+
+The optional FFmpeg 9.1 download is the GPLv3 essentials build distributed
+by Gyan Doshi: https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+The accompanying media-sources ZIP contains three upstream source snapshots.
+It does not contain all dependencies of the vendor build. Obtain complete
+corresponding source from the distributor before redistributing that build.
+No source offer for the vendor binaries is made by this preview.

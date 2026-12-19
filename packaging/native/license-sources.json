@@ -1,0 +1,59 @@
+{
+  "0b6901a8c8e6fb1cb5a2dc7c19dc7bee1cc5ad09": {
+    "repo": "AccessKit/accesskit",
+    "files": {
+      "AUTHORS": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+      "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "LICENSE.chromium": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    }
+  },
+  "5801c4a49ff9b2c9ec3f77b3c31272d0da4c5cd3": {
+    "repo": "AccessKit/accesskit",
+    "files": {
+      "AUTHORS": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502",
+      "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+      "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+      "LICENSE.chromium": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    }
+  },
+  "44cdd653e2317d300fb8a6c9c36b03f23991e803": {
+    "repo": "emilk/egui",
+    "files": {
+      "LICENSE-APACHE": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+      "LICENSE-MIT": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+    }
+  },
+  "8271551172eb6fa4cba47369aedd93790c623df9": {
+    "repo": "aclysma/profiling",
+    "files": {
+      "LICENSE-APACHE": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+      "LICENSE-MIT": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+    }
+  },
+  "97c3bb9b2363c0b46ac1633858bf1054fd02a980": {
+    "repo": "RustAudio/dasp",
+    "files": {
+      "LICENSE-APACHE": "756c8d2ab2dc24f256e1455b5f03937f4933d83d7bc9f2d55009fc962377d512",
+      "LICENSE-MIT": "b1d6df41ed3aa96806e74c729444d7c121d90e6660a6aed01d298e03fde475a0"
+    }
+  },
+  "a71229f8eab05000491982a0e6b4b3e66b3e0c6c": {
+    "repo": "DoumanAsh/clipboard-win",
+    "files": {
+      "LICENSE": "c9bff75738922193e67fa726fa225535870d2aa1059f91452c411736284ad566"
+    }
+  },
+  "ea503e8d5fb6d73c6030e6191ce738cd3bf3433e": {
+    "repo": "brendanzab/gl-rs",
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    }
+  },
+  "f150967b1c44ae888e6676f93f639ebc82771bdc": {
+    "repo": "brendanzab/gl-rs",
+    "files": {
+      "LICENSE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    }
+  }
+}

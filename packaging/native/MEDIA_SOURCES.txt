@@ -1,0 +1,19 @@
+Clipper __VERSION__ | Optional media tools: source snapshots
+============================================================
+
+The Clipper portable preview ships no media-tool binaries. Its optional setup
+fetches the FFmpeg 9.1 essentials build directly from the vendor:
+https://github.com/GyanD/codexffmpeg/releases/tag/9.1
+
+These are unmodified upstream source archives for FFmpeg, x264 and x265.
+The attached GPLv3 license applies to the combined vendor build. See the
+individual projects for their own licenses and build instructions.
+
+This is a partial reference collection, not a complete corresponding-source
+bundle or a written offer for that third-party distribution. It omits the
+other statically linked libraries and vendor build environment. See the
+vendor's release materials for those components. An inventory taken from
+the vendor README is recorded in the installed edition's manifest:
+https://github.com/hatermedia/clipper/blob/native-__VERSION__/packaging/FFMPEG_SOURCE_MANIFEST.txt
+
+Filenames, public URLs and SHA-256:
