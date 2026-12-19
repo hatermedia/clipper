@@ -5,6 +5,36 @@ must optimize. `DESIGN.md` is the visual and interaction authority; this file is
 the product authority. Code and tests win over both when they disagree, and a
 doc change never authorizes a behavior change on its own.
 
+## Native Rust preview
+
+The Windows x64 preview under `native/` is a separate edition. The 0.9
+inventory and installer contracts below continue to govern the Python app.
+The preview shares one Rust engine between the desktop and CLI. It can run
+beside an installed copy. It saves new decisions in its own profile; importing
+a 0.9 library is an explicit copy. It never manages the installed app's updates.
+
+The first session should work with a video and FFmpeg alone. Quick scan
+measures audio and motion. A creator can choose the director, read its model,
+runtime, license and download size, then install only the requested components.
+Speech and reaction checks are independent choices. Connections to a separate
+vision server are limited to this computer. Show the address and tell users
+which data is sent. A proxy running there may forward the data elsewhere.
+
+Prioritize the selected recording, one large paused frame, and a searchable
+list of ranges. A single click selects a range without playing it. Keep state,
+notes, tags, transcript lines and the model's evidence belong to that range.
+The reviewer can also make a manual cut if detection misses something. Distinguish
+the current clip from the kept set when exporting, including during a search.
+Report what was written, the encoder actually used and any fallback or partial
+failure. Cancelling preserves finished files.
+
+Test AMD AMF, NVIDIA NVENC and Intel Quick Sync independently for H.264 and
+HEVC. Make Vulkan easy to find for Radeon owners. Driver and memory checks
+decide what works on each PC. No performance or compatibility claims about
+physical hardware without a recorded run on that hardware.
+
+## Installed edition
+
 Applies to Clipper 0.9.6 and later until superseded. Scope is the native
 Windows desktop app (`src/clipper/desktop.py`) plus the updater card rendered by
 the stable launcher (`src/clipper/updater_ui.py`). The CLI, the local web UI, the

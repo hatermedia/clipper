@@ -5,6 +5,39 @@ Visual, layout, and interaction authority for the native Clipper desktop app
 non-goals. Where this file and the code disagree, the code is the current state
 and this file is the target; every target below names its evidence.
 
+## Native Rust preview
+
+The Rust workbench in `native/src/desktop/` uses the identity, spacing and
+contrast roles below. The detailed Qt geometry, updater and automation contracts
+still apply to the installed 0.9 line. The preview uses the system window frame.
+
+- Keep a quiet, single-row app header with the scissors mark, wordmark,
+  preview version, review, library and queue navigation. Hardware diagnostics
+  and help are secondary destinations.
+- Give the viewer the upper part of the work surface, with transport directly
+  below it. The previous small poster made the HUD hard to read. The review
+  table stays visible beneath the viewer, with numeric columns aligned in
+  IBM Plex Mono. Adapt the split to the available height and allow resizing.
+  The target at 1040 x 720 is four complete rows and a 240-point viewer.
+- Use a single resizable left inspector for footage and scan controls, selected
+  clip details, or export settings. Default to 318 points and keep at least
+  600 points for review where possible. Scroll the settings, keeping the action
+  and job status accessible. Opening export settings should cost no table rows.
+- On first launch show one file target with explicit file and folder buttons.
+  Keep shortcuts visible where they help. Report empty results, missing
+  downloads, lost media, stopped work and successful output in context. Never
+  encode keep state, progress or failures in color alone.
+- Use real keyboard-focusable controls with descriptive labels. Transport
+  shortcuts yield to text editing. Respect the system scale, and test compact,
+  default and scaled renders. QA recordings use public or generated fixtures.
+
+Direction: retain the existing dark surfaces and blue action color. The single
+viewer and timecoded list follow the review priorities in section 9. Separate
+setup from the normal review path, give each long operation a visible stop
+control, and keep format and export scope visible together.
+
+## Installed edition
+
 Scope is the native Windows desktop app: `src/clipper/desktop.py`, its
 `assets/` fonts and PNGs, this file plus `PRODUCT.md`, and the updater card the
 stable launcher renders (`src/clipper/updater_ui.py`). The CLI, the local web UI,

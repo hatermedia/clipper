@@ -49,7 +49,7 @@ macro_rules! choices {
 choices!(Mode, Signals => "Quick scan", Director => "AI director", Server => "Local server");
 choices!(Vision, Qwen => "Qwen3.5 4B", Compact => "Qwen3.5 2B", Large => "Qwen3.5 9B", Lite => "LFM3-Omni 2B", Standard => "MiniCPM-o 4.5", Gemma => "Gemma 4 12B");
 choices!(Speech, Small => "Small multilingual", English => "Base English");
-choices!(Compute, Auto => "Automatic", Vulkan => "Vulkan / Radeon", Cuda => "NVIDIA CUDA", Cpu => "CPU");
+choices!(Compute, Auto => "Automatic", Vulkan => "Vulkan", Cuda => "NVIDIA CUDA", Cpu => "CPU");
 choices!(Hardware, Auto => "Automatic", Amf => "AMD AMF", Nvenc => "NVIDIA NVENC", Qsv => "Intel Quick Sync", Cpu => "CPU");
 choices!(Format, Copy => "Lossless cut", H264 => "H.264 MP4", Hevc => "HEVC MP4", Vertical => "Vertical / Shorts", VerticalHevc => "Vertical HEVC", Square => "Square", Landscape => "Landscape");
 choices!(Framing, Action => "Follow action", Center => "Center crop", Fit => "Fit full frame", Left => "Left focus", Right => "Right focus");
@@ -127,6 +127,12 @@ impl Default for Detection {
 }
 
 impl Detection {
+    pub fn valid_language(&self) -> bool {
+        self.language == "auto"
+            || ((2..=3).contains(&self.language.len())
+                && self.language.bytes().all(|c| c.is_ascii_lowercase()))
+    }
+
     pub fn validate(&self) -> Result<()> {
         crate::ai::loopback(&self.server)?;
         ensure!(
@@ -149,9 +155,7 @@ impl Detection {
         );
         ensure!(self.track < 32, "Audio track must be between 1 and 32");
         ensure!(
-            self.language == "auto"
-                || ((2..=3).contains(&self.language.len())
-                    && self.language.bytes().all(|c| c.is_ascii_lowercase())),
+            self.valid_language(),
             "Use a language code like en, fr or auto"
         );
         if self.transcribe && self.speech == Speech::English {

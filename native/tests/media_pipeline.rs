@@ -3,11 +3,12 @@ use anyhow::Result;
 use clipper_core::{
     export,
     hardware::Capabilities,
-    job::{self, Job},
+    job::{self, Job, Stop},
     media::{self, Tools},
-    model::{Clip, Detection, Export, Format, Hardware, Line, Mode},
+    model::{Clip, Detection, Export, Format, Hardware, Line, Mode, Scan},
     preview, scan,
     storage::Profile,
+    workflow::Request,
 };
 use std::{
     fs,
@@ -193,6 +194,132 @@ fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
     fs::remove_file(&clip.source)?;
     assert!(export::render(&tools, &clip, 1, &options, &caps, &job).is_err());
     assert_eq!(fs::read_dir(options.folder)?.count(), 4);
+    Ok(())
+}
+
+#[test]
+fn failed_clip_does_not_lose_other_files_or_override_concurrent_edits() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let clip = recording(&tools, root.path())?;
+    let mut scan = Scan {
+        clips: vec![clip; 3],
+        ..Default::default()
+    };
+    scan.clips[1].source = root.path().join("missing.mp4");
+    profile.save(&mut scan)?;
+    let options = Export {
+        folder: root.path().join("cuts"),
+        ..Default::default()
+    };
+    let job = Job::default();
+    let report = export::batch(&tools, &profile, &mut scan, &[0, 1, 2], &options, &job)?;
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("Clip 2 (missing.mp4)"));
+    assert_eq!(report.outputs.len(), 2);
+    assert!(!report.cancelled && report.history_error.is_none());
+    let mut newer = profile.load(&scan.id)?;
+    assert!(newer.clips[1].exports.is_empty());
+    for (index, output) in [0, 2].into_iter().zip(report.outputs) {
+        assert!(output.path.is_file());
+        assert_eq!(newer.clips[index].exports, [output.path]);
+    }
+    newer.clips[0].note = "Edited in another window".into();
+    profile.save(&mut newer)?;
+    let report = export::batch(&tools, &profile, &mut scan, &[0, 2], &options, &job)?;
+    assert_eq!(report.outputs.len(), 2);
+    assert!(report.errors.is_empty());
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.history_error.unwrap().contains("another window"));
+    assert_eq!(scan.clips[0].exports.len(), 2);
+    assert_eq!(scan.clips[2].exports.len(), 2);
+    assert_eq!(fs::read_dir(options.folder)?.count(), 4);
+    let preserved = profile.load(&scan.id)?;
+    assert_eq!(preserved.clips[0].note, newer.clips[0].note);
+    assert_eq!(preserved.clips[0].exports.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn cancelling_during_an_encode_removes_staging_and_preserves_finished_cuts() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let clip = recording(&tools, root.path())?;
+    let mut scan = Scan {
+        clips: vec![clip; 2],
+        ..Default::default()
+    };
+    profile.save(&mut scan)?;
+    let options = Export {
+        folder: root.path().join("clips"),
+        format: Format::H264,
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    let cancel = Stop::default();
+    // The second encoder has to emit output time before we cancel. A stop
+    // between files would leave the cleanup of a live staging file untested.
+    let job = Job::new(cancel.clone(), move |p, text| {
+        if p > 0.53 && text.starts_with("Exporting ") {
+            cancel.cancel();
+        }
+    });
+    let report = export::batch(&tools, &profile, &mut scan, &[0, 1], &options, &job)?;
+    assert!(report.cancelled && report.errors.is_empty());
+    assert_eq!(report.outputs.len(), 1);
+    assert_eq!(fs::read_dir(options.folder)?.count(), 1);
+    let saved = profile.load(&scan.id)?;
+    assert_eq!(saved.clips[0].exports, [report.outputs[0].path.clone()]);
+    assert!(saved.clips[1].exports.is_empty());
+    assert_eq!(
+        tools
+            .probe(&report.outputs[0].path, &Stop::default())?
+            .audio_tracks,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn stopping_a_live_scan_does_not_add_a_partial_library_record() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let path = root.path().join("long.mp4");
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=224x128:rate=6:duration=90",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-preset",
+        "ultrafast",
+    ]);
+    job::run(cmd.arg(&path), &Default::default(), 30)?;
+    let cancel = Stop::default();
+    let motion = std::sync::atomic::AtomicUsize::new(0);
+    let job = Job::new(cancel.clone(), move |_, text| {
+        if text == "Measuring motion"
+            && motion.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > 0
+        {
+            cancel.cancel();
+        }
+    });
+    let request = Request {
+        inputs: vec![path.clone()],
+        exclude: root.path().join("exports"),
+        settings: Detection::default(),
+    };
+    let result = request.run(&profile, &tools, &job);
+    assert_eq!(result.unwrap_err().to_string(), "Cancelled");
+    assert!(profile.list()?.scans.is_empty());
+    assert!(tools.probe(&path, &Stop::default())?.duration >= 89.);
     Ok(())
 }
 

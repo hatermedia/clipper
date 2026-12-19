@@ -27,6 +27,10 @@ pub struct Batch {
     pub errors: Vec<String>,
     pub warnings: Vec<String>,
     pub cancelled: bool,
+    /// Completed files still exist if a concurrent edit prevented a save.
+    /// The desktop keeps its in-memory copy available for recovery.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub history_error: Option<String>,
 }
 
 /// Publish one file at a time. Completed files and review history survive a
@@ -56,7 +60,6 @@ pub fn batch(
             Capabilities::default()
         }
     };
-    let mut save_history = true;
     for (i, &index) in indices.iter().enumerate() {
         if job.stop.cancelled() {
             report.cancelled = true;
@@ -67,15 +70,17 @@ pub fn batch(
         match render(tools, clip, index + 1, options, &caps, &part) {
             Ok(output) => {
                 clip.exports.push(output.path.clone());
-                if !output.warning.is_empty() {
+                if !output.warning.is_empty() && !report.warnings.contains(&output.warning) {
                     report.warnings.push(output.warning.clone());
                 }
                 report.outputs.push(output);
-                if save_history && let Err(e) = profile.save(scan) {
+                if report.history_error.is_none()
+                    && let Err(e) = profile.save(scan)
+                {
                     report.warnings.push(format!(
                         "Video saved, but could not update the library. {e:#}"
                     ));
-                    save_history = false;
+                    report.history_error = Some(format!("{e:#}"));
                 }
             }
             Err(_) if job.stop.cancelled() => {

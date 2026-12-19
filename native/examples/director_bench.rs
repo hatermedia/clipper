@@ -1,6 +1,6 @@
 //! Reproducible smoke benchmark. All models see the same six-panel drive and
-//! eight labelled HUD variations (23 with --extended). No local recording or
-//! scan is opened.
+//! eight labelled HUD variations (23 with --extended). The optional challenge
+//! is a separate, harder set. No local recording or scan is opened.
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use clipper_core::{
@@ -37,6 +37,9 @@ struct Args {
     /// Include a second set of smaller, compression-affected HUD messages.
     #[arg(long)]
     extended: bool,
+    /// Run only the harder HUD set, including negation and ambiguous status text.
+    #[arg(long, conflicts_with = "extended")]
+    challenge: bool,
     #[arg(long, value_enum)]
     compute: Compute,
     #[arg(long, default_value_t = 1)]
@@ -80,10 +83,39 @@ const COMPACT: &[Case] = &[
     ("MISSION FAILED", 6, 1, "round_loss", "failed"),
 ];
 
-fn sheets(tools: &Tools, repo: &Path, cases: &[Case]) -> Result<Vec<Vec<u8>>> {
+// Separate from the cases used to tune the prompt. Use the same JPEG pipeline,
+// but force a smaller font, short events and off-center placement throughout.
+const CHALLENGE: &[Case] = &[
+    ("BLUE TEAM WINS", 1, 2, "round_win", "wins"),
+    ("WIN THE ROUND", 2, 4, "none", ""),
+    ("YOU ELIMINATED NOVA", 6, 1, "elimination", "nova"),
+    ("ELIMINATED BY RIVER", 1, 3, "none", ""),
+    ("ROUND 4 STARTS IN 5", 1, 2, "none", ""),
+    ("ALPHA SCORED!", 4, 3, "goal", "alpha"),
+    ("MATCH LOST", 2, 1, "round_loss", "lost"),
+    ("SAVE REPLAY", 1, 6, "none", ""),
+    ("EPIC SAVE +75", 5, 2, "save", "save"),
+    ("NO GOAL", 3, 3, "none", ""),
+    ("YOU FRAGGED ECHO", 3, 2, "elimination", "echo"),
+    ("PRESS TO RESPAWN", 1, 4, "none", ""),
+    ("FLAG CAPTURED", 4, 1, "objective", "captured"),
+    ("CAPTURE THE FLAG", 1, 5, "none", ""),
+    ("ROUND TIED", 3, 3, "none", ""),
+    ("PENTAKILL", 2, 2, "multikill", "pentakill"),
+    ("CHECKPOINT REACHED", 5, 1, "objective", "checkpoint"),
+    ("1ST PLACE WITH 12", 2, 5, "none", ""),
+    ("TEAM DEFEAT", 6, 1, "round_loss", "defeat"),
+    ("GOAL LINE CAM", 1, 6, "none", ""),
+    ("ORANGE WINS", 2, 4, "round_win", "wins"),
+    ("MATCH POINT FOR BLUE", 3, 2, "none", ""),
+    ("RED SCORED!", 5, 1, "goal", "red"),
+    ("WAITING FOR PLAYERS", 1, 6, "none", ""),
+];
+
+fn sheets(tools: &Tools, repo: &Path, cases: &[Case], challenge: bool) -> Result<Vec<Vec<u8>>> {
     let mut all = Vec::new();
     for (index, &(banner, first, len, _, _)) in cases.iter().enumerate() {
-        let compact = index >= CASES.len();
+        let compact = challenge || index >= CASES.len();
         let mut cmd = tools.ff();
         cmd.current_dir(repo)
             .args(["-i", "native/fixtures/drive.jpg"]);
@@ -91,7 +123,9 @@ fn sheets(tools: &Tools, repo: &Path, cases: &[Case]) -> Result<Vec<Vec<u8>>> {
         for panel in first..first + len {
             let x = (panel - 1) % 3;
             let y = (panel - 1) / 3;
-            let style = if compact {
+            let style = if challenge {
+                "fontcolor=white:fontsize=15:box=1:boxborderw=3:boxcolor=0x171d25@0.58"
+            } else if compact {
                 "fontcolor=0xffe5ae:fontsize=16:box=1:boxborderw=4:boxcolor=0x102433@0.72"
             } else {
                 "fontcolor=white:fontsize=26:box=1:boxborderw=9:boxcolor=0x102433@0.92"
@@ -101,7 +135,14 @@ fn sheets(tools: &Tools, repo: &Path, cases: &[Case]) -> Result<Vec<Vec<u8>>> {
             } else {
                 67
             };
-            filters.push(format!("drawtext=fontfile=src/clipper/assets/fonts/Inter-Bold.ttf:text='{banner}':{style}:x={}+(416-text_w)/2:y={}",
+            let align = if !challenge {
+                "(416-text_w)/2"
+            } else if index % 2 == 0 {
+                "14"
+            } else {
+                "402-text_w"
+            };
+            filters.push(format!("drawtext=fontfile=src/clipper/assets/fonts/Inter-Bold.ttf:text='{banner}':{style}:x={}+{align}:y={}",
                 usize::from(x)*418, usize::from(y)*236+top));
         }
         cmd.args([
@@ -143,11 +184,11 @@ fn main() -> Result<()> {
     ensure!(args.rounds > 0, "Choose at least one round");
     ensure!(!args.output.try_exists()?, "Choose a new output path");
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    let mut cases = CASES.to_vec();
+    let mut cases = if args.challenge { CHALLENGE } else { CASES }.to_vec();
     if args.extended {
         cases.extend_from_slice(COMPACT);
     }
-    let sheets = sheets(&Tools::locate()?, repo, &cases)?;
+    let sheets = sheets(&Tools::locate()?, repo, &cases, args.challenge)?;
     let launch = if let (Some(exe), Some(weights), Some(projector)) =
         (args.exe, args.weights, args.projector)
     {
@@ -247,6 +288,7 @@ fn main() -> Result<()> {
         n => Some(times[n / 2]),
     };
     let mut result = json!({"model":args.candidate.as_deref().unwrap_or_else(||args.model.label()),"backend":backend,"startup":startup,
+        "suite":if args.challenge {"challenge"} else if args.extended {"extended"} else {"default"},
         "idle_mib":baseline,"peak_mib":peak,"first_seconds":first_seconds,"median_warm_seconds":median,
         "valid":valid,"classified":classified,"grounded":grounded,"timed":timed,"count":rows.len(),
         "gate":{"hits":hits,"misses":misses,"false_alarms":false_alarms,"wrong_kind":wrong_kind}});

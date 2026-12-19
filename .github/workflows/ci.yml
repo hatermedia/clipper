@@ -27,7 +27,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+          sudo apt-get install -y ffmpeg libasound2-dev libxkbcommon-dev libwayland-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dri xvfb xauth
       - name: Windows media dependencies
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
@@ -43,9 +43,14 @@ jobs:
       - name: Formatting
         run: cargo fmt --all --check
       - name: Lints, desktop, CLI and benchmarks
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - name: Engine, UI and real media tests
         run: cargo test --locked --workspace
+      - name: Render the native workbench on a virtual display
+        if: runner.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: xvfb-run -a cargo run --locked --bin clipper-desktop -- --smoke-test
       - name: CLI without desktop dependencies
         run: cargo check --locked --no-default-features --bin clipper
 

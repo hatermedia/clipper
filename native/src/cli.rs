@@ -71,7 +71,26 @@ enum Action {
     /// List models on a loopback-only OpenAI-compatible server.
     ServerModels { address: String },
     /// Read a catalog or one complete scan by ID.
-    Library { id: Option<String> },
+    Library {
+        id: Option<String>,
+        /// List archived scans that can be restored.
+        #[arg(long, conflicts_with = "id")]
+        archived: bool,
+    },
+    /// Move a scan to the archive; keep the recordings and exported files.
+    Archive {
+        id: String,
+        /// The revision shown by `clipper library`.
+        #[arg(long)]
+        revision: u64,
+    },
+    /// Return a scan from the archive without replacing any active record.
+    Restore {
+        id: String,
+        /// The revision shown by `clipper library --archived`.
+        #[arg(long)]
+        revision: u64,
+    },
     /// Copy the review history from a Clipper 0.9 library.json.
     Import { library: PathBuf },
     /// Inspect an existing recording without decoding the whole file.
@@ -284,14 +303,24 @@ fn main() -> Result<()> {
                 report.errors.is_empty(),
                 "Some clips could not be exported. See errors in the JSON report."
             );
+            ensure!(
+                report.history_error.is_none(),
+                "Files were saved, but the library could not be updated. See history_error in the JSON report."
+            );
             Ok(())
         }
         Action::Doctor => print_json(&Capabilities::probe(&Tools::locate()?, &job)?),
         Action::Probe { source } => {
             print_json(&Tools::locate()?.probe(&source.canonicalize()?, &job.stop)?)
         }
-        Action::Library { id: None } => print_json(&profile.list()?),
-        Action::Library { id: Some(id) } => print_json(&profile.load(&id)?),
+        Action::Library { archived: true, .. } => print_json(&profile.archived()?),
+        Action::Library { id: None, .. } => print_json(&profile.list()?),
+        Action::Library { id: Some(id), .. } => print_json(&profile.load(&id)?),
+        Action::Archive { id, revision } => {
+            profile.archive(&id, revision)?;
+            print_json(&serde_json::json!({"archived": id, "revision": revision}))
+        }
+        Action::Restore { id, revision } => print_json(&profile.restore(&id, revision)?),
         Action::Import { library } => print_json(&profile.import(&library, &job)?),
         Action::Models => print_json(&assets::all(&profile)),
         Action::ServerModels { address } => print_json(&ai::server_models(&address, &job.stop)?),

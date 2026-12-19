@@ -31,6 +31,9 @@ pub fn supported_event(reading: &Reading, motion: f32) -> Option<&'static str> {
         || reading.frame > 6
         || reading.confidence < 45
         || proof.len() < 3
+        // Some small models simply repeat the schema field as evidence, even
+        // during replays. Require a result ("ROUND WON") or an actor here.
+        || matches!(proof.trim(), "round win" | "round loss")
         || has(
             &proof,
             &[
@@ -45,16 +48,27 @@ pub fn supported_event(reading: &Reading, motion: f32) -> Option<&'static str> {
                 " match begins ",
                 " choose loadout ",
                 " no goal ",
-                " not scored ",
                 " no event ",
                 " no visible ",
                 " no clear ",
                 " no evidence ",
                 " no save ",
+                " not ",
+                " hasn t ",
+                " didn t ",
+                " isn t ",
+                " doesn t ",
+                " without ",
+                " no round ",
+                " no match ",
+                " no victory ",
+                " no win ",
+                " no kill ",
+                " no elimination ",
+                " no objective ",
+                " no result ",
                 " failed attempt ",
                 " attempt to ",
-                " did not ",
-                " does not ",
                 " unable to ",
                 " appears to ",
                 " might be ",
@@ -63,6 +77,13 @@ pub fn supported_event(reading: &Reading, motion: f32) -> Option<&'static str> {
                 " could be ",
                 " indicating ",
                 " suggests ",
+                " you killed an enemy ",
+                " you killed the enemy ",
+                " you eliminated an enemy ",
+                " you eliminated the enemy ",
+                " you killed a player ",
+                " you fragged an enemy ",
+                " you killed someone ",
             ],
         )
     {
@@ -91,7 +112,7 @@ pub fn supported_event(reading: &Reading, motion: f32) -> Option<&'static str> {
                     " round win ",
                     " match win ",
                     " wins ",
-                    " win the round ",
+                    " you win the round ",
                     " clutch ",
                     " defused ",
                     " champion ",
@@ -489,6 +510,21 @@ mod tests {
                 "Timer at 50:00 with score 76-20, indicating a round win",
             ),
             ("round_win", "Scoreboard shows victory at 99 to 12"),
+            ("round_win", "Round 1 - 1st place alone is not victory"),
+            ("round_win", "No victory yet"),
+            ("round_win", "Round Win"),
+            ("round_win", "ROUND_WIN"),
+            ("round_win", "Win the round"),
+            ("round_loss", "round_loss"),
+            ("round_win", "Blue hasn't won the match"),
+            ("round_win", "Race ends without a winner"),
+            ("round_loss", "No round lost"),
+            ("goal", "Orange didn't score a goal!"),
+            ("objective", "No objective completed"),
+            ("objective", "Objective not completed"),
+            ("elimination", "You killed an enemy"),
+            ("play", "You eliminated the enemy"),
+            ("play", "You killed a player with a headshot"),
             ("save", "A failed attempt at a save or objective"),
             ("save", "The player jumps down to try to save the game"),
             ("save", "Save game"),
@@ -512,6 +548,10 @@ mod tests {
             Some("Round won")
         );
         assert_eq!(
+            supported_event(&reply("round_win", "Round win: Blue"), 0.),
+            Some("Round won")
+        );
+        assert_eq!(
             supported_event(&reply("multikill", "Triple Kill"), 0.),
             Some("Multi-kill")
         );
@@ -521,6 +561,7 @@ mod tests {
         for text in [
             "You fragged Skelebot 1st place with 10",
             "You eliminated Bob",
+            "You killed Nova",
         ] {
             assert_eq!(
                 supported_event(&reply("elimination", text), 0.),

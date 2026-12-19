@@ -24,6 +24,8 @@ path = "src/cli.rs"
 [features]
 default = ["desktop"]
 desktop = ["dep:eframe", "dep:rfd", "dep:rodio"]
+# Local visual QA only. Portable releases use the default features.
+capture = ["desktop"]
 
 [dependencies]
 anyhow = "1"

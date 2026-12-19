@@ -98,6 +98,15 @@ impl Profile {
         Ok(self.root.join("scans").join(format!("{id}.json")))
     }
 
+    fn archive_path(&self, id: &str, revision: u64) -> Result<PathBuf> {
+        self.scan_path(id)?;
+        ensure!(revision > 0, "Invalid archive revision");
+        Ok(self
+            .root
+            .join("archived")
+            .join(format!("{id}-{revision}.json")))
+    }
+
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.root)?;
         let file = File::options()
@@ -112,12 +121,19 @@ impl Profile {
     }
 
     pub fn load(&self, id: &str) -> Result<Scan> {
-        let path = self.scan_path(id)?;
-        let record: Record = read_json(&path, RECORD_LIMIT)?;
+        Self::read_scan(&self.scan_path(id)?, id)
+    }
+
+    fn read_scan(path: &Path, id: &str) -> Result<Scan> {
+        let record: Record = read_json(path, RECORD_LIMIT)?;
         ensure!(
-            record.schema == 1 && record.scan.id == id && record.scan.revision > 0,
+            record.schema == 1
+                && record.scan.id == id
+                && record.scan.revision > 0
+                && record.summary.matches(id, record.scan.revision),
             "Unsupported or damaged scan record"
         );
+        record.scan.settings.validate()?;
         for clip in &record.scan.clips {
             clip.validate()?;
         }
@@ -157,6 +173,7 @@ impl Profile {
             .checked_add(1)
             .context("Revision limit reached")?;
         let mut summary = Summary::from(&*scan);
+        summary.revision = revision;
         let updated = now();
         summary.updated.clone_from(&updated);
         let previous = std::mem::replace(&mut scan.updated, updated);
@@ -170,7 +187,15 @@ impl Profile {
     }
 
     pub fn list(&self) -> Result<Catalog> {
-        let dir = self.root.join("scans");
+        self.catalog(false)
+    }
+
+    pub fn archived(&self) -> Result<Catalog> {
+        self.catalog(true)
+    }
+
+    fn catalog(&self, archived: bool) -> Result<Catalog> {
+        let dir = self.root.join(if archived { "archived" } else { "scans" });
         let mut catalog = Catalog::default();
         if !dir.try_exists()? {
             return Ok(catalog);
@@ -182,11 +207,24 @@ impl Profile {
                 continue;
             }
             let result = (|| -> Result<Summary> {
-                let header: Header = read_json(&path, RECORD_LIMIT)?;
+                let mut header: Header = read_json(&path, RECORD_LIMIT)?;
+                let expected = if archived {
+                    self.archive_path(&header.summary.id, header.scan.revision)?
+                } else {
+                    self.scan_path(&header.summary.id)?
+                };
                 ensure!(
-                    header.schema == 1 && self.scan_path(&header.summary.id)? == path,
+                    header.schema == 1
+                        && header.scan.revision > 0
+                        && header
+                            .summary
+                            .matches(&header.scan.id, header.scan.revision)
+                        && expected == path,
                     "Invalid scan header"
                 );
+                // Early preview summaries omitted the revision. Always use
+                // the revision of the record that was actually listed.
+                header.summary.revision = header.scan.revision;
                 Ok(header.summary)
             })();
             match result {
@@ -211,12 +249,31 @@ impl Profile {
             record.revision == revision,
             "This scan changed in another window. Reopen it first."
         );
-        let dir = self.root.join("archived");
-        fs::create_dir_all(&dir)?;
-        let dest = dir.join(format!("{id}-{revision}.json"));
+        let dest = self.archive_path(id, revision)?;
+        fs::create_dir_all(self.root.join("archived"))?;
         ensure!(!dest.try_exists()?, "A copy already exists in the archive");
         fs::rename(self.scan_path(id)?, dest)?;
         Ok(())
+    }
+
+    /// Move a validated archive entry back under the library lock. A reimport
+    /// or another window might have recreated the active scan in the meantime.
+    pub fn restore(&self, id: &str, revision: u64) -> Result<Summary> {
+        let _lock = self.lock()?;
+        let source = self.archive_path(id, revision)?;
+        let record = Self::read_scan(&source, id)?;
+        ensure!(
+            record.revision == revision,
+            "This archive entry has changed. Refresh the list."
+        );
+        let dest = self.scan_path(id)?;
+        ensure!(
+            !dest.try_exists()?,
+            "This scan is already in Library. Both copies are unchanged."
+        );
+        fs::create_dir_all(self.root.join("scans"))?;
+        fs::rename(source, dest)?;
+        Ok(Summary::from(&record))
     }
 
     /// Preserve decisions for matching cuts of the same source on rescans.
@@ -279,6 +336,7 @@ impl Profile {
             .context("Choose a Clipper 0.9 library.json")?;
         let mut report = ImportReport::default();
         let mut known: HashSet<_> = self.list()?.scans.into_iter().map(|s| s.id).collect();
+        known.extend(self.archived()?.scans.into_iter().map(|s| s.id));
         for (i, raw) in scans.iter().enumerate() {
             job.check()?;
             job.item(i, scans.len())
@@ -361,6 +419,8 @@ impl Default for Preferences {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Summary {
     pub id: String,
+    #[serde(default)]
+    pub revision: u64,
     pub title: String,
     pub created: String,
     pub updated: String,
@@ -371,10 +431,17 @@ pub struct Summary {
     pub exported: usize,
 }
 
+impl Summary {
+    fn matches(&self, id: &str, revision: u64) -> bool {
+        self.id == id && (self.revision == 0 || self.revision == revision)
+    }
+}
+
 impl From<&Scan> for Summary {
     fn from(s: &Scan) -> Self {
         Self {
             id: s.id.clone(),
+            revision: s.revision,
             title: s.title(),
             created: s.created.clone(),
             updated: s.updated.clone(),
@@ -396,12 +463,19 @@ pub struct Catalog {
 #[derive(Deserialize)]
 struct Record {
     schema: u32,
+    summary: Summary,
     scan: Scan,
 }
 #[derive(Deserialize)]
 struct Header {
     schema: u32,
     summary: Summary,
+    scan: Identity,
+}
+#[derive(Deserialize)]
+struct Identity {
+    id: String,
+    revision: u64,
 }
 
 fn write_record(path: &Path, summary: &Summary, scan: &Scan) -> Result<()> {
@@ -456,7 +530,7 @@ fn legacy_scan(raw: &Value) -> Result<Scan> {
     };
     let input = text(&raw["input"]);
     if !input.is_empty() {
-        scan.inputs.push(input.into());
+        scan.inputs.push(PathBuf::from(&input));
     }
     for file in files {
         let source = PathBuf::from(text(&file["path"]));
@@ -464,7 +538,7 @@ fn legacy_scan(raw: &Value) -> Result<Scan> {
             scan.errors.push("A record had no source path".into());
             continue;
         }
-        if scan.inputs.is_empty() {
+        if input.is_empty() && !scan.inputs.contains(&source) {
             scan.inputs.push(source.clone());
         }
         if let Some(error) = file["error"].as_str() {
@@ -581,6 +655,11 @@ mod tests {
         profile.save(&mut scan).unwrap();
         assert_eq!(profile.import(&source, &job).unwrap().skipped, 1);
         assert_eq!(profile.load(&summary.id).unwrap().clips[0].note, "revised");
+        profile.archive(&scan.id, scan.revision).unwrap();
+        assert_eq!(profile.import(&source, &job).unwrap().skipped, 1);
+        assert!(profile.list().unwrap().scans.is_empty());
+        profile.restore(&scan.id, scan.revision).unwrap();
+        assert_eq!(profile.load(&summary.id).unwrap().clips[0].note, "revised");
         assert_eq!(fs::read_to_string(&source).unwrap(), old.to_string());
         assert!(profile.load("../../bad").is_err());
     }
@@ -603,6 +682,78 @@ mod tests {
         assert_eq!(
             fs::read_dir(profile.root.join("archived")).unwrap().count(),
             1
+        );
+        let archived = profile.archived().unwrap().scans.remove(0);
+        assert_eq!(
+            (archived.id.as_str(), archived.revision),
+            (first.id.as_str(), first.revision)
+        );
+        assert!(profile.restore(&archived.id, stale.revision).is_err());
+        assert!(profile.restore("../escape", first.revision).is_err());
+        profile.restore(&archived.id, archived.revision).unwrap();
+        assert!(profile.archived().unwrap().scans.is_empty());
+        assert_eq!(profile.load(&first.id).unwrap().backend, "Vulkan");
+        assert_eq!(profile.list().unwrap().scans[0].revision, first.revision);
+    }
+
+    #[test]
+    fn restore_never_replaces_an_active_scan_even_if_the_ids_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::isolated(dir.path().to_owned());
+        let mut old = Scan::default();
+        profile.save(&mut old).unwrap();
+        profile.archive(&old.id, old.revision).unwrap();
+        let mut replacement = Scan {
+            id: old.id.clone(),
+            backend: "Newer review".into(),
+            ..Default::default()
+        };
+        profile.save(&mut replacement).unwrap();
+        assert!(profile.restore(&old.id, old.revision).is_err());
+        assert_eq!(profile.load(&old.id).unwrap().backend, "Newer review");
+        assert_eq!(profile.archived().unwrap().scans.len(), 1);
+    }
+
+    #[test]
+    fn a_damaged_archive_entry_is_reported_and_never_moved_into_the_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = Profile::isolated(dir.path().to_owned());
+        let mut scan = Scan::default();
+        profile.save(&mut scan).unwrap();
+        profile.archive(&scan.id, scan.revision).unwrap();
+        let file = profile.archive_path(&scan.id, scan.revision).unwrap();
+        let original: Value = read_json(&file, RECORD_LIMIT).unwrap();
+        for (field, bad) in [("id", json!("other")), ("revision", json!(23))] {
+            let mut changed = original.clone();
+            changed["summary"][field] = bad;
+            fs::write(&file, changed.to_string()).unwrap();
+            let catalog = profile.archived().unwrap();
+            assert_eq!((catalog.scans.len(), catalog.errors.len()), (0, 1));
+            assert!(profile.restore(&scan.id, scan.revision).is_err());
+            assert_eq!(fs::read_to_string(&file).unwrap(), changed.to_string());
+            assert!(profile.list().unwrap().scans.is_empty());
+        }
+
+        // Records written before summary revisions were introduced are valid.
+        let mut previous = original;
+        previous["summary"]
+            .as_object_mut()
+            .unwrap()
+            .remove("revision");
+        fs::write(&file, previous.to_string()).unwrap();
+        let summary = profile.archived().unwrap().scans.remove(0);
+        assert_eq!(summary.revision, scan.revision);
+        profile.restore(&summary.id, summary.revision).unwrap();
+        assert_eq!(profile.load(&scan.id).unwrap().revision, scan.revision);
+    }
+
+    #[test]
+    fn a_multi_file_import_without_a_common_input_retains_each_path() {
+        let raw =
+            json!({"files":[{"path":"first.mp4"},{"path":"second.mp4"},{"path":"first.mp4"}]});
+        assert_eq!(
+            legacy_scan(&raw).unwrap().inputs,
+            [Path::new("first.mp4"), Path::new("second.mp4")]
         );
     }
 

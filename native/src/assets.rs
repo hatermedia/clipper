@@ -222,6 +222,7 @@ pub struct Status {
     pub shared: bool,
     pub license: &'static str,
     pub terms: &'static str,
+    pub source: &'static str,
 }
 
 pub fn size(bytes: u64) -> String {
@@ -384,6 +385,7 @@ impl Package {
             shared: location.is_some_and(|p| p != self.folder(profile)),
             license,
             terms,
+            source: self.files()[0].url.split('/').nth(2).unwrap_or_default(),
         }
     }
     pub fn verify(self, profile: &Profile, job: &Job) -> Result<PathBuf> {
@@ -402,6 +404,10 @@ impl Package {
 }
 
 pub fn all(profile: &Profile) -> Vec<Status> {
+    packages().map(|p| p.status(profile)).collect()
+}
+
+pub fn packages() -> impl Iterator<Item = Package> {
     let runtimes = [Compute::Vulkan, Compute::Cuda, Compute::Cpu]
         .into_iter()
         .map(Package::Runtime);
@@ -410,24 +416,34 @@ pub fn all(profile: &Profile) -> Vec<Status> {
         .chain(Vision::ALL.iter().copied().map(Package::Model))
         .chain([Package::Whisper])
         .chain(Speech::ALL.iter().copied().map(Package::Speech))
-        .map(|p| p.status(profile))
-        .collect()
 }
 
 pub fn backend(profile: &Profile, requested: Compute) -> Compute {
+    choose_backend(requested, |kind| {
+        Package::Runtime(kind).installed(profile).is_some()
+    })
+}
+
+pub fn choose_backend(requested: Compute, installed: impl Fn(Compute) -> bool) -> Compute {
     if requested != Compute::Auto {
         return requested;
     }
     [Compute::Cuda, Compute::Vulkan, Compute::Cpu]
         .into_iter()
-        .find(|&kind| Package::Runtime(kind).installed(profile).is_some())
+        .find(|&kind| installed(kind))
         .unwrap_or(Compute::Vulkan)
 }
 
 pub fn required(profile: &Profile, settings: &Detection) -> Vec<Package> {
+    dependencies(settings, backend(profile, settings.compute))
+}
+
+/// Resolve the same selection in the workbench from an in-memory snapshot.
+/// A scan always checks the actual files again before loading a component.
+pub fn dependencies(settings: &Detection, backend: Compute) -> Vec<Package> {
     let mut packages = Vec::new();
     if settings.mode == Mode::Director || settings.ears {
-        packages.push(Package::Runtime(backend(profile, settings.compute)));
+        packages.push(Package::Runtime(backend));
         if settings.mode == Mode::Director {
             packages.push(Package::Model(settings.model));
         }
