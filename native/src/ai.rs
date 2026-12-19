@@ -318,8 +318,9 @@ impl Service {
             stop.check()?;
             if let Some(status) = child.0.try_wait()? {
                 let detail = errors.join().unwrap_or_default();
+                let hint = job::runtime_hint("llama-server.exe", status.code());
                 bail!(
-                    "{} could not start on {backend} ({status}). {detail}",
+                    "{hint}{} could not start on {backend} ({status}). {detail}",
                     launch.vision.label()
                 );
             }

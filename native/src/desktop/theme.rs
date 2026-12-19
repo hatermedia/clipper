@@ -100,6 +100,11 @@ pub fn install(ctx: &Context) -> TextureHandle {
         s.spacing.combo_height = 360.;
         s.spacing.icon_width = 17.;
         s.spacing.slider_rail_height = 6.;
+        // Keep a scroll cue visible above fixed action bars, even at rest.
+        s.spacing.scroll.floating_width = 4.;
+        s.spacing.scroll.dormant_handle_opacity = 0.55;
+        s.spacing.scroll.active_handle_opacity = 0.75;
+        s.spacing.scroll.handle_min_length = 28.;
         s.spacing.window_margin = Margin::same(16);
         let v = &mut s.visuals;
         v.window_fill = PANEL;

@@ -117,6 +117,18 @@ pub fn command(exe: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
+/// Windows can terminate a child in the loader, before it can write to stderr.
+/// Preserve the actual status and offer a recovery step for optional AI tools.
+pub(crate) fn runtime_hint(name: &str, code: Option<i32>) -> &'static str {
+    if matches!(name, "llama-server.exe" | "whisper-cli.exe")
+        && matches!(code.map(|c| c as u32), Some(0xc0000135 | 0xc0000139))
+    {
+        "Windows could not load a required DLL. Check the Microsoft Visual C++ x64 Redistributable (https://aka.ms/vc14/vc_redist.x64.exe), then verify the component in Hardware. "
+    } else {
+        ""
+    }
+}
+
 /// Reap on cancellation, worker errors and unwinding, including the local AI server.
 pub struct OwnedChild(pub Child);
 
@@ -226,7 +238,8 @@ pub fn stream<T: Send>(
         let status = status?;
         stop.check()?;
         if !status.success() {
-            bail!("{name} ({status}): {message}");
+            let hint = runtime_hint(&name, status.code());
+            bail!("{hint}{name} ({status}): {message}");
         }
         value
     })
@@ -283,6 +296,18 @@ pub fn store_limited(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_runtime_hint_is_specific_to_ai_loader_failures() {
+        let missing = Some(0xc0000135_u32 as i32);
+        for name in ["llama-server.exe", "whisper-cli.exe"] {
+            assert!(runtime_hint(name, missing).contains("Visual C++ x64"));
+            assert!(runtime_hint(name, Some(0xc0000139_u32 as i32)).contains("Hardware"));
+            assert!(runtime_hint(name, Some(1)).is_empty());
+            assert!(runtime_hint(name, None).is_empty());
+        }
+        assert!(runtime_hint("ffmpeg.exe", missing).is_empty());
+    }
 
     #[test]
     fn cancels_before_spawning() {

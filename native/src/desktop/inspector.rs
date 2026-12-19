@@ -656,10 +656,7 @@ impl Workbench {
                         ),
                     );
                 } else {
-                    help(
-                        ui,
-                        "Test this codec at export. If the GPU fails, retry on CPU.",
-                    );
+                    help(ui, "Falls back to CPU if the GPU fails.");
                 }
             }
         }

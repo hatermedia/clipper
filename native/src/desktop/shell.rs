@@ -422,7 +422,20 @@ impl Workbench {
             ui,
             "Review the licenses before installing. Clipper verifies each file. You can cancel a download and resume it later.",
         );
-        ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+        if cfg!(windows)
+            && packages
+                .iter()
+                .any(|p| matches!(p, Package::Runtime(_) | Package::Whisper))
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(small("AI tools require"));
+                ui.hyperlink_to(
+                    "Microsoft Visual C++ Redistributable (x64)",
+                    "https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist",
+                );
+            });
+        }
+        ScrollArea::vertical().max_height(264.).show(ui, |ui| {
             for item in items {
                 ui.separator();
                 ui.horizontal(|ui| {
@@ -450,6 +463,15 @@ impl Workbench {
                 ui,
                 format!(
                     "A repair only downloads failed components, up to {}.",
+                    assets::size(total)
+                ),
+            );
+        } else if missing < total {
+            help(
+                ui,
+                format!(
+                    "New downloads: {}. Up to {} including repairs. Allow extra space to unpack.",
+                    assets::size(missing),
                     assets::size(total)
                 ),
             );
