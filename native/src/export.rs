@@ -1,0 +1,481 @@
+//! Render into an owned sibling then publish without overwriting any existing
+//! name. An encoder can fail after a successful probe (busy driver, bad size).
+use crate::hardware::{Capabilities, Codec, encode_args};
+use crate::job::{self, Job};
+use crate::media::{Tools, check_source, seconds};
+use crate::model::{Clip, Export, Format, Framing, Hardware, clock, label};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tempfile::{Builder, TempPath};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Output {
+    pub path: PathBuf,
+    pub encoder: String,
+    pub warning: String,
+    pub subtitles: Option<PathBuf>,
+}
+
+impl Export {
+    pub fn capabilities(&self, tools: &Tools, job: &Job) -> Result<Capabilities> {
+        if self.format == Format::Copy || self.hardware == Hardware::Cpu {
+            Ok(Capabilities::default())
+        } else {
+            Capabilities::probe(tools, job)
+        }
+    }
+}
+
+pub fn filename(clip: &Clip, index: usize, options: &Export) -> Result<String> {
+    let mut text = String::new();
+    let mut rest = options.template.trim();
+    while let Some((literal, after)) = rest.split_once('{') {
+        ensure!(
+            !literal.contains('}'),
+            "Unmatched bracket in the filename template"
+        );
+        text.push_str(literal);
+        let (token, remainder) = after
+            .split_once('}')
+            .context("Missing closing bracket in the filename template")?;
+        text.push_str(&match token {
+            "source" => clip
+                .source
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            "index" | "index:02d" => format!("{index:02}"),
+            "start" => clock(clip.start).replace(':', "-"),
+            "end" => clock(clip.end).replace(':', "-"),
+            "score" => clip.score.to_string(),
+            "tag" => clip
+                .tags
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_owned(),
+            "preset" => options.format.label().to_string(),
+            _ => bail!("Unknown filename field: {{{token}}}"),
+        });
+        rest = remainder;
+    }
+    ensure!(
+        !rest.contains('}'),
+        "Unmatched bracket in the filename template"
+    );
+    text.push_str(rest);
+    let mut limit = 0;
+    let mut safe: String = text
+        .chars()
+        .take_while(|c| {
+            limit += c.len_utf16();
+            limit <= 130
+        })
+        .map(|c| {
+            if c.is_control() || "\\/:*?\"<>|".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    safe = safe.trim_matches([' ', '.']).to_owned();
+    ensure!(
+        !safe.is_empty(),
+        "Enter a filename template, such as {{source}}_{{index}}"
+    );
+    let first = safe
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_uppercase();
+    if matches!(
+        first.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (first.starts_with("COM") || first.starts_with("LPT"))
+        && first.len() == 4
+        && first.ends_with(|c: char| c.is_ascii_digit())
+    {
+        safe.insert(0, '_');
+    }
+    let ext = if options.format == Format::Copy {
+        clip.source
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mkv")
+            .to_ascii_lowercase()
+    } else {
+        "mp4".to_string()
+    };
+    ensure!(
+        crate::media::EXTENSIONS.contains(&ext.as_str()),
+        "Unsupported source type"
+    );
+    Ok(format!("{safe}.{ext}"))
+}
+
+fn publish(mut temp: TempPath, target: &Path) -> Result<PathBuf> {
+    let stem = target
+        .file_stem()
+        .context("Missing output name")?
+        .to_string_lossy();
+    let ext = target
+        .extension()
+        .context("Missing output type")?
+        .to_string_lossy();
+    for i in 1..=10_000 {
+        let name = if i == 1 {
+            target.to_owned()
+        } else {
+            target.with_file_name(format!("{stem}_{i}.{ext}"))
+        };
+        match temp.persist_noclobber(&name) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.path,
+            Err(e) => return Err(e.error).context("Could not save the export"),
+        }
+    }
+    bail!("Too many files with the same name. Change the filename template.")
+}
+
+fn focus_expr(clip: &Clip, framing: Framing) -> String {
+    let fixed = match framing {
+        Framing::Left => 0.2,
+        Framing::Right => 0.8,
+        Framing::Action if clip.focus_x > 0. => clip.focus_x.clamp(0.05, 0.95),
+        _ => 0.5,
+    };
+    if framing != Framing::Action || clip.focus_path.len() < 2 {
+        return format!("{fixed:.4}");
+    }
+    let mut expr = format!("{:.4}", clip.focus_path.last().unwrap()[1].clamp(0., 1.));
+    for pair in clip.focus_path.windows(2).take(16).rev() {
+        let [a, x] = pair[0];
+        let [b, y] = pair[1];
+        if b > a && a >= 0. && b.is_finite() && (0.0..=1.).contains(&x) && (0.0..=1.).contains(&y) {
+            let slope = (y - x) / (b - a);
+            expr = format!("if(lt(t,{b:.3}),{x:.4}+{slope:.5}*max(0,t-{a:.3}),{expr})");
+        }
+    }
+    expr
+}
+
+pub fn video_filter(clip: &Clip, options: &Export) -> String {
+    let Some((w, h)) = options.format.dimensions() else {
+        return "pad=ceil(iw/2)*2:ceil(ih/2)*2".into();
+    };
+    if options.framing == Framing::Fit {
+        return format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+        );
+    }
+    let focus = focus_expr(clip, options.framing);
+    format!(
+        "setpts=PTS-STARTPTS,crop=w='trunc(min(iw,ih*{w}/{h})/2)*2':h='trunc(min(ih,iw*{h}/{w})/2)*2':x='clip(iw*({focus})-ow/2,0,iw-ow)':y='(ih-oh)/2',scale={w}:{h}:flags=bicubic,setsar=1"
+    )
+}
+
+fn attempt(
+    tools: &Tools,
+    clip: &Clip,
+    options: &Export,
+    hw: Hardware,
+    path: &Path,
+    job: &Job,
+) -> Result<(TempPath, String)> {
+    let ext = path
+        .extension()
+        .context("Missing file extension")?
+        .to_string_lossy();
+    let temp = Builder::new()
+        .prefix(".clipper-")
+        .suffix(&format!(".{ext}"))
+        .tempfile_in(path.parent().context("Choose an output folder")?)?
+        .into_temp_path();
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-y",
+        "-progress",
+        "pipe:1",
+        "-ss",
+        &seconds(clip.start),
+        "-threads",
+        "4",
+    ]);
+    Tools::input(&mut cmd, &clip.source);
+    cmd.args([
+        "-t",
+        &seconds(clip.duration()),
+        "-map",
+        "0:V:0",
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+    ]);
+    if options.mute {
+        cmd.arg("-an");
+    } else {
+        cmd.args(["-map", "0:a?"]);
+    }
+    let encoder = if options.format == Format::Copy {
+        cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+        "copy"
+    } else {
+        let codec = if options.format == Format::Hevc {
+            Codec::Hevc
+        } else {
+            Codec::H264
+        };
+        cmd.args(["-vf", &video_filter(clip, options)]);
+        encode_args(&mut cmd, codec, hw, options.quality);
+        if codec == Codec::Hevc {
+            cmd.args(["-tag:v", "hvc1"]);
+        }
+        if !options.mute {
+            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        }
+        cmd.args(["-movflags", "+faststart"]);
+        codec.name(hw)
+    };
+    cmd.arg(&temp);
+    let status = format!("Exporting {} ({encoder})", label(path));
+    job.progress(0., &status);
+    let timeout = Duration::from_secs((clip.duration() as u64 * 40).max(180));
+    job::stream(&mut cmd, &job.stop, timeout, |reader| {
+        for line in BufReader::new(reader).lines() {
+            if let Some(us) = line?
+                .strip_prefix("out_time_us=")
+                .and_then(|t| t.parse::<f64>().ok())
+            {
+                job.progress(
+                    (us / 1_000_000. / clip.duration()).clamp(0., 0.99) as f32,
+                    &status,
+                );
+            }
+        }
+        Ok(())
+    })?;
+    ensure!(
+        fs::metadata(&temp)?.len() > 0,
+        "FFmpeg returned an empty file"
+    );
+    let verified = tools.probe(&temp, &job.stop)?;
+    if let Some((w, h)) = options.format.dimensions() {
+        ensure!(
+            (verified.width, verified.height) == (w, h),
+            "The output frame size is incorrect"
+        );
+    }
+    if options.format != Format::Copy {
+        ensure!(
+            (verified.duration - clip.duration()).abs() < 0.6,
+            "The exported duration is incorrect. Check the source file."
+        );
+    }
+    Ok((temp, encoder.into()))
+}
+
+pub fn render(
+    tools: &Tools,
+    clip: &Clip,
+    index: usize,
+    options: &Export,
+    caps: &Capabilities,
+    job: &Job,
+) -> Result<Output> {
+    job.check()?;
+    clip.validate()?;
+    check_source(&clip.source, &clip.media)?;
+    ensure!(
+        !options.folder.as_os_str().is_empty(),
+        "Choose an export folder"
+    );
+    let name = filename(clip, index, options)?;
+    fs::create_dir_all(&options.folder).context("Could not create the export folder")?;
+    let path = options.folder.canonicalize()?.join(name);
+    let codec = if options.format == Format::Hevc {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    };
+    let hw = if options.format == Format::Copy {
+        Hardware::Cpu
+    } else {
+        caps.choose(codec, options.hardware)
+    };
+    let mut warning = String::new();
+    if options.format != Format::Copy
+        && options.hardware != Hardware::Auto
+        && options.hardware != hw
+    {
+        warning = format!(
+            "{} was unavailable for this codec. Used CPU.",
+            options.hardware.label()
+        );
+    }
+    let (temp, encoder) = match attempt(tools, clip, options, hw, &path, job) {
+        Err(err) if hw != Hardware::Cpu => {
+            job.check()?;
+            warning = format!("{} export failed. Used CPU. {err}", hw.label());
+            attempt(tools, clip, options, Hardware::Cpu, &path, job)
+                .with_context(|| format!("{} and CPU export both failed: {err}", hw.label()))?
+        }
+        result => result?,
+    };
+    job.check()?;
+    check_source(&clip.source, &clip.media)?;
+    let path = publish(temp, &path)?;
+    let mut subtitles = None;
+    if options.subtitles {
+        let result = write_srt(clip, &path);
+        match result {
+            Ok(file) => subtitles = Some(file),
+            Err(e) => {
+                warning = format!("{warning} Video saved. No subtitle file: {e}")
+                    .trim()
+                    .to_string();
+            }
+        }
+    }
+    job.progress(1., &format!("Saved {}", label(&path)));
+    Ok(Output {
+        path,
+        encoder,
+        warning,
+        subtitles,
+    })
+}
+
+fn srt_time(time: f64) -> String {
+    let ms = (time.max(0.) * 1000.).round() as u64;
+    format!(
+        "{:02}:{:02}:{:02},{:03}",
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1000) % 60,
+        ms % 1000
+    )
+}
+
+fn write_srt(clip: &Clip, video: &Path) -> Result<PathBuf> {
+    let mut file = Builder::new()
+        .prefix(".clipper-")
+        .suffix(".srt")
+        .tempfile_in(video.parent().context("No export folder")?)?;
+    let mut count = 0;
+    for line in &clip.transcript {
+        let start = line.start.max(clip.start) - clip.start;
+        let end = line.end.min(clip.end) - clip.start;
+        let text = line.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if end <= start || text.is_empty() {
+            continue;
+        }
+        count += 1;
+        writeln!(
+            file,
+            "{count}\n{} --> {}\n{text}\n",
+            srt_time(start),
+            srt_time(end)
+        )?;
+    }
+    ensure!(
+        count > 0,
+        "No speech timestamps in this clip. Enable transcription and rescan."
+    );
+    file.flush()?;
+    let target = video.with_extension("srt");
+    file.persist_noclobber(&target)
+        .context("Could not save matching subtitles; check for an existing SRT")?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Line;
+    #[test]
+    fn template_cannot_escape_folder_or_name_devices() {
+        let clip = Clip {
+            source: "01.match.mkv".into(),
+            ..Default::default()
+        };
+        for name in [
+            "../..\\outside",
+            "C:\\escape",
+            "{source}:/",
+            "NUL",
+            "CON.log",
+        ] {
+            let opts = Export {
+                template: name.into(),
+                ..Default::default()
+            };
+            let out = filename(&clip, 3, &opts).unwrap();
+            assert_eq!(Path::new(&out).components().count(), 1);
+            assert!(!out.contains(['/', '\\', ':']));
+            assert!(!out.starts_with("CON.") && !out.starts_with("NUL."));
+        }
+        assert!(
+            filename(
+                &clip,
+                1,
+                &Export {
+                    template: "{unknown}".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn publishing_never_clobbers_a_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file.mp4");
+        fs::write(&target, "first").unwrap();
+        let temp = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        fs::write(&temp, "second").unwrap();
+        assert_eq!(
+            publish(temp, &target).unwrap(),
+            dir.path().join("file_2.mp4")
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"first");
+    }
+    #[test]
+    fn subtitles_are_local_to_the_cut_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let clip = Clip {
+            start: 10.,
+            end: 12.,
+            transcript: vec![
+                Line {
+                    start: 3.,
+                    end: 5.,
+                    text: "outside".into(),
+                },
+                Line {
+                    start: 9.,
+                    end: 13.,
+                    text: "all clear".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        let path = dir.path().join("test.mp4");
+        let srt = write_srt(&clip, &path).unwrap();
+        assert_eq!(
+            fs::read_to_string(srt).unwrap(),
+            "1\n00:00:00,000 --> 00:00:02,000\nall clear\n\n"
+        );
+        assert!(write_srt(&clip, &path).is_err());
+    }
+}

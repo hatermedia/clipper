@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 EM_DASH = chr(0x2014)
@@ -23,6 +24,8 @@ SKIP_DIRS = {
     "__pycache__",
     "node_modules",
     "dist",
+    "target",
+    ".qa",
 }
 SKIP_PARTS = {
     ("packaging", "build"),
@@ -47,16 +50,24 @@ BINARY_SUFFIXES = {
 }
 
 
+def _source_files():
+    # Prune build and dependency trees before walking them. A Rust build can
+    # create tens of thousands of files in target on its own.
+    for directory, folders, files in os.walk(ROOT):
+        base = Path(directory)
+        rel = base.relative_to(ROOT)
+        folders[:] = [
+            name for name in folders
+            if name not in SKIP_DIRS and (rel / name).parts not in SKIP_PARTS
+        ]
+        for name in files:
+            yield base / name
+
+
 def test_first_party_sources_contain_no_em_dash() -> None:
     offenders: list[str] = []
-    for path in ROOT.rglob("*"):
-        if not path.is_file():
-            continue
+    for path in _source_files():
         rel = path.relative_to(ROOT)
-        if any(part in SKIP_DIRS for part in rel.parts):
-            continue
-        if any(rel.parts[: len(parts)] == parts for parts in SKIP_PARTS):
-            continue
         if path.suffix.lower() in BINARY_SUFFIXES or path.suffix.lower() == ".log":
             continue
         try:

@@ -1,0 +1,11 @@
+[workspace]
+members = ["native"]
+resolver = "3"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
+codegen-units = 8
+
+[profile.dev]
+debug = 1

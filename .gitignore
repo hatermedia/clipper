@@ -3,6 +3,11 @@
 venv/
 env/
 
+# Rust build output and local smoke-test data
+/target/
+/native/target/
+/.qa/
+
 # Python
 __pycache__/
 *.py[cod]

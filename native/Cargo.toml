@@ -1,0 +1,47 @@
+[package]
+name = "clipper-native"
+version = "1.0.0-preview.1"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/hatermedia/clipper"
+description = "Local gameplay highlight review and export"
+default-run = "clipper-desktop"
+publish = false
+
+[lib]
+name = "clipper_core"
+
+[[bin]]
+name = "clipper-desktop"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "clipper"
+path = "src/cli.rs"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:eframe", "dep:rfd", "dep:rodio"]
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+eframe = { version = "0.33.3", optional = true, default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
+getrandom = { version = "0.3", features = ["std"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "json"] }
+rfd = { version = "0.15", optional = true }
+rodio = { version = "0.21", optional = true, default-features = false, features = ["playback"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sysinfo = { version = "0.37", default-features = false, features = ["system"] }
+tempfile = "3"
+time = { version = "0.3", features = ["formatting"] }
+zip = { version = "6", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
