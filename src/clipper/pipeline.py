@@ -26,6 +26,7 @@ from .gpu import VramError
 from .ffmpeg import (
     FFmpegError,
     entry_exists,
+    export_media,
     extract_audio,
     last_proxy_backend,
     make_proxy,
@@ -200,7 +201,10 @@ def analyze_file(
         if info.has_audio:
             try:
                 _report(progress, 0.08, "Extracting audio")
-                wav = extract_audio(path, temp / "audio.wav", bins, threads=settings.threads)
+                wav = extract_audio(
+                    path, temp / "audio.wav", bins,
+                    threads=settings.threads, duration=info.duration,
+                )
                 _report(progress, 0.22, "Detecting audio spikes")
                 audio_track = analyze_wav(wav)
                 if audio_track.empty:
@@ -220,6 +224,7 @@ def analyze_file(
                 bins=bins,
                 threads=settings.threads,
                 gpu=settings.gpu,
+                video_start=info.video_start or 0.0,
             )
             _report(progress, 0.58, f"Detecting motion ({last_proxy_backend() or 'proxy'})")
             visual_track, jerk_track = analyze_visual_tracks(
@@ -271,6 +276,7 @@ def analyze_file(
                     bins,
                     progress=progress,
                     jerk=jerk_track,
+                    video_start=info.video_start or 0.0,
                 )
                 warnings.extend(ai_warnings)
             except (Cancelled, VramError):
@@ -620,32 +626,39 @@ def export_analysis(
                 and not chosen.lossless
                 and str(reframe_mode).lower() not in {"none", "off", "center"}
             )
-            if wants_reframe:
-                _report(
-                    progress,
-                    done / len(jobs),
-                    f"Tracking the action for {target.name} ({done + 1}/{len(jobs)})",
-                )
-                try:
-                    plan = plan_reframe(
-                        analysis.path,
-                        clip.start,
-                        clip.end,
-                        chosen.width,
-                        chosen.height,
-                        mode=reframe_mode,
-                    )
-                except Exception as exc:
-                    result.warnings.append(
-                        f"{analysis.name} clip {index}: reframe skipped ({exc})."
-                    )
-                if cancel is not None and cancel():
-                    raise Cancelled("Export cancelled")
             try:
+                source_info = analysis.info
+                if wants_reframe:
+                    _report(
+                        progress,
+                        done / len(jobs),
+                        f"Tracking the action for {target.name} ({done + 1}/{len(jobs)})",
+                    )
+                    source_info = export_media(analysis.path, bins, source_info, cancel=cancel)
+                    try:
+                        plan = plan_reframe(
+                            analysis.path,
+                            clip.start,
+                            clip.end,
+                            chosen.width,
+                            chosen.height,
+                            mode=reframe_mode,
+                            video_start=source_info.video_start or 0.0,
+                            cancel=cancel,
+                        )
+                    except Cancelled:
+                        raise
+                    except Exception as exc:
+                        result.warnings.append(
+                            f"{analysis.name} clip {index}: reframe skipped ({exc})."
+                        )
+                    if cancel is not None and cancel():
+                        raise Cancelled("Export cancelled")
                 # render_clip writes to a private temp file and publishes it
                 # atomically without replacing another job's output. It may
                 # return a _2/_3 path if a concurrent export won the name.
                 render_kwargs: dict[str, object] = {
+                    "source_info": source_info,
                     "reencode": not chosen.lossless,
                     "encoder": resolved_encoder,
                     "crf": chosen.quality if export_preset is not None else crf,
@@ -672,6 +685,8 @@ def export_analysis(
                 result.items.append(item)
                 if used_reencode:
                     result.reencoded.append(rendered)
+                    if chosen.lossless:
+                        result.warnings.append(f"{rendered.name}: stream copy failed. Re-encoded on CPU.")
             except Cancelled:
                 raise
             except (FFmpegError, ClipperError, OSError) as exc:

@@ -91,6 +91,9 @@ def _stub_render(monkeypatch, payload: bytes = b"render") -> None:
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(ffmpeg, "_run", fake_run)
+    monkeypatch.setattr(
+        ffmpeg, "probe_media", lambda path, *a, **kw: MediaInfo(str(path), 1.0, video_start=0.0)
+    )
 
 
 def test_publish_unique_skips_a_directory_with_the_output_name(tmp_path: Path) -> None:

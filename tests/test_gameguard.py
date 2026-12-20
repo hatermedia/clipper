@@ -195,13 +195,13 @@ def test_path_auto_detects_game() -> None:
     )
     assert (
         gameguard.detect_game_from_path(
-            r"D:\Videos\NVIDIA\Cfx.re C Users ADMIN AppData Local FiveM FiveM.exe\clip.mp4"
+            r"D:\Videos\NVIDIA\Cfx.re C Users Example AppData Local FiveM FiveM.exe\clip.mp4"
         )
         == "FiveM"
     )
     assert (
         gameguard.detect_game_from_path(
-            r"C:\Users\ADMIN\Videos\NVIDIA\Desktop\Desktop clip.mp4"
+            r"C:\Users\Example\Videos\NVIDIA\Desktop\Desktop clip.mp4"
         )
         == "Social"
     )

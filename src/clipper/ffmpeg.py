@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import json
+import math
 import os
 import subprocess
 import tempfile
@@ -26,6 +27,10 @@ class FFmpegError(ClipperError):
 
 
 _NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+# Invalidate cached thumbnails and model readings made with the old picture
+# geometry, automatic audio stream selection or unaligned audio clock.
+MEDIA_SAMPLE_VERSION = "media-v3"
+_AUDIO_SYNC = "aresample=async=1000:first_pts=0"
 _LAST_PROXY_BACKEND = ""
 _ACTIVE_PROCS: set[subprocess.Popen] = set()
 _ACTIVE_LOCK = threading.Lock()
@@ -266,8 +271,10 @@ def _tail(text: str, lines: int = 6) -> str:
     return " | ".join(cleaned[-lines:])
 
 
-def _checked(cmd: Sequence[str], timeout: float | None = None) -> subprocess.CompletedProcess[str]:
-    proc = _run(cmd, timeout=timeout)
+def _checked(
+    cmd: Sequence[str], timeout: float | None = None, *, cancel: Callable[[], bool] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    proc = _run(cmd, timeout=timeout, cancel=cancel)
     if proc.returncode != 0:
         raise FFmpegError(_tail(proc.stderr or proc.stdout) or f"Command failed: {cmd[0]}")
     return proc
@@ -482,7 +489,12 @@ def _parse_fps(value: str | None) -> float:
         return 0.0
 
 
-def probe_media(path: Path | str, binaries: FFmpegBinaries | None = None) -> MediaInfo:
+def probe_media(
+    path: Path | str,
+    binaries: FFmpegBinaries | None = None,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> MediaInfo:
     bins = _bins(binaries)
     target = Path(path)
     proc = _checked(
@@ -496,7 +508,7 @@ def probe_media(path: Path | str, binaries: FFmpegBinaries | None = None) -> Med
             "-show_streams",
             str(target),
         ],
-        timeout=120,
+        timeout=120, cancel=cancel,
     )
     try:
         data = json.loads(proc.stdout or "{}")
@@ -505,7 +517,14 @@ def probe_media(path: Path | str, binaries: FFmpegBinaries | None = None) -> Med
 
     fmt = data.get("format") or {}
     streams = data.get("streams") or []
-    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    video = next(
+        (
+            s for s in streams
+            if s.get("codec_type") == "video"
+            and not (s.get("disposition") or {}).get("attached_pic")
+        ),
+        None,
+    )
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
     if video is None:
         raise FFmpegError(f"No video stream found in {target.name}")
@@ -513,20 +532,34 @@ def probe_media(path: Path | str, binaries: FFmpegBinaries | None = None) -> Med
     duration = 0.0
     for candidate in (fmt.get("duration"), video.get("duration")):
         try:
-            duration = float(candidate)
-            break
+            value = float(candidate)
+            if math.isfinite(value) and value > 0:
+                duration = value
+                break
         except (TypeError, ValueError):
             continue
 
+    try:
+        video_start = float(video.get("start_time")) - float(fmt.get("start_time"))
+    except (TypeError, ValueError):
+        video_start = 0.0
+    if not 0 <= video_start <= duration:
+        video_start = 0.0
+
     width = int(video.get("width") or 0)
     height = int(video.get("height") or 0)
-    # Respect phone/ShadowPlay rotation metadata when present.
-    try:
-        rotation = int(float((video.get("tags") or {}).get("rotate", 0)))
-    except (TypeError, ValueError):
-        rotation = 0
-    if abs(rotation) % 180 == 90:
-        width, height = height, width
+    # Modern MP4 files carry a display matrix. Older files can have a rotate
+    # tag instead. FFmpeg applies the rotation before our scaling filters.
+    rotations = [side.get("rotation") for side in video.get("side_data_list") or []]
+    rotations.append((video.get("tags") or {}).get("rotate"))
+    for value in rotations:
+        try:
+            rotation = round(float(value))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if rotation % 180 == 90:
+            width, height = height, width
+        break
 
     try:
         size_bytes = int(fmt.get("size") or target.stat().st_size)
@@ -543,6 +576,7 @@ def probe_media(path: Path | str, binaries: FFmpegBinaries | None = None) -> Med
         video_codec=str(video.get("codec_name") or ""),
         audio_codec=str((audio or {}).get("codec_name") or ""),
         size_bytes=size_bytes,
+        video_start=video_start,
     )
 
 
@@ -551,8 +585,10 @@ def extract_audio(
     output_wav: Path | str,
     bins: FFmpegBinaries | None = None,
     threads: int = 0,
+    *,
+    duration: float = 0.0,
 ) -> Path:
-    """Extract mono 16 kHz PCM audio for lightweight RMS analysis."""
+    """Extract the first track on the source clock for analysis and speech."""
 
     bins = _bins(bins)
     out = Path(output_wav)
@@ -569,7 +605,14 @@ def extract_audio(
                 *_thread_args(threads),
                 "-i",
                 str(path),
+                *(["-t", f"{duration:.6f}"] if duration > 0 else []),
+                "-map",
+                "0:a:0",
                 "-vn",
+                "-af",
+                _AUDIO_SYNC,
+                "-map_metadata",
+                "-1",
                 "-ac",
                 "1",
                 "-ar",
@@ -597,6 +640,7 @@ def make_proxy(
     bins: FFmpegBinaries | None = None,
     threads: int = 0,
     gpu: bool = False,
+    video_start: float = 0.0,
 ) -> Path:
     """Create a tiny low-fps proxy so OpenCV can scan long footage quickly.
 
@@ -608,6 +652,10 @@ def make_proxy(
     out = Path(output_mp4)
     out.parent.mkdir(parents=True, exist_ok=True)
     nvenc = gpu and nvenc_available(bins)
+    intro = (
+        f"setpts=PTS-STARTPTS,tpad=start_duration={video_start:.6f}:color=black,"
+        if video_start > 0 else ""
+    )
 
     def command(use_hwaccel: bool, use_nvenc: bool, codec: str, target: Path) -> list[str]:
         cmd = [bins.ffmpeg, "-hide_banner", "-loglevel", "error", "-y"]
@@ -615,7 +663,10 @@ def make_proxy(
             cmd.extend(["-hwaccel", "auto"])
         cmd.extend(_thread_args(threads))
         cmd.extend(_filter_thread_args(threads))
-        cmd.extend(["-i", str(path), "-an", "-vf", f"fps={fps},scale={width}:-2"])
+        cmd.extend([
+            "-i", str(path), "-map", "0:V:0", "-an",
+            "-vf", f"{intro}fps={fps}:start_time=0,{_fit_picture(width)}",
+        ])
         if use_nvenc:
             cmd.extend(["-c:v", "h264_nvenc", "-preset", "p4", "-cq", "30"])
         elif codec == "libx264":
@@ -667,11 +718,10 @@ def make_thumbnail(
     bins = _bins(bins)
     out = Path(output_jpg)
     out.parent.mkdir(parents=True, exist_ok=True)
+    video_filter = _fit_picture(width)
     if crop is not None:
         x, y, w, h = crop
-        video_filter = f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},scale={width}:-2"
-    else:
-        video_filter = f"scale={width}:-2"
+        video_filter = f"crop=iw*{w:.4f}:ih*{h:.4f}:iw*{x:.4f}:ih*{y:.4f},{video_filter}"
     staging = private_output_path(out)
     try:
         _checked(
@@ -687,6 +737,8 @@ def make_thumbnail(
                 f"{max(0.0, timestamp):.3f}",
                 "-i",
                 str(path),
+                "-map",
+                "0:V:0",
                 "-frames:v",
                 "1",
                 "-vf",
@@ -760,6 +812,15 @@ def _even(value: int) -> int:
     return max(2, int(value) // 2 * 2)
 
 
+def _fit_picture(width: int, height: int = 4096) -> str:
+    """Square pixels for OpenCV, JPEG and exports, bounded even for extreme SAR."""
+    width, height = _even(width), _even(height)
+    return (
+        f"scale=w='max(2,2*round(min({width},{height}*dar)/2))':"
+        f"h='max(2,2*round(min({height},{width}/dar)/2))',setsar=1"
+    )
+
+
 def _scale_filter(
     width: int,
     height: int,
@@ -769,17 +830,18 @@ def _scale_filter(
     height = _even(height)
     if fit == "pad":
         return (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1"
+            f"{_fit_picture(width, height)},"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=black"
         )
     if fit == "stretch":
         return f"scale={width}:{height},setsar=1"
     if fit == "crop":
         return (
-            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},setsar=1"
+            f"crop=w='max(2,trunc(min(iw,ih*{width}/{height}/sar)/2)*2)':"
+            f"h='max(2,trunc(min(ih,iw*{height}/{width}*sar)/2)*2)',"
+            f"scale={width}:{height},setsar=1"
         )
-    return f"scale={width}:{height}:force_original_aspect_ratio=decrease,setsar=1"
+    return _fit_picture(width, height)
 
 
 def _reframe_filter(plan: Any, target_width: int, target_height: int) -> str:
@@ -796,6 +858,27 @@ def _reframe_filter(plan: Any, target_width: int, target_height: int) -> str:
         _scale_filter(target_width, target_height, "stretch"),
     ]
     return ",".join(filters)
+
+
+def _check_recording_size(path: Path, info: MediaInfo) -> None:
+    if info.size_bytes and path.stat().st_size != info.size_bytes:
+        raise FFmpegError(f"{path.name} changed since the scan. Scan the recording again.")
+
+
+def export_media(
+    path: Path | str,
+    bins: FFmpegBinaries,
+    source_info: MediaInfo | None,
+    *,
+    cancel: Callable[[], bool] | None = None,
+) -> MediaInfo:
+    """Check the original before using saved timing or probing an older review."""
+
+    if source_info is not None:
+        _check_recording_size(Path(path), source_info)
+        if source_info.video_start is not None:
+            return source_info
+    return probe_media(path, bins, cancel=cancel)
 
 
 def render_clip(
@@ -817,14 +900,14 @@ def render_clip(
     reframe_plan: Any | None = None,
     fallback_encoder: str = "libx264",
     cancel: Callable[[], bool] | None = None,
+    source_info: MediaInfo | None = None,
 ) -> tuple[Path, bool]:
     """Render one clip. Returns (published_path, used_reencode).
 
-    Stream copy is effectively instant but starts on a keyframe, so the first
-    fraction of a second may include extra footage. Re-encoding is frame-accurate.
-    A reframe plan adds a tracked crop with FFmpeg sendcmd commands; if the
-    dynamic path fails, the renderer retries with a static crop and then with
-    libx264 so a clip is never lost to a filter problem.
+    Stream copy can include footage from an earlier keyframe. Re-encoding
+    provides precise cuts. The video and first audio track are checked before
+    publication. Failed tracking can retry with a static crop, and failed
+    stream copy or hardware encoding can retry with the software encoder.
 
     Every attempt writes to a private same-directory temp file. The successful
     file is published atomically without replacing an existing output, so two
@@ -835,6 +918,23 @@ def render_clip(
 
     bins = _bins(bins)
     src = Path(input_path).expanduser().resolve()
+    source_info = export_media(src, bins, source_info, cancel=cancel)
+    video_start = source_info.video_start or 0.0
+    if not 0 <= video_start <= source_info.duration:
+        raise FFmpegError("Invalid video start time. Scan the recording again.")
+    if clip.end <= video_start:
+        raise FFmpegError(
+            f"This cut ends before the first video frame at {video_start:.2f} s. Extend the range."
+        )
+    # Even -ss 0 can skip sound before the first picture. In that interval,
+    # read from the beginning and shift both streams to the same cut clock.
+    intro = max(0.0, video_start - clip.start)
+    seek = []
+    if clip.start > 0:
+        seek = (
+            ["-itsoffset", f"{-clip.start:.6f}"] if intro
+            else ["-ss", f"{clip.start:.6f}"]
+        )
     # Only the folder is re-resolved; the basename stays a name to claim. A
     # dangling link at the final name must not redirect the render elsewhere.
     out = output_entry(output_path)
@@ -848,12 +948,12 @@ def render_clip(
     )
     force_encode = bool(reencode or wants_filter)
 
-    if wants_filter and not force_encode:
-        force_encode = True
-
     def filters(use_reframe: bool) -> str:
         parts: list[str] = []
+        if intro:
+            parts.append(f"setpts=PTS-STARTPTS,tpad=start_duration={intro:.6f}:color=black")
         if use_reframe and reframe_plan is not None:
+            parts.append("sendcmd=f=reframe.cmd")
             parts.append(_reframe_filter(reframe_plan, target_width, target_height))
         elif target_width and target_height:
             parts.append(_scale_filter(target_width, target_height, fit))
@@ -876,28 +976,40 @@ def render_clip(
             "error",
             "-y",
             *_thread_args(threads),
-            "-ss",
-            f"{clip.start:.3f}",
+            *seek,
             "-i",
             str(src),
             "-t",
             f"{duration:.3f}",
             "-map",
-            "0:v:0",
+            "0:V:0",
             "-map",
             "0:a:0?",
             "-map_metadata",
-            "0",
+            "-1",
+            "-map_metadata:s",
+            "-1",
+            "-map_chapters",
+            "-1",
         ]
         if force_reencode:
             cmd.extend(_video_encode_args(video_encoder, crf, preset))
-            cmd.extend(["-c:a", "aac", "-b:a", str(audio_bitrate)])
+            # In the pinned FFmpeg 9.1 build NMR stalled on delayed 44.1 kHz
+            # mono and twoloop on a tone before the first picture.
+            cmd.extend([
+                "-af", _AUDIO_SYNC, "-c:a", "aac", "-aac_coder", "fast",
+                "-b:a", str(audio_bitrate),
+            ])
             cmd.extend(_thread_args(threads))
             active_filter = filters(use_reframe) if use_crop else ""
             if active_filter:
                 cmd.extend(["-vf", active_filter])
         else:
             cmd.extend(["-c", "copy"])
+            if intro and clip.start > 0:
+                # Keep the first keyframe's decode packets but drop audio
+                # from before the requested start.
+                cmd.extend(["-copypriorss:v", "1", "-copypriorss:a", "0"])
         if target.suffix.lower() in {".mp4", ".mov", ".m4v"}:
             cmd.extend(["-movflags", "+faststart"])
         cmd.append(str(target))
@@ -940,12 +1052,8 @@ def render_clip(
                         use_reframe=True,
                         use_crop=use_crop,
                     )
-                    # Insert sendcmd before the crop filter, using a relative
-                    # file name so Windows drive letters never need filter
-                    # escaping.
-                    if use_crop and target_width and target_height:
-                        filter_index = cmd.index("-vf") + 1
-                        cmd[filter_index] = f"sendcmd=f=reframe.cmd,{cmd[filter_index]}"
+                    # The filter uses a relative filename so Windows drive
+                    # letters never need filter escaping.
                     proc = _run(cmd, timeout=3600, cwd=temp, **run_extra)
             else:
                 proc = _run(
@@ -1012,6 +1120,17 @@ def render_clip(
         )
 
     try:
+        verified = probe_media(staging, bins, cancel=cancel)
+        if verified.has_audio != source_info.has_audio:
+            raise FFmpegError(
+                "The exported audio does not match the recording. Check whether the first "
+                "audio track covers this range, or try a precise cut."
+            )
+        if verified.duration <= 0 or (used_reencode and abs(verified.duration - duration) > 0.6):
+            raise FFmpegError("The exported duration is incorrect. Check the recording and range.")
+        if cancel is not None and cancel():
+            raise Cancelled("Export cancelled")
+        _check_recording_size(src, source_info)
         published = publish_unique(staging, out)
     finally:
         _discard(staging)

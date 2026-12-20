@@ -71,6 +71,8 @@ class MediaInfo:
     video_codec: str = ""
     audio_codec: str = ""
     size_bytes: int = 0
+    # Older saved reviews predate stream timing. Probe those before export.
+    video_start: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,6 +86,7 @@ class MediaInfo:
             "video_codec": self.video_codec,
             "audio_codec": self.audio_codec,
             "size_bytes": self.size_bytes,
+            "video_start": self.video_start,
         }
 
     @classmethod
@@ -100,6 +103,10 @@ class MediaInfo:
             video_codec=str(data.get("video_codec") or ""),
             audio_codec=str(data.get("audio_codec") or ""),
             size_bytes=max(0, _as_int(data.get("size_bytes"))),
+            video_start=(
+                max(0.0, _as_float(data["video_start"]))
+                if data.get("video_start") is not None else None
+            ),
         )
 
 

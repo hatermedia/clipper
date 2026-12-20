@@ -1,4 +1,4 @@
-"""Bundled llama.cpp runtime and local model downloads.
+"""On-demand llama.cpp runtime and local model downloads.
 
 Clipper used to depend on a separately installed Ollama daemon. This module
 keeps the same local-only guarantees with a much smaller footprint: a pinned
@@ -154,7 +154,10 @@ LFM3_OMNI_2B = ModelSpec(
         ),
     ),
     license="LFM Open License v1.0",
-    license_url="https://ollama.com/library/lfm3-omni",
+    license_url=(
+        "https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/"
+        "481be81f08f3a8f6bec402b3f413a8f07fa9f660/LICENSE"
+    ),
 )
 
 MINICPM_O_4_5 = ModelSpec(
@@ -234,8 +237,8 @@ GEMMA_4_12B = ModelSpec(
         ),
     ),
     engine="llamacpp",
-    license="Gemma Terms of Use",
-    license_url="https://ai.google.dev/gemma/terms",
+    license="Apache-2.0",
+    license_url="https://ai.google.dev/gemma/docs/gemma_4_license",
     experimental=True,
 )
 
@@ -356,6 +359,11 @@ def _stage_runtime_dlls(root: Path) -> None:
             break
 
 
+def _check_cancelled(cancelled: CancelledFn | None) -> None:
+    if cancelled and cancelled():
+        raise RuntimeError("cancelled")
+
+
 def _download(
     url: str,
     target: Path,
@@ -366,6 +374,7 @@ def _download(
     cancelled: CancelledFn | None = None,
     timeout: float = 60.0,
 ) -> Path:
+    _check_cancelled(cancelled)
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix(target.suffix + ".part")
 
@@ -400,6 +409,7 @@ def _download(
         ):
             partial.unlink(missing_ok=True)
         elif (expected_size or expected_sha256) and verified(partial):
+            _check_cancelled(cancelled)
             # Confirm the completed partial still matches, then promote it
             # before any HTTP request so no impossible range is asked for.
             try:
@@ -415,6 +425,7 @@ def _download(
     attempts = 0
     last_error = ""
     while attempts < 3:
+        _check_cancelled(cancelled)
         attempts += 1
         start = partial.stat().st_size if partial.is_file() else 0
         headers = {"User-Agent": "Clipper/1.0"}
@@ -437,11 +448,14 @@ def _download(
                 with partial.open("ab" if start else "wb") as handle:
                     downloaded = start
                     while True:
-                        if cancelled and cancelled():
-                            raise RuntimeError("cancelled")
+                        _check_cancelled(cancelled)
                         block = response.read(1024 * 1024)
                         if not block:
                             break
+                        if expected_size and downloaded + len(block) > expected_size:
+                            raise RuntimeError(
+                                f"Download exceeds the expected {expected_size} bytes"
+                            )
                         handle.write(block)
                         downloaded += len(block)
                         if progress:
@@ -490,6 +504,7 @@ def _download(
                 raise RuntimeError(last_error)
             time.sleep(1.0)
             continue
+        _check_cancelled(cancelled)
         partial.replace(target)
         return target
     raise RuntimeError(last_error or "Download failed")
@@ -561,6 +576,7 @@ def install_runtime(
     progress: ProgressFn | None = None,
     cancelled: CancelledFn | None = None,
 ) -> Path:
+    _check_cancelled(cancelled)
     if runtime_ready():
         _stage_runtime_dlls(runtime_root())
         return runtime_server()
@@ -578,7 +594,9 @@ def install_runtime(
                 progress=progress,
                 cancelled=cancelled,
             )
+            _check_cancelled(cancelled)
             _extract_zip(archive, unpacked)
+        _check_cancelled(cancelled)
         if runtime_ready():
             # Another install finished while this one was downloading. Its
             # runtime is the same pinned, hash-verified build, so keep it
@@ -606,8 +624,9 @@ def install_model(
     progress: ProgressFn | None = None,
     cancelled: CancelledFn | None = None,
 ) -> Path:
+    _check_cancelled(cancelled)
     if spec.engine == "external" or not spec.files:
-        raise RuntimeError(f"{spec.name} is not available for the bundled runtime")
+        raise RuntimeError(f"{spec.name} is not available for the managed runtime")
     target_dir = model_dir(spec)
     target_dir.mkdir(parents=True, exist_ok=True)
     # Remove a stale marker before touching files so an interrupted upgrade
@@ -622,6 +641,7 @@ def install_model(
             progress=progress,
             cancelled=cancelled,
         )
+    _check_cancelled(cancelled)
     (target_dir / ".ready").write_text("ok", encoding="utf-8")
     return target_dir
 

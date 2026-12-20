@@ -126,6 +126,8 @@ from .detect.ai import (
 from .detect.llama_runtime import (
     LFM3_OMNI_2B,
     MODELS,
+    RUNTIME_FILES,
+    ModelSpec,
     install_model,
     install_runtime,
     model_ready,
@@ -871,19 +873,22 @@ class OllamaPullWorker(QThread):
 
 
 class LlamaInstallWorker(QThread):
-    """One-click install for the bundled runtime and the Omni ears model."""
+    """Download the managed runtime and one explicitly selected model."""
 
-    # Byte counts, not on-disk MB: the Omni download is well past 7 GB, which
-    # a signed 32-bit percentage accumulator would overflow before the
-    # progress bar clamps it.
+    # A model file can exceed 7 GB, well beyond a signed 32-bit byte count.
     progress = Signal("qlonglong", "qlonglong")
     status = Signal(str)
     done = Signal(bool, str)
 
-    def __init__(self, spec=None) -> None:
+    def __init__(self, spec: ModelSpec, *, for_ears: bool = False) -> None:
         super().__init__()
-        self.spec = spec or LFM3_OMNI_2B
+        self.spec = spec
+        self.for_ears = for_ears
         self._cancel = threading.Event()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel.is_set()
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -892,11 +897,14 @@ class LlamaInstallWorker(QThread):
     def run(self) -> None:
         try:
             if not runtime_ready():
-                self.status.emit("Installing the lightweight local AI runtime...")
+                self.status.emit("Installing the local AI runtime...")
                 install_runtime(
                     progress=self._progress,
                     cancelled=self._cancel.is_set,
                 )
+            if self._cancel.is_set():
+                self.done.emit(False, "Model download cancelled.")
+                return
             if not model_ready(self.spec):
                 self.status.emit(f"Downloading {self.spec.name}...")
                 install_model(
@@ -2074,6 +2082,7 @@ def ask_confirm(
     confirm: str = "Continue",
     cancel: str = "Not now",
     kind: str = "info",
+    detail: str = "",
 ) -> bool:
     dialog = AppDialog(
         parent,
@@ -2082,6 +2091,7 @@ def ask_confirm(
         confirm=confirm,
         cancel=cancel,
         kind=kind,
+        detail=detail,
     )
     return dialog.exec() == QDialog.Accepted
 
@@ -3527,8 +3537,8 @@ class MainWindow(QMainWindow):
         self.ai_state.setObjectName("ToggleState")
         self.ai_state.setMinimumWidth(88)
         ai_title.setToolTip(
-            "Local vision model + Whisper transcript + Omni audio ears.\n"
-            "The bundled models run on this PC."
+            "Vision, Whisper transcripts and optional audio review.\n"
+            "Downloaded models run on this PC. A server you connect can receive samples."
         )
         ai_row.addWidget(ai_title)
         ai_row.addStretch(1)
@@ -3545,7 +3555,8 @@ class MainWindow(QMainWindow):
         ai_controls.addWidget(
             self._help(
                 "Watches the clip and reads the HUD.\n"
-                "Standard is best on 10 GB; Google needs 12 GB+; Lite is fastest."
+                "Plan for about 4 GB of VRAM for Lite, 8.5 GB for Standard "
+                "or 10.5 GB for Google."
             ),
             0,
             1,
@@ -3572,8 +3583,8 @@ class MainWindow(QMainWindow):
         ai_controls.addWidget(ears_label, 2, 0)
         ai_controls.addWidget(
             self._help(
-                "Hears laughter, sarcasm, anger, and excitement.\n"
-                "It adds evidence; it never invents a highlight."
+                "Optionally check clips for reactions such as laughter or excitement.\n"
+                "The model can misread tone. Review its suggestions."
             ),
             2,
             1,
@@ -3588,13 +3599,16 @@ class MainWindow(QMainWindow):
         self.ai_ears_combo.setMinimumContentsLength(8)
         self.ai_ears_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.ai_ears_combo.setToolTip(
-            "Optional Omni model that hears laughter, sarcasm, and tone."
+            "Optional reaction analysis. Off skips this pass. "
+            "Whisper transcription and audio tagging still run."
         )
         self.ai_ears_combo.setAccessibleName("Audio ears model")
         ai_controls.addWidget(self.ai_ears_combo, 3, 0, 1, 4)
         self.install_ears_btn = QPushButton("Install")
         self.install_ears_btn.setObjectName("Mono")
         self.install_ears_btn.setFixedWidth(76)
+        self.install_ears_btn.setAccessibleName("Install audio review model")
+        self.install_ears_btn.setToolTip("Install LFM3-Omni-2B for optional audio review.")
         self.install_ears_btn.clicked.connect(self._install_ears)
         self.install_ears_btn.setVisible(not model_ready(LFM3_OMNI_2B))
         ai_controls.addWidget(self.install_ears_btn, 2, 3)
@@ -3639,6 +3653,7 @@ class MainWindow(QMainWindow):
         setup_layout.addWidget(self.ai_setup_text)
         self.ai_setup_status = QLabel("")
         self.ai_setup_status.setObjectName("Muted")
+        self.ai_setup_status.setTextFormat(Qt.PlainText)
         self.ai_setup_status.setWordWrap(True)
         self.ai_setup_status.hide()
         setup_layout.addWidget(self.ai_setup_status)
@@ -3661,6 +3676,7 @@ class MainWindow(QMainWindow):
         setup_actions.addStretch(1)
         setup_layout.addLayout(setup_actions)
         self.ai_setup_progress = QProgressBar()
+        self.ai_setup_progress.setAccessibleName("AI file download progress")
         self.ai_setup_progress.setRange(0, 1000)
         self.ai_setup_progress.setTextVisible(False)
         self.ai_setup_progress.setFixedHeight(5)
@@ -3817,14 +3833,14 @@ class MainWindow(QMainWindow):
         left.addWidget(quick_title)
         quick = QLabel(
             "1  Drop a video or choose a folder.\n"
-            "2  Scan finds the video files; Detect highlights cuts the clips.\n"
+            "2  Scan finds videos. Detect highlights suggests clips.\n"
             "3  Preview a clip, then export the checked clips."
         )
         quick.setObjectName("Muted")
         quick.setWordWrap(True)
         left.addWidget(quick)
         local_note = QLabel(
-            "Local by default. A local server you connect can receive frames, "
+            "Local by default. A server you connect can receive frames, "
             "HUD crops, transcripts, and audio."
         )
         local_note.setObjectName("Muted")
@@ -4108,16 +4124,11 @@ class MainWindow(QMainWindow):
         self.export_settings_btn.setAccessibleName("Export settings")
         self.export_settings_btn.toggled.connect(self._toggle_export_settings)
         export_header.addWidget(self.export_settings_btn)
-        self.export_note = QLabel(
-            "Lossless cuts - original video and audio streams are copied."
-        )
+        self.export_note = QLabel()
         self.export_note.setObjectName("Muted")
         self.export_note.setWordWrap(True)
         self.export_note.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.export_note.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.export_note.setToolTip(
-            "Clipper exports with stream copy, so the original video and audio are untouched."
-        )
         export_header.addWidget(self.export_note, 1)
         self.export_all_btn = QPushButton("Export all")
         self.export_all_btn.setMinimumWidth(92)
@@ -4175,8 +4186,8 @@ class MainWindow(QMainWindow):
             index = self.export_preset.count() - 1
             self.export_preset.setItemData(index, preset.description, Qt.ToolTipRole)
         self.export_preset.setToolTip(
-            "Lossless keeps the original streams. Creator presets re-encode, "
-            "reframe, and name the file for the target platform."
+            "All formats use only the first audio track, if present. Lossless cuts can start "
+            "on an earlier keyframe. Choose H.264 or a creator preset for precise timing."
         )
         format_label.setBuddy(self.export_preset)
         export_layout.addWidget(self.export_preset, 1, 1)
@@ -4282,6 +4293,7 @@ class MainWindow(QMainWindow):
                 self.install_ears_btn,
                 self.low_power.switch,
                 self.game_guard.switch,
+                self.cancel_ai_btn,
                 self.gpu.switch,
                 self.analyze_btn,
                 self.tree,
@@ -4326,12 +4338,8 @@ class MainWindow(QMainWindow):
         )
         self.reframe_mode.setEnabled(tracked and not self._job_running)
         if preset.lossless:
-            self.export_note.setText(
-                "Lossless cuts - original video and audio streams are copied."
-            )
-            self.export_note.setToolTip(
-                "Clipper exports with stream copy, so the original video and audio are untouched."
-            )
+            self.export_note.setText("Lossless cuts · First audio track only")
+            self.export_note.setToolTip(preset.description)
         else:
             size = (
                 f"{preset.width} x {preset.height}"
@@ -4340,9 +4348,9 @@ class MainWindow(QMainWindow):
             )
             codec = {"h264": "H.264", "hevc": "HEVC"}.get(preset.codec, preset.codec)
             self.export_note.setText(
-                f"{preset.label}: {size}, {codec}. Re-encoded and ready to post."
+                f"{preset.label} · {size} · {codec} · First audio track only"
             )
-            self.export_note.setToolTip(preset.description)
+            self.export_note.setToolTip(f"{preset.description} Uses the first audio track, if present.")
 
     # ------------------------------------------------------ compact layout
     def _toggle_export_settings(self, expanded: bool) -> None:
@@ -4728,6 +4736,9 @@ class MainWindow(QMainWindow):
             self.ai_model.blockSignals(True)
             self.ai_model.setCurrentIndex(index)
             self.ai_model.blockSignals(False)
+            if model != CONNECT_SERVER:
+                self._previous_ai_model = model
+                self._update_ai_model_text()
 
     def _current_ai_model(self) -> str:
         value = self.ai_model.currentData()
@@ -4759,7 +4770,7 @@ class MainWindow(QMainWindow):
         self.ai_model.blockSignals(True)
         self.ai_model.clear()
         if self.bundled_models:
-            self._add_combo_header(self.ai_model, "Bundled")
+            self._add_combo_header(self.ai_model, "Managed by Clipper")
             for spec in self.bundled_models:
                 ready = runtime_ready() and model_ready(spec)
                 size_gb = sum(item.size for item in spec.files) / 1e9
@@ -4816,6 +4827,7 @@ class MainWindow(QMainWindow):
                 self.ai_model.blockSignals(True)
                 self.ai_model.setCurrentIndex(index)
                 self.ai_model.blockSignals(False)
+        self._previous_ai_model = self._current_ai_model()
         self._update_ai_model_text()
 
     def _update_ai_model_text(self) -> None:
@@ -4840,10 +4852,9 @@ class MainWindow(QMainWindow):
                 f"{self.gpu_vram_mb} MB VRAM. "
                 "Lite ~4 GB · Standard ~8.5 GB · Google ~10.5 GB."
             )
-        elif not self.vlm_available:
+        elif not self._vision_ready():
             lines.append(
-                "No supported vision model detected. Download a bundled model "
-                "or connect a local server."
+                "Download the selected model or connect a local server."
             )
         tooltip = "\n".join(lines)
         combo.setToolTip(tooltip)
@@ -4948,7 +4959,6 @@ class MainWindow(QMainWindow):
         self.ai_server_models.sort(key=str.lower)
         self._populate_ai_model_combo()
         self._select_ai_model(f"{SERVER_PREFIX}{model}")
-        self._previous_ai_model = f"{SERVER_PREFIX}{model}"
         if not self._diagnostic:
             self._save_settings()
         self._update_ai_state()
@@ -5008,30 +5018,27 @@ class MainWindow(QMainWindow):
         return self.ollama_ok and self._ollama_has(model)
 
     def _populate_ears_combo(self, preferred: str | None = None) -> None:
-        selected = (
-            preferred
-            or self._current_ears_model()
-            or str(self.qsettings.value("ai_ears_model", ""))
-        )
+        # "" is an explicit Off. A refresh must honor even an unsaved change.
+        # Only first launch without a saved choice defaults to a ready LFM3.
+        selected = preferred
+        if selected is None:
+            selected = (
+                self._current_ears_model()
+                if self.ai_ears_combo.count()
+                else str(self.qsettings.value("ai_ears_model", LFM3_OMNI_2B.id))
+            )
         self.ai_ears_combo.blockSignals(True)
         self.ai_ears_combo.clear()
         self.ai_ears_combo.addItem("Off", "")
-        bundled_ready = model_ready(LFM3_OMNI_2B) and runtime_ready()
-        if bundled_ready:
-            self._add_combo_header(self.ai_ears_combo, "Bundled")
-            self.ai_ears_combo.addItem("LFM3-Omni-2B", "lfm3-omni-2b")
+        if model_ready(LFM3_OMNI_2B) and runtime_ready():
+            self._add_combo_header(self.ai_ears_combo, "Managed by Clipper")
+            self.ai_ears_combo.addItem(LFM3_OMNI_2B.name, LFM3_OMNI_2B.id)
         elif self._ollama_has("lfm3-omni"):
             self._add_combo_header(self.ai_ears_combo, "Ollama")
             self.ai_ears_combo.addItem("LFM3-Omni", "lfm3-omni")
+        # Unavailable choices stay Off; never substitute a different provider.
+        self.ai_ears_combo.setCurrentIndex(max(0, self.ai_ears_combo.findData(selected)))
         self.ai_ears_combo.blockSignals(False)
-        if selected:
-            index = self.ai_ears_combo.findData(selected)
-            if index >= 0:
-                self.ai_ears_combo.setCurrentIndex(index)
-        if self.ai_ears_combo.currentData() in (None, "") and bundled_ready:
-            self.ai_ears_combo.setCurrentIndex(
-                self.ai_ears_combo.findData("lfm3-omni-2b")
-            )
         self._update_ears_state()
 
     def _update_ears_state(self) -> None:
@@ -5053,53 +5060,65 @@ class MainWindow(QMainWindow):
         self._update_ai_state()
 
     def _download_selected_model(self) -> None:
-        if (
-            self.llama_install_worker is not None
-            and self.llama_install_worker.isRunning()
-        ):
-            return
         spec = next(
             (item for item in MODELS if item.id == self._current_ai_model()),
             None,
         )
-        if spec is None:
+        if spec is not None:
+            self._start_model_install(spec, for_ears=False)
+
+    def _install_ears(self) -> None:
+        self._start_model_install(LFM3_OMNI_2B, for_ears=True)
+
+    def _start_model_install(self, spec: ModelSpec, *, for_ears: bool) -> None:
+        if self.llama_install_worker is not None or self._job_running:
             return
         if runtime_ready() and model_ready(spec):
-            self._update_ai_state()
+            self._refresh_ai_models()
             return
-        if not self._confirm_model_license(spec):
+        if not self._confirm_model_license(spec) or self._job_running:
             return
-        worker = LlamaInstallWorker(spec)
+        worker = LlamaInstallWorker(spec, for_ears=for_ears)
         worker.progress.connect(self._llama_install_progress)
-        worker.status.connect(self.ai_setup_status.setText)
-        worker.done.connect(
-            lambda ok, message, model_id=spec.id: self._model_install_done(
-                ok, message, model_id
-            )
-        )
+        worker.status.connect(self._model_install_status)
+        worker.done.connect(self._model_install_done)
         worker.finished.connect(worker.deleteLater)
         self.llama_install_worker = worker
+        self._set_ai_setup_busy(True)
         self.ai_setup_status.setText(f"Preparing {spec.name}...")
         self.ai_setup_status.show()
-        self.ai_setup_progress.setValue(0)
-        self.ai_setup_progress.show()
-        self.download_model_btn.setEnabled(False)
+        self.status.setText("Setting up local AI...")
+        self._update_ai_state()
+        QTimer.singleShot(0, self._reveal_ai_setup)
         worker.start()
 
-    def _confirm_model_license(self, spec) -> bool:
+    def _model_install_status(self, message: str) -> None:
+        worker = self.llama_install_worker
+        if worker is not None and not worker.cancelled:
+            self.ai_setup_status.setText(message)
+
+    def _confirm_model_license(self, spec: ModelSpec) -> bool:
         """Show the model's licence once before its first download."""
 
         key = f"license_accepted/{spec.id}"
         if str(self.qsettings.value(key, "")) == spec.license:
             return True
-        url = getattr(spec, "license_url", "")
-        link = f"\n{url}" if url else ""
+        size = sum(item.size for item in spec.files) / 1e9
+        files = f"Model: {size:.2f} GB."
+        if not runtime_ready():
+            runtime_mb = sum(item.size for item in RUNTIME_FILES) / 1e6
+            files += f" Runtime: {runtime_mb:.0f} MB."
+        terms = (
+            " Check the commercial terms, including the US$10 million "
+            "annual revenue threshold."
+            if spec.id == LFM3_OMNI_2B.id else ""
+        )
         accepted = ask_confirm(
             self,
             f"{spec.name} licence",
-            f"{spec.name} is published under the {spec.license}.{link}\n\n"
-            "Clipper downloads it from the publisher for local use on this PC. "
-            "By continuing you agree to the model's licence terms.",
+            f"{files}\n"
+            f"By downloading you agree to the {spec.license}.{terms}",
+            detail=f"Review the terms:\n{spec.license_url}",
             confirm="Agree and download",
             cancel="Cancel",
         )
@@ -5107,65 +5126,41 @@ class MainWindow(QMainWindow):
             self.qsettings.setValue(key, spec.license)
         return accepted
 
-    def _model_install_done(self, ok: bool, message: str, model_id: str) -> None:
+    def _model_install_done(self, ok: bool, message: str) -> None:
+        worker = self.llama_install_worker
+        if worker is None or self._closing:
+            return
         self.llama_install_worker = None
-        self.download_model_btn.setEnabled(True)
-        self.ai_setup_progress.hide()
-        self.ai_setup_status.setText(message)
-        self.ai_setup_status.show()
-        if not ok:
-            show_message(self, "Model download", message, kind="warning")
-            return
+        self._set_ai_setup_busy(False)
         self._refresh_ai_models()
-        self._select_ai_model(model_id)
-        self._update_ai_state()
-
-    def _install_ears(self) -> None:
-        if (
-            self.llama_install_worker is not None
-            and self.llama_install_worker.isRunning()
-        ):
-            return
-        if not self._confirm_model_license(LFM3_OMNI_2B):
-            return
-        worker = LlamaInstallWorker()
-        worker.progress.connect(self._llama_install_progress)
-        worker.status.connect(self.ai_setup_status.setText)
-        worker.done.connect(self._ears_install_done)
-        worker.finished.connect(worker.deleteLater)
-        self.llama_install_worker = worker
-        self.ai_setup_status.setText("Installing the fast local AI runtime...")
-        self.ai_setup_status.show()
-        self.ai_setup_progress.setValue(0)
-        self.ai_setup_progress.show()
-        self.install_ears_btn.setEnabled(False)
-        worker.start()
+        if ok and worker.for_ears and not worker.cancelled:
+            self._populate_ears_combo(worker.spec.id)
+            self._update_ai_state()
+        if not self._job_running:
+            self.status.setText(message if ok or worker.cancelled else "Model setup failed.")
+        if not ok:
+            self.ai_setup_status.setText(message)
+            self.ai_setup_status.show()
+            if not worker.cancelled:
+                show_message(self, "Model download", message, kind="warning")
 
     def _llama_install_progress(self, done: int, total: int) -> None:
-        self.ai_setup_progress.setRange(0, 1000)
+        worker = getattr(self, "llama_install_worker", None)
+        if worker is not None and worker.cancelled:
+            return
         if total > 0:
+            self.ai_setup_progress.setRange(0, 1000)
             percent = max(0, min(1000, int(done * 1000 // total)))
             self.ai_setup_progress.setValue(percent)
             self.ai_setup_status.setText(
-                f"Downloading local AI: {done / 1e6:.0f} / {total / 1e6:.0f} MB "
+                f"Current file: {done / 1e6:.0f} / {total / 1e6:.0f} MB "
                 f"({max(0, min(100, int(done * 100 // total)))}%)"
             )
         else:
+            self.ai_setup_progress.setRange(0, 0)
             self.ai_setup_status.setText(
-                f"Downloading local AI: {done / 1e6:.0f} MB"
+                f"Current file: {done / 1e6:.0f} MB downloaded"
             )
-
-    def _ears_install_done(self, ok: bool, message: str) -> None:
-        self.llama_install_worker = None
-        self.install_ears_btn.setEnabled(True)
-        self.ai_setup_progress.hide()
-        self.ai_setup_status.setText(message)
-        self.ai_setup_status.show()
-        if ok:
-            self._refresh_ai_models()
-            self._populate_ears_combo("lfm3-omni-2b")
-        else:
-            show_message(self, "Audio model", message, kind="warning")
 
     def _help(self, text: str) -> QLabel:
         return HelpLabel(text)
@@ -6849,6 +6844,8 @@ class MainWindow(QMainWindow):
 
     def _update_ai_state(self) -> None:
         running = bool(getattr(self, "_job_running", False))
+        installing = self.llama_install_worker is not None
+        editable = not running and not installing
         model = self._current_ai_model()
         spec = next((item for item in MODELS if item.id == model), None)
         vision_ready = self._vision_ready()
@@ -6858,7 +6855,7 @@ class MainWindow(QMainWindow):
         if spec is not None:
             spec_ready = runtime_ready() and model_ready(spec)
             self.download_model_btn.setVisible(not spec_ready)
-            self.download_model_btn.setEnabled(not running)
+            self.download_model_btn.setEnabled(editable)
             size_gb = sum(item.size for item in spec.files) / 1e9
             self.download_model_btn.setText("Download")
             self.download_model_btn.setToolTip(
@@ -6872,14 +6869,19 @@ class MainWindow(QMainWindow):
             )
         else:
             self.download_model_btn.hide()
-        self.ai_model.setEnabled(
-            not running and (self.vlm_available or bool(self.bundled_models))
-        )
-        if full_ready:
+        self.ai_model.setEnabled(editable)
+        self.ai_ears_combo.setEnabled(editable)
+        self.install_ears_btn.setEnabled(editable)
+        if installing:
+            self.ai_state.setText("setting up")
+            self.ai_state.setStyleSheet(f"color: {COLORS.caution};")
+            self.ai_state.setToolTip("Finish or cancel the model download before scanning.")
+        elif full_ready:
             self.ai_state.setText("ready")
             self.ai_state.setStyleSheet(f"color: {COLORS.success};")
             self.ai_state.setToolTip(
-                "Local AI ready. The vision model and audio ears are installed."
+                "Vision and audio review are enabled."
+                if ears_selected else "Vision is enabled. Optional audio review is off."
             )
         elif vision_ready or (ears_selected and ears_ready):
             self.ai_state.setText("partially ready")
@@ -6897,17 +6899,17 @@ class MainWindow(QMainWindow):
             self.ai_state.setText("not ready")
             self.ai_state.setStyleSheet(f"color: {COLORS.danger};")
             self.ai_state.setToolTip(
-                "Install a vision model and audio ears to enable highlighting."
+                "Set up a vision model to enable highlighting. Audio review is optional."
             )
         if hasattr(self, "analyze_btn"):
-            enabled = not running and full_ready
+            enabled = editable and full_ready
             self.analyze_btn.setEnabled(enabled)
             if enabled:
                 self.analyze_btn.setToolTip(
-                    "Run the local AI director on the selected footage."
+                    "Run the AI director on the selected footage."
                 )
                 self.analyze_btn.setAccessibleDescription(
-                    "Run the local AI director on the selected footage."
+                    "Run the AI director on the selected footage."
                 )
             elif running:
                 self.analyze_btn.setToolTip("A scan or export is already running.")
@@ -6915,7 +6917,12 @@ class MainWindow(QMainWindow):
                     "A scan or export is already running."
                 )
             else:
-                reason = "Install a local AI model to enable highlighting."
+                if installing:
+                    reason = "Finish or cancel the model download before scanning."
+                elif vision_ready:
+                    reason = "Set up audio review or select Off before scanning."
+                else:
+                    reason = "Download a vision model or connect a server before scanning."
                 self.analyze_btn.setToolTip(reason)
                 self.analyze_btn.setAccessibleDescription(reason)
                 if not getattr(self, "_diagnostic", False):
@@ -6935,24 +6942,20 @@ class MainWindow(QMainWindow):
     def _update_ai_setup(self) -> None:
         if not hasattr(self, "ai_setup"):
             return
-        ready_now = self.vlm_available or self._vision_ready()
-        self.ai_setup.setVisible(not ready_now)
-        if ready_now:
+        worker = self.llama_install_worker
+        self.ai_setup.setVisible(worker is not None or not self._vision_ready())
+        self.pull_ai_btn.hide()
+        self.refresh_ai_btn.hide()
+        self.ai_setup_text.setVisible(worker is None)
+        if worker is not None:
+            self.ai_setup_title.setText(f"Setting up {worker.spec.name}")
             return
         self.ai_setup_title.setText("Local AI setup required")
         self.ai_setup_text.setText(
-            "Download a bundled model with the Download button above, or "
-            "connect a local server from the AI model menu."
+            "Choose a vision model and click Download, or connect a server "
+            "from the AI model menu."
         )
-        self.pull_ai_btn.hide()
-        self.refresh_ai_btn.hide()
-        if not (
-            (self.pull_worker and self.pull_worker.isRunning())
-            or (
-                self.llama_install_worker
-                and self.llama_install_worker.isRunning()
-            )
-        ):
+        if not (self.pull_worker and self.pull_worker.isRunning()):
             self.ai_setup_status.hide()
             self.ai_setup_status.setText("")
             self.ai_setup_progress.hide()
@@ -6963,14 +6966,12 @@ class MainWindow(QMainWindow):
         self.cancel_ai_btn.setVisible(busy)
         self.cancel_ai_btn.setEnabled(True)
         self.ai_setup_progress.setVisible(busy)
-        if busy:
-            self.ai_setup_progress.setRange(0, 1000)
-        else:
-            self.ai_setup_progress.setRange(0, 1000)
+        self.ai_setup_progress.setRange(0, 0 if busy else 1000)
+        if not busy:
             self.ai_setup_progress.setValue(0)
 
     def _cancel_model_pull(self) -> None:
-        worker = self.pull_worker
+        worker = self.llama_install_worker or self.pull_worker
         if worker is not None and worker.isRunning():
             worker.cancel()
             self.cancel_ai_btn.setEnabled(False)
@@ -7048,8 +7049,8 @@ class MainWindow(QMainWindow):
             show_message(
                 self,
                 "Ollama is not installed",
-                "Clipper no longer installs Ollama. Use a bundled model from the "
-                "Download button, or install Ollama yourself from ollama.com.",
+                "Use Download to get a local model, or install Ollama "
+                "yourself from ollama.com.",
                 kind="warning",
             )
             return
@@ -7282,6 +7283,9 @@ class MainWindow(QMainWindow):
         return settings
 
     def analyze(self) -> None:
+        if self.llama_install_worker is not None:
+            self._reveal_ai_setup()
+            return
         if not self.ffmpeg_ok:
             show_message(
                 self,
@@ -7294,7 +7298,7 @@ class MainWindow(QMainWindow):
             show_message(
                 self,
                 "Local AI not ready",
-                "Install a bundled model or connect a local server before "
+                "Download a vision model or connect a server before "
                 "analyzing footage.",
                 kind="warning",
             )
@@ -8229,7 +8233,8 @@ class MainWindow(QMainWindow):
 
     def _busy(self) -> bool:
         return bool(
-            (self.worker and self.worker.isRunning())
+            self.llama_install_worker is not None
+            or (self.worker and self.worker.isRunning())
             or (self.queue_worker and self.queue_worker.isRunning())
             or (self.export_worker and self.export_worker.isRunning())
             or (self.update_download_worker and self.update_download_worker.isRunning())
@@ -8755,7 +8760,9 @@ def main(argv: list[str] | None = None) -> int:
             video = Path(args.input)
             info = probe_media(video, bins)
             with tempfile.TemporaryDirectory(prefix="clipper_story_test_") as raw:
-                wav = extract_audio(video, Path(raw) / "audio.wav", bins, threads=6)
+                wav = extract_audio(
+                    video, Path(raw) / "audio.wav", bins, threads=6, duration=info.duration
+                )
                 audio = analyze_wav(wav)
                 clips, warnings = direct_clip(
                     video,

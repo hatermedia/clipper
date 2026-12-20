@@ -1,6 +1,6 @@
 """Optional Ollama backend: find and start an Ollama the user installed.
 
-Clipper's normal AI path is the bundled llama.cpp runtime
+Clipper's normal AI path is the on-demand llama.cpp runtime
 (``detect/llama_runtime.py``). Ollama is still supported as an optional
 backend for the CLI and older configurations, but Clipper no longer downloads
 or silently installs it, and it never kills Ollama processes it did not start.

@@ -150,6 +150,65 @@ def test_preset_labels_are_stable() -> None:
     assert preset_for("tiktok").label == "TikTok"
 
 
+def test_failed_copy_reports_cpu_encode_and_checks_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipper import pipeline
+
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    summary = summary_for(source)
+    calls = []
+    probed = []
+    bins = FFmpegBinaries(Path("ffmpeg"), Path("ffprobe"))
+    monkeypatch.setattr(pipeline, "find_ffmpeg", lambda: bins)
+
+    def fake_probe(path, *args, **kwargs):
+        probed.append(Path(path))
+        return MediaInfo(str(path), 3.0 if path == source else 2.0, has_audio=True, video_start=1.0)
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        Path(cmd[-1]).write_bytes(b"partial" if len(calls) == 1 else b"encoded")
+        return subprocess.CompletedProcess(cmd, int(len(calls) == 1), "", "")
+
+    monkeypatch.setattr(ffmpeg_module, "probe_media", fake_probe)
+    monkeypatch.setattr(ffmpeg_module, "_run", fake_run)
+    result = export_analysis(summary, tmp_path / "out", export_preset=LOSSLESS)
+    assert result.ok and len(calls) == 2
+    assert "copy" in calls[0] and "libx264" in calls[1]
+    assert all("-itsoffset" in cmd and "-ss" not in cmd for cmd in calls)
+    assert "tpad=start_duration=0.600000" in calls[1][calls[1].index("-vf") + 1]
+    assert probed == [source, Path(calls[1][-1])]
+    assert summary.files[0].info.video_start is None
+    assert result.reencoded == result.outputs == list((tmp_path / "out").iterdir())
+    assert result.outputs[0].read_bytes() == b"encoded"
+    assert result.to_dict()["warnings"] == [
+        f"{result.outputs[0].name}: stream copy failed. Re-encoded on CPU."
+    ]
+
+
+def test_cancelling_tracking_never_falls_back_to_a_centered_render(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clipper import pipeline
+
+    summary = summary_for(tmp_path / "source.mp4")
+    summary.files[0].info.video_start = 1.0
+    monkeypatch.setattr(pipeline, "find_ffmpeg", lambda: object())
+    monkeypatch.setattr(pipeline, "nvenc_available", lambda _: False)
+
+    def cancel_tracking(*args, **kwargs):
+        assert kwargs["video_start"] == 1.0
+        raise Cancelled("cancelled during tracking")
+
+    monkeypatch.setattr(pipeline, "plan_reframe", cancel_tracking)
+    monkeypatch.setattr(pipeline, "render_clip", lambda *a, **kw: pytest.fail("unexpected render"))
+    with pytest.raises(ExportCancelled, match="cancelled during tracking") as caught:
+        export_analysis(summary, tmp_path / "out", export_preset=preset_for("shorts"))
+    assert not caught.value.result.outputs and not caught.value.result.warnings
+
+
 def summary_with_clips(source: Path, count: int) -> AnalysisSummary:
     clips = []
     for index in range(count):
@@ -267,6 +326,10 @@ def test_export_same_destination_keeps_both_outputs_with_collision_suffix(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(ffmpeg_module, "_run", fake_run)
+    monkeypatch.setattr(
+        ffmpeg_module, "probe_media",
+        lambda path, *a, **kw: MediaInfo(str(path), 3.0, has_audio=True, video_start=0.0),
+    )
 
     result = export_analysis(
         summary,

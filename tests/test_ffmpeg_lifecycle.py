@@ -10,7 +10,7 @@ import pytest
 
 from clipper import ffmpeg
 from clipper.config import Cancelled, FFmpegBinaries
-from clipper.models import ClipWindow
+from clipper.models import ClipWindow, MediaInfo
 
 
 def _wait_for_active(count: int, timeout: float = 5.0) -> bool:
@@ -92,6 +92,7 @@ def test_cancel_is_not_reported_as_a_codec_failure(tmp_path: Path, monkeypatch) 
         raise Cancelled("cancelled by user")
 
     monkeypatch.setattr(ffmpeg, "_run", cancelled_run)
+    monkeypatch.setattr(ffmpeg, "probe_media", _video_info)
     with pytest.raises(Cancelled):
         ffmpeg.render_clip(
             source,
@@ -160,6 +161,69 @@ def test_concurrent_publishers_keep_both_outputs(tmp_path: Path) -> None:
     assert base.read_bytes() in {b"video-0", b"video-1"}
 
 
+def _video_info(path, *args, **kwargs):
+    return MediaInfo(str(path), 1.0, video_start=0.0)
+
+
+@pytest.mark.parametrize(
+    ("precise", "has_audio", "duration", "message"),
+    [
+        (False, False, 1.0, "audio"),
+        (True, False, 1.0, "audio"),
+        (True, True, 2.0, "duration"),
+        (False, True, 0.0, "duration"),
+    ],
+)
+def test_invalid_render_is_discarded_before_publication(
+    tmp_path: Path, monkeypatch, precise, has_audio, duration, message,
+) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original")
+    info = MediaInfo(str(source), 3.0, has_audio=True, video_start=0.0)
+    target = tmp_path / "clip.mp4"
+
+    def fake_run(cmd, **kwargs):
+        Path(cmd[-1]).write_bytes(b"incomplete")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def probe(path, *args, **kwargs):
+        assert path != source and path != target
+        return MediaInfo(str(path), duration, has_audio=has_audio, video_start=0.0)
+
+    monkeypatch.setattr(ffmpeg, "_run", fake_run)
+    monkeypatch.setattr(ffmpeg, "probe_media", probe)
+    with pytest.raises(ffmpeg.FFmpegError, match=message):
+        ffmpeg.render_clip(
+            source, ClipWindow(0, 1, 0.5, 1), target, reencode=precise, source_info=info,
+            bins=FFmpegBinaries(Path("ffmpeg"), Path("ffprobe")),
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("during_render", [False, True])
+def test_replaced_source_cannot_publish_a_cut(
+    tmp_path: Path, monkeypatch, during_render: bool,
+) -> None:
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"original" if during_render else b"replacement")
+    info = MediaInfo(str(source), 1.0, size_bytes=8, video_start=0.0 if during_render else None)
+
+    def fake_run(cmd, **kwargs):
+        assert during_render
+        source.write_bytes(b"replacement")
+        Path(cmd[-1]).write_bytes(b"cut")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(ffmpeg, "_run", fake_run)
+    monkeypatch.setattr(ffmpeg, "probe_media", _video_info)
+    with pytest.raises(ffmpeg.FFmpegError, match="changed since the scan"):
+        ffmpeg.render_clip(
+            source, ClipWindow(0, 1, 0.5, 1), tmp_path / "clip.mp4", source_info=info,
+            bins=FFmpegBinaries(Path("ffmpeg"), Path("ffprobe")),
+        )
+    assert list(tmp_path.iterdir()) == [source]
+
+
 def test_render_failure_does_not_delete_another_jobs_output(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -173,6 +237,7 @@ def test_render_failure_does_not_delete_another_jobs_output(
         return subprocess.CompletedProcess(cmd, 1, "", "encoder exploded")
 
     monkeypatch.setattr(ffmpeg, "_run", failing_run)
+    monkeypatch.setattr(ffmpeg, "probe_media", _video_info)
     with pytest.raises(ffmpeg.FFmpegError):
         ffmpeg.render_clip(
             source,
@@ -198,6 +263,7 @@ def test_render_success_publishes_without_clobbering(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr(ffmpeg, "_run", successful_run)
+    monkeypatch.setattr(ffmpeg, "probe_media", _video_info)
     published, used_reencode = ffmpeg.render_clip(
         source,
         ClipWindow(start=0.0, end=1.0, peak=0.5, score=0.9),

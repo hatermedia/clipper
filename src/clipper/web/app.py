@@ -26,7 +26,7 @@ from ..config import (
     find_ffmpeg,
     normalize_server_url,
 )
-from ..ffmpeg import entry_exists, ffmpeg_version, make_thumbnail, nvenc_available
+from ..ffmpeg import MEDIA_SAMPLE_VERSION, entry_exists, ffmpeg_version, make_thumbnail, nvenc_available
 from ..models import AnalysisSummary
 from ..pipeline import (
     ExportCancelled,
@@ -312,6 +312,8 @@ class ScanRequest(BaseModel):
 
 class AnalyzeRequest(ScanRequest):
     sensitivity: float = Field(0.5, ge=0.0, le=1.0)
+    # Older clients include padding and signal weights. The director chooses
+    # its own boundaries and evidence; accept these fields for compatibility.
     pre: float = Field(8.0, ge=0.0, le=120.0)
     post: float = Field(5.0, ge=0.0, le=120.0)
     min_clip: float = Field(3.0, ge=1.0, le=300.0)
@@ -823,7 +825,8 @@ def thumb(
         raise HTTPException(404, "Video not found")
     try:
         mtime = source.stat().st_mtime
-        key = hashlib.sha1(f"{source.resolve()}|{mtime}|{t:.3f}|{w}".encode()).hexdigest()[:20]
+        sample = f"{source.resolve()}|{mtime}|{t:.3f}|{w}|{MEDIA_SAMPLE_VERSION}"
+        key = hashlib.sha1(sample.encode()).hexdigest()[:20]
         THUMB_DIR.mkdir(parents=True, exist_ok=True)
         target = THUMB_DIR / f"{key}.jpg"
         if not target.is_file():

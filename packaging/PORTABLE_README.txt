@@ -1,7 +1,7 @@
 Clipper __CLIPPER_VERSION__ - Windows x64 CLI portable
 =====================================================
 
-No Python install. No FFmpeg install. Everything is in this folder.
+Python and FFmpeg are included. For vision model setup, see Local AI below.
 
 QUICK START
 -----------
@@ -26,8 +26,8 @@ bundled, so OCR and transcription work offline after install.
 
 The AI Director still needs a local vision model. This CLI portable does not
 include the multi-gigabyte model or the llama.cpp runtime. The desktop app is
-the recommended first-run experience because it downloads and manages the
-bundled llama.cpp runtime and model tiers.
+the recommended first-run experience because it can download and manage
+the llama.cpp runtime and a vision model when you request them.
 
 The CLI currently defaults to an Ollama vision model. If you use that path,
 install Ollama yourself and install a supported vision model, for example:
@@ -38,9 +38,12 @@ Ollama is optional for the desktop app and is not installed by Clipper.
 
 NOTES
 -----
-- Footage never leaves this machine. The UI binds to 127.0.0.1.
-- Default export uses FFmpeg stream copy (instant, lossless). Stream copy can
-  start on an earlier keyframe; use --reencode for exact edges.
+- The UI binds to 127.0.0.1 by default. The director sends analysis inputs
+  to the configured model server (including CLIPPER_OLLAMA_URL). These can
+  include video frames, HUD crops, transcripts and audio samples. Check the
+  address and the server's privacy settings before scanning.
+- Default export uses FFmpeg stream copy. It can start on an earlier
+  keyframe; use --reencode for precise edges.
 - Windows SmartScreen may warn about an unsigned executable. The source is at
   https://github.com/hatermedia/clipper and the build is reproducible with
   packaging/build_windows.ps1.

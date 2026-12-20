@@ -55,7 +55,10 @@ class ExportPreset:
 LOSSLESS = ExportPreset(
     id="lossless",
     label="Lossless cut",
-    description="Original video and audio, stream copy. Fast and edit-ready.",
+    description=(
+        "Copies the video and first audio track, if present. Cuts can include earlier "
+        "footage. Check both ends, or choose H.264 for precise timing."
+    ),
 )
 
 PRESETS: tuple[ExportPreset, ...] = (

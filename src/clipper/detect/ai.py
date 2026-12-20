@@ -2,7 +2,8 @@
 
 The director is Clipper's only highlight path. It looks at full-clip windows
 with frames, transcript, HUD, and audio signals, then decides what to keep.
-Everything runs locally.
+Managed models run locally. A configured server receives analysis inputs
+and may be on a different machine.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 from ..config import DetectionSettings
+from ..ffmpeg import MEDIA_SAMPLE_VERSION
 from ..gpu import VramError
 
 OLLAMA_URL = os.environ.get("CLIPPER_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -93,6 +95,8 @@ def model_available(model: str) -> bool:
 def unload_model(model: str, timeout: float = 8.0) -> bool:
     """Ask Ollama to release the model's VRAM immediately."""
 
+    if model.startswith("server:"):
+        return False
     payload = {"model": model, "prompt": "", "keep_alive": 0, "stream": False}
     request = urllib.request.Request(
         f"{OLLAMA_URL}/api/generate",
@@ -114,7 +118,7 @@ def configure_runtime(
     main: bool = True,
     ears: bool = True,
 ) -> str:
-    """Start the bundled llama.cpp servers this scan needs.
+    """Start the managed llama.cpp servers this scan needs.
 
     The vision model and the Omni ears model are independent. That lets a
     strong vision model (Ollama) work with the fast LFM3 ears model, or lets two
@@ -132,14 +136,18 @@ def configure_runtime(
             start_server,
             stop_server,
         )
-    except Exception:
+    except Exception as exc:
         _RUNTIME_SERVERS = {}
         _RUNTIME_MAIN = None
+        _EXTERNAL_MODEL = _EXTERNAL_URL = ""
+        if settings.ai_model.startswith("server:") or settings.ai_runtime != "ollama":
+            raise AIError("Could not load the configured AI runtime.") from exc
         return "ollama"
     external = main and settings.ai_model.startswith("server:")
     _EXTERNAL_MODEL = settings.ai_model if external else ""
     _EXTERNAL_URL = settings.ai_server_url.strip() if external else ""
     if external and not _EXTERNAL_URL:
+        _EXTERNAL_MODEL = ""
         raise AIError("The local server URL is missing. Reconnect it in AI Setup.")
     if external:
         from ..config import normalize_server_url
@@ -213,7 +221,7 @@ def configure_runtime(
         stop_server()
         _RUNTIME_SERVERS = {}
         raise AIError(
-            f"{settings.ai_model!r} is not downloaded for the bundled runtime."
+            f"{settings.ai_model!r} is not downloaded for the managed runtime."
         )
     if external:
         return "server"
@@ -249,11 +257,11 @@ def model_cache_identity(
 ) -> str:
     """Stable identity of the backend that actually answers ``model``.
 
-    Cache entries must not be shared between a bundled llama.cpp model and an
+    Cache entries must not be shared between a managed llama.cpp model and an
     ``ollama pull`` of the same name, nor between two ``server:`` routes that
     happen to expose the same model id. The external endpoint is folded in as a
     digest so the same route always hits its cache while the URL never appears
-    in a file name or message. A bundled model is identified by its spec, never
+    in a file name or message. A managed model is identified by its spec, never
     by the ephemeral port its server happened to bind.
     """
 
@@ -285,7 +293,9 @@ def model_cache_identity(
     # a bundled spec is answered by the Ollama daemon in that mode.
     if spec is not None and spec.engine == "llamacpp" and runtime != "ollama":
         return f"llamacpp:{spec.id}"
-    return f"ollama:{name.lower()}"
+    route = OLLAMA_URL.rstrip("/")
+    digest = hashlib.sha256(route.encode("utf-8")).hexdigest()[:16]
+    return f"ollama:{name.lower()}:{digest}"
 
 
 def stop_runtime() -> None:
@@ -317,6 +327,7 @@ def chat(
     *,
     images: Sequence[str | bytes] = (),
     audio: bytes | None = None,
+    runtime: str | None = None,
     timeout: float = 300.0,
     num_predict: int = 700,
     num_ctx: int = 4096,
@@ -324,13 +335,15 @@ def chat(
 ) -> dict[str, Any]:
     """Ask the active local model and parse its JSON answer.
 
-    The same call works for Ollama vision models and the bundled llama.cpp
+    The same call works for Ollama vision models and the managed llama.cpp
     omni model. Audio is sent through ``input_audio`` on llama.cpp and through
     the ``images`` list on Ollama, which is where its audio models expect WAV
     bytes.
     """
 
-    if _EXTERNAL_URL and model == _EXTERNAL_MODEL:
+    if model.startswith("server:") or runtime == "server":
+        if not _EXTERNAL_URL or model != _EXTERNAL_MODEL or runtime not in (None, "server"):
+            raise AIError("The selected server is no longer connected. Reconnect it in AI Setup.")
         from .llama_runtime import openai_chat_base
 
         try:
@@ -350,6 +363,10 @@ def chat(
         return _parse_json(text)
 
     server = _RUNTIME_SERVERS.get(_runtime_key(model))
+    if runtime == "llamacpp" and server is None:
+        raise AIError("The selected managed model is no longer running. Check AI Setup.")
+    if runtime == "ollama" and server is not None:
+        raise AIError("The AI runtime changed during the scan. Restart the scan.")
     if server is not None:
         from .llama_runtime import openai_chat
 
@@ -430,6 +447,24 @@ def _cache_dir() -> Path:
     return path
 
 
+def cached_verdict(key: Path) -> dict[str, Any] | None:
+    """A damaged or incomplete cache entry must not abort a new scan."""
+    try:
+        value = json.loads(key.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def model_flag(value: object) -> bool | None:
+    """Accept JSON booleans and their text equivalents, never truthiness."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return {"true": True, "false": False}.get(value.strip().lower())
+    return None
+
+
 def _cache_key(video: Path, peak: float, model: str, game: str) -> Path:
     try:
         mtime = video.stat().st_mtime
@@ -437,7 +472,8 @@ def _cache_key(video: Path, peak: float, model: str, game: str) -> Path:
         mtime = 0
     identity = model_cache_identity(model)
     raw = (
-        f"{video.resolve()}|{mtime}|{peak:.2f}|{identity}|{game}|{PROMPT_VERSION}"
+        f"{video.resolve()}|{mtime}|{peak:.2f}|{identity}|{game}|"
+        f"{PROMPT_VERSION}|{MEDIA_SAMPLE_VERSION}"
     )
     return _cache_dir() / (hashlib.sha256(raw.encode()).hexdigest()[:24] + ".json")
 

@@ -71,6 +71,32 @@ def test_laughter_with_acoustic_energy_is_trusted_even_without_words() -> None:
     assert chunk.score >= 0.5
 
 
+@pytest.mark.parametrize("flag", ["false", " False ", "no", "0", 1, ["true"], {"yes": True}])
+def test_model_text_cannot_turn_a_negative_into_a_reaction(flag: object) -> None:
+    verdict = {"laughter": flag, "shouting": flag, "tone": "neutral"}
+    chunk = _verdict_to_chunk(verdict, 0.0, 5.0, "", 1.0)
+    assert not (chunk.laughter or chunk.shouting or chunk.trusted)
+    assert _chunk_score(verdict, True) == chunk.score == 0.0
+
+
+def test_sound_alone_cannot_verify_a_quote() -> None:
+    verdict = {
+        "speech": "made up words", "proof": "made up words",
+        "tone": "playful", "laughter": " TRUE ", "shouting": "false",
+    }
+    chunk = _verdict_to_chunk(verdict, 0.0, 5.0, "other sounds", 0.65)
+    assert chunk.trusted and chunk.laughter and not chunk.shouting
+    assert chunk.speech == chunk.proof == ""
+    assert chunk.score == pytest.approx(_chunk_score({"tone": "playful", "laughter": True}, True))
+
+
+def test_unavailable_managed_audio_does_not_fall_back_to_ollama(monkeypatch) -> None:
+    monkeypatch.setattr(ears, "runtime_active", lambda _model: False)
+    monkeypatch.setattr(ears, "ollama_status", lambda: pytest.fail("Unexpected Ollama query"))
+    assert not ears.omni_available("lfm3-omni-2b")
+    assert not ears.omni_available("server:voice")
+
+
 def test_untrusted_chunks_are_discounted() -> None:
     trusted = _chunk_score(
         {"tone": "sarcastic", "laughter": True, "shouting": False, "speech": "you idiot"},
@@ -129,6 +155,24 @@ def test_listen_clip_aggregates_chunks_and_finds_the_payoff(
     assert 4.0 <= reading.peak <= 10.0
     assert "idiot" in reading.transcript.lower()
     assert "heard" not in reading.reason
+
+
+def test_audio_cache_follows_the_actual_runtime_and_media_processing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(ears, "_cache_dir", lambda: tmp_path)
+
+    def key() -> Path:
+        return ears._chunk_cache_key(tmp_path / "game.mp4", 1.0, 5.0, "lfm3-omni-2b")
+
+    monkeypatch.setattr(ears, "runtime_active", lambda model: True)
+    managed = key()
+    assert managed == key()
+    monkeypatch.setattr(ears, "runtime_active", lambda model: False)
+    ollama = key()
+    assert managed != ollama
+    monkeypatch.setattr(ears, "MEDIA_SAMPLE_VERSION", "different")
+    assert key() != ollama
 
 
 def test_audio_reading_is_none_without_the_omni_model(

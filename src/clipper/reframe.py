@@ -11,9 +11,12 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
+
+from .config import Cancelled
 
 MODES = ("auto", "action", "facecam", "center")
 MOTION_WIDTH = 320
@@ -125,14 +128,18 @@ def crop_box(
     source_height: int,
     target_width: int,
     target_height: int,
+    *,
+    pixel_aspect: float = 1.0,
 ) -> tuple[int, int]:
-    """The largest target-aspect box that fits inside the source."""
+    """Largest crop in decoded pixels for a square-pixel output."""
 
     if source_width < 2 or source_height < 2:
         raise ReframeError("The source frame size is not usable.")
     if target_width < 1 or target_height < 1:
         raise ReframeError("The target frame size is not usable.")
-    target_aspect = float(target_width) / float(target_height)
+    if not math.isfinite(pixel_aspect) or pixel_aspect <= 0:
+        raise ReframeError("The source pixel aspect ratio is not usable.")
+    target_aspect = target_width / target_height / pixel_aspect
     source_aspect = float(source_width) / float(source_height)
     if source_aspect > target_aspect:
         crop_height = _even(source_height)
@@ -140,9 +147,22 @@ def crop_box(
     else:
         crop_width = _even(source_width)
         crop_height = _even(crop_width / target_aspect)
-    crop_width = min(crop_width, _even(source_width))
-    crop_height = min(crop_height, _even(source_height))
+    crop_width = min(crop_width, source_width // 2 * 2)
+    crop_height = min(crop_height, source_height // 2 * 2)
     return crop_width, crop_height
+
+
+def _pixel_aspect(capture: cv2.VideoCapture) -> float:
+    num = capture.get(cv2.CAP_PROP_SAR_NUM)
+    den = capture.get(cv2.CAP_PROP_SAR_DEN)
+    if not (math.isfinite(num) and math.isfinite(den) and num > 0 and den > 0):
+        return 1.0
+    # The FFmpeg backend returns the coded SAR even when it rotates the
+    # decoded frame and swaps the reported width and height.
+    rotation = capture.get(cv2.CAP_PROP_ORIENTATION_META)
+    if capture.get(cv2.CAP_PROP_ORIENTATION_AUTO) and rotation % 180 == 90:
+        return den / num
+    return num / den
 
 
 def _smooth(values: list[float], window: int = 7) -> list[float]:
@@ -274,6 +294,8 @@ def plan_reframe(
     mode: str = "auto",
     sample_fps: float = 4.0,
     max_samples: int = 360,
+    video_start: float = 0.0,
+    cancel: Callable[[], bool] | None = None,
 ) -> ReframePlan:
     """Sample a clip and produce a smoothed crop path.
 
@@ -302,7 +324,8 @@ def plan_reframe(
         if source_width < 2 or source_height < 2:
             raise ReframeError("OpenCV could not read the source frame size.")
         crop_width, crop_height = crop_box(
-            source_width, source_height, target_width, target_height
+            source_width, source_height, target_width, target_height,
+            pixel_aspect=_pixel_aspect(capture),
         )
         if (
             chosen_mode == "center"
@@ -326,11 +349,16 @@ def plan_reframe(
             )
             return center
 
-        duration = max(0.05, end - start)
+        # OpenCV counts frames from the first picture. The requested range
+        # uses recording time, and sendcmd uses time from the start of the cut.
+        first = max(start, video_start)
+        if not 0 <= video_start < end:
+            raise ReframeError("No picture during this range.")
+        duration = max(0.05, end - first)
         step = max(0.25, 1.0 / max(0.25, float(sample_fps)))
         count = max(2, min(int(max_samples), int(math.ceil(duration / step)) + 1))
         step = max(step, duration / max(1, count - 1))
-        start_frame = max(0, int(round(start * fps)))
+        start_frame = max(0, int(round((first - video_start) * fps)))
         capture.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
 
         times: list[float] = []
@@ -341,14 +369,18 @@ def plan_reframe(
         activity: list[float] = []
         previous = None
         frame_index = start_frame
-        next_time = start
+        next_time = first
         attempts = 0
         max_attempts = max(count * 4, int(duration * fps) + 10)
         while len(times) < count and attempts < max_attempts:
             attempts += 1
+            if cancel is not None and cancel():
+                raise Cancelled("Export cancelled")
+            now = video_start + frame_index / fps
+            if now >= end:
+                break
             if not capture.grab():
                 break
-            now = frame_index / fps
             frame_index += 1
             if now + 1e-6 < next_time:
                 continue
@@ -427,28 +459,5 @@ def center_plan(
     target_width: int,
     target_height: int,
 ) -> ReframePlan:
-    capture = cv2.VideoCapture(str(video))
-    if not capture.isOpened():
-        raise ReframeError("OpenCV could not open the source video.")
-    try:
-        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-    finally:
-        capture.release()
-    crop_width, crop_height = crop_box(width, height, target_width, target_height)
-    return ReframePlan(
-        source_width=width,
-        source_height=height,
-        crop_width=crop_width,
-        crop_height=crop_height,
-        samples=(
-            ReframeSample(
-                0.0,
-                max(0, (width - crop_width) // 2),
-                max(0, (height - crop_height) // 2),
-            ),
-        ),
-        mode="center",
-        confidence=1.0,
-        reason="center crop",
-    )
+    # Center mode reads only the stream geometry, regardless of the range.
+    return plan_reframe(video, 0.0, 1.0, target_width, target_height, mode="center")

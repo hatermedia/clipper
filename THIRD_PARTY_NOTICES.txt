@@ -105,18 +105,19 @@ Installer / build tooling
 Model provider terms
 --------------------
 - LFM3-Omni-2B is downloaded from the Ollama registry under the LFM Open
-  License v1.0. MiniCPM-o 4.5 is downloaded from Hugging Face under
-  Apache-2.0. Gemma 4 12B is downloaded from the Ollama registry under the
-  Gemma Terms of Use. Qwen2.5-VL 7B is an optional external download under
-  Apache-2.0 and is not part of the bundled picker.
+  License v1.0. Review the commercial use conditions before using this model:
+  https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/481be81f08f3a8f6bec402b3f413a8f07fa9f660/LICENSE
+- MiniCPM-o 4.5 (Hugging Face) and Gemma 4 12B (Ollama registry) use
+  Apache-2.0. See https://ai.google.dev/gemma/docs/gemma_4_license.
+  Qwen2.5-VL 7B is an optional external download under Apache-2.0 and is
+  not part of the bundled picker.
 - These model weights are not redistributed by Clipper. Users must comply with
   the respective model licenses and the registry or hosting terms. The bundled
   Python code does not include model weights.
 
 Privacy
 -------
-All audio, video, OCR, acoustic analysis, and local llama.cpp or explicitly
-configured local-server inference run on the user's machine. Clipper does not
-upload footage. GitHub is contacted only for the user-initiated or scheduled
-update check, and the configured model hosts only when the user downloads a
-runtime or model.
+Managed analysis runs on the user's machine. A separately configured server
+receives analysis inputs and may process or forward them elsewhere. Review its
+address and privacy settings before connecting. Update checks contact GitHub;
+runtime and model downloads contact the respective distribution hosts.

@@ -29,6 +29,21 @@ def test_model_aliases_resolve_to_the_registry_id() -> None:
     assert model_spec("minicpm-o-4_5").id == "minicpm-o-4.5"
 
 
+def test_registry_model_terms_match_the_pinned_weights() -> None:
+    gemma = llama_runtime.GEMMA_4_12B
+    assert gemma.license == "Apache-2.0"
+    assert gemma.license_url == "https://ai.google.dev/gemma/docs/gemma_4_license"
+    assert LFM3_OMNI_2B.license == "LFM Open License v1.0"
+    assert LFM3_OMNI_2B.license_url.endswith("/LICENSE")
+    root = Path(__file__).resolve().parents[1]
+    for spec in (gemma, LFM3_OMNI_2B):
+        assert spec.license_url in (root / "THIRD_PARTY_NOTICES.txt").read_text("utf-8")
+        native = (root / "native" / "src" / "assets.rs").read_text("utf-8")
+        assert spec.license_url in native
+        for file in spec.files:
+            assert file.sha256 in native
+
+
 def test_model_ready_requires_every_file_and_a_marker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -552,11 +567,11 @@ def test_download_keeps_partial_when_cancelled_for_a_later_resume(
 ) -> None:
     payload = b"0123456789"
     target = tmp_path / "cancelled.zip"
-    checks = {"count": 0}
+    received = 0
 
-    def cancelled() -> bool:
-        checks["count"] += 1
-        return checks["count"] > 1
+    def progress(done: int, total: int) -> None:
+        nonlocal received
+        received = done
 
     def handler(request):
         return _StubResponse(payload, headers={"Content-Length": str(len(payload))})
@@ -567,11 +582,44 @@ def test_download_keeps_partial_when_cancelled_for_a_later_resume(
             "https://example.test/cancelled.zip",
             target,
             expected_size=len(payload),
-            cancelled=cancelled,
+            progress=progress,
+            cancelled=lambda: received > 0,
         )
     partial = target.with_suffix(target.suffix + ".part")
     assert partial.is_file() and partial.stat().st_size > 0
     assert not target.exists()
+
+
+def test_cancelled_setup_never_starts_or_retries_a_request(tmp_path, monkeypatch) -> None:
+    cancelled = True
+    calls = []
+
+    def handler(request):
+        nonlocal cancelled
+        calls.append(request.full_url)
+        cancelled = True
+        raise OSError("Transfer interrupted")
+
+    _stub_download(monkeypatch, handler)
+    target = tmp_path / "download.zip"
+    url = "https://example.test/archive"
+    with pytest.raises(RuntimeError, match="cancelled"):
+        llama_runtime._download(url, target, cancelled=lambda: cancelled)
+    assert not calls
+    cancelled = False
+    with pytest.raises(RuntimeError, match="cancelled"):
+        llama_runtime._download(url, target, cancelled=lambda: cancelled)
+    assert calls == [url]
+    assert not target.exists()
+
+
+def test_download_limits_bytes_to_the_pinned_size(tmp_path, monkeypatch) -> None:
+    target = tmp_path / "download.zip"
+    _stub_download(monkeypatch, lambda request: _StubResponse(b"oversized"))
+    with pytest.raises(RuntimeError, match="exceeds the expected"):
+        llama_runtime._download("https://example.test/archive", target, expected_size=3)
+    assert not target.exists()
+    assert all(path.stat().st_size <= 3 for path in tmp_path.iterdir())
 
 
 def test_download_retries_a_complete_part_with_a_bad_hash_then_succeeds(

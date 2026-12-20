@@ -154,6 +154,40 @@ def test_cache_identity_distinguishes_runtimes_for_same_name(monkeypatch) -> Non
     assert ollama_qwen != bundled
 
 
+def test_ollama_cache_identity_is_private_and_distinct_per_endpoint(monkeypatch) -> None:
+    monkeypatch.setattr(ai, "OLLAMA_URL", "http://first.invalid:11434")
+    first = ai.model_cache_identity("qwen2.5vl:7b")
+    monkeypatch.setattr(ai, "OLLAMA_URL", "http://first.invalid:11434/")
+    assert ai.model_cache_identity("qwen2.5vl:7b") == first
+    monkeypatch.setattr(ai, "OLLAMA_URL", "http://second.invalid:11434")
+    assert ai.model_cache_identity("qwen2.5vl:7b") != first
+    assert "first" not in first and "invalid" not in first
+
+
+@pytest.mark.parametrize(
+    "model,runtime",
+    [("server:vision", None), ("server:vision", "server"), ("lfm3-omni-2b", "llamacpp")],
+)
+def test_failed_reload_cannot_send_samples_to_ollama(monkeypatch, model, runtime) -> None:
+    monkeypatch.setattr(ai, "_RUNTIME_SERVERS", {})
+    monkeypatch.setattr(ai, "_EXTERNAL_MODEL", "")
+    monkeypatch.setattr(ai, "_EXTERNAL_URL", "")
+    monkeypatch.setattr(
+        ai.urllib.request, "urlopen", lambda *_a, **_kw: pytest.fail("Unexpected HTTP request")
+    )
+    with pytest.raises(ai.AIError, match="no longer"):
+        ai.chat(model, "test", images=[b"frame"], audio=b"sample", runtime=runtime)
+    if model.startswith("server:"):
+        assert not ai.unload_model(model)
+
+
+@pytest.mark.parametrize("contents", [b"null", b"[]", b'"text"', b"{", b"\xff\xfe"])
+def test_invalid_cached_reviewer_output_is_a_cache_miss(tmp_path, contents) -> None:
+    key = tmp_path / "verdict.json"
+    key.write_bytes(contents)
+    assert ai.cached_verdict(key) is None
+
+
 def test_cache_key_changes_with_the_backend_identity(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -168,4 +202,6 @@ def test_cache_key_changes_with_the_backend_identity(
     monkeypatch.setattr(ai, "_EXTERNAL_URL", "http://127.0.0.1:4321")
     other = ai._cache_key(video, 5.0, "server:local-vision", "Valorant")
     assert first != other
+    monkeypatch.setattr(ai, "MEDIA_SAMPLE_VERSION", "new-sampling")
+    assert other != ai._cache_key(video, 5.0, "server:local-vision", "Valorant")
     assert "1234" not in first.name and "4321" not in other.name

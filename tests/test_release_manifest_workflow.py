@@ -109,11 +109,6 @@ def test_parity_script_does_not_change_the_installer() -> None:
 def test_parity_build_does_not_require_reproducible_rebuilds() -> None:
     """The design ties the manifest to one build, not to a rebuild."""
 
-    evidence = Path(
-        r"C:\Users\ADMIN\AppData\Local\Temp\opencode\update-size-analysis\ACTIVATION-DESIGN.md"
-    )
-    if not evidence.exists():
-        return  # evidence lives outside the repo; absence is not a failure here
     source = _read("check_payload_parity.py")
     assert "reproducib" in source.lower() or "same build" in source.lower()
 

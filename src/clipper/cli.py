@@ -121,7 +121,7 @@ def _build_batch_parser() -> argparse.ArgumentParser:
         default="qwen2.5vl:7b",
         help=(
             "Local vision model (default: qwen2.5vl:7b via Ollama; "
-            "bundled llama.cpp model ids also work)"
+            "downloaded llama.cpp model IDs also work)"
         ),
     )
     parser.add_argument(
@@ -525,15 +525,6 @@ def _run_batch(args: argparse.Namespace) -> int:
             print(f"\nExported {len(export_result.outputs)} clip(s) to {output_dir}")
             for output in export_result.outputs:
                 print(f"  {output}")
-            if (
-                export_result.reencoded
-                and not args.reencode
-                and args.export_preset in (None, "lossless")
-            ):
-                print(
-                    f"  ({len(export_result.reencoded)} clip(s) were re-encoded because "
-                    "stream copy was not container-compatible.)"
-                )
             for warning in export_result.warnings:
                 print(f"  ! {warning}")
             for error in export_result.errors:

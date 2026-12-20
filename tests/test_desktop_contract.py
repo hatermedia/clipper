@@ -71,7 +71,7 @@ def test_highlights_are_flat_and_use_inline_player() -> None:
     assert "self.preview_player.load" in source
 
 
-def test_ai_setup_uses_bundled_runtime_not_an_ollama_installer() -> None:
+def test_ai_setup_uses_managed_runtime_not_an_ollama_installer() -> None:
     source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
     assert "OllamaInstallWorker" not in source
     assert "Install Ollama" not in source
@@ -120,6 +120,26 @@ def test_frame_accurate_reencode_and_discord_copy_are_removed() -> None:
     assert "turn off" not in source.lower()
 
 
+def test_export_summary_names_the_single_audio_track_for_every_format(qapp) -> None:
+    from types import SimpleNamespace
+
+    from PySide6.QtWidgets import QComboBox, QLabel
+
+    from clipper.presets import preset_choices
+
+    widgets = SimpleNamespace(
+        export_preset=QComboBox(), export_note=QLabel(), reframe_mode=QComboBox(), _job_running=False,
+    )
+    for preset in preset_choices():
+        widgets.export_preset.addItem(preset.label, preset.id)
+        widgets.export_preset.setCurrentIndex(widgets.export_preset.count() - 1)
+        MainWindow._export_preset_changed(widgets)
+        assert "First audio track only" in widgets.export_note.text()
+        assert "first audio track" in widgets.export_note.toolTip()
+        if preset.lossless:
+            assert "earlier footage" in widgets.export_note.toolTip()
+
+
 def test_update_flow_persists_and_resumes_pending_installer() -> None:
     source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
     assert "_resume_pending_update" in source
@@ -144,7 +164,7 @@ def test_close_event_stops_previews_workers_and_ffmpeg() -> None:
 def test_gui_exposes_grouped_models_and_intentional_empty_states() -> None:
     source = Path(inspect.getsourcefile(MainWindow)).read_text(encoding="utf-8")
     assert "_add_combo_header" in source
-    assert '"Bundled"' in source
+    assert '"Managed by Clipper"' in source
     assert '"Ollama"' in source
     assert '"Other Ollama models"' not in source
     assert "_custom_ollama_models" not in source
@@ -311,11 +331,196 @@ def test_instance_lock_waits_out_an_update_relaunch() -> None:
     assert "setStaleLockTime(30_000)" in body
 
 
-def test_ai_model_picker_only_lists_bundled_and_local_server_models() -> None:
+def test_ai_model_picker_only_lists_managed_and_local_server_models() -> None:
     source = inspect.getsource(MainWindow._populate_ai_model_combo)
     assert '"Ollama"' not in source
     assert "Connect local server" in source
     assert "SERVER_PREFIX" in source
+
+
+def test_audio_review_respects_off_across_refresh_and_restart(qapp, monkeypatch) -> None:
+    import clipper.desktop as desktop
+
+    monkeypatch.setattr(desktop, "ollama_status", lambda **kwargs: {"ok": False})
+    monkeypatch.setattr(desktop, "model_ready", lambda spec: True)
+    monkeypatch.setattr(desktop, "runtime_ready", lambda: True)
+    window = desktop.MainWindow(diagnostic=True)
+    try:
+        combo = window.ai_ears_combo
+        model = desktop.LFM3_OMNI_2B.id
+        assert window._current_ears_model() == model
+        window._save_settings()
+        combo.setCurrentIndex(combo.findData(""))
+        assert not window._current_ears_model()
+        # A refresh after another download must keep a change that hasn't
+        # yet been written to settings, even when the stored model is ready.
+        window._refresh_ai_models()
+        assert not window._current_ears_model()
+        assert not window._build_settings().ai_ears
+        assert "off" in window.ai_state.toolTip()
+        window._save_settings()
+        assert window.qsettings.contains("ai_ears_model")
+        combo.clear()
+        window._populate_ears_combo()
+        assert combo.currentText() == "Off"
+        # Completing an explicit Audio ears installation can select it.
+        window._populate_ears_combo(model)
+        assert window._current_ears_model() == model
+        window._populate_ears_combo("")
+        assert combo.currentText() == "Off"
+        # An unavailable saved model cannot silently switch providers.
+        window.qsettings.setValue("ai_ears_model", "lfm3-omni")
+        combo.clear()
+        window._populate_ears_combo()
+        assert combo.currentText() == "Off"
+    finally:
+        window.close()
+        desktop._cleanup_diagnostic_dir(window)
+
+
+def test_cancelling_first_server_connection_preserves_selection(qapp, monkeypatch) -> None:
+    import clipper.desktop as desktop
+
+    monkeypatch.setattr(desktop, "ollama_status", lambda **kwargs: {"ok": False})
+    monkeypatch.setattr(desktop, "model_ready", lambda spec: True)
+    monkeypatch.setattr(desktop, "runtime_ready", lambda: True)
+    monkeypatch.setattr(desktop.QInputDialog, "getText", lambda *a, **kw: ("", False))
+    window = desktop.MainWindow(diagnostic=True)
+    try:
+        picker = window.ai_model
+        initial = window._current_ai_model()
+        assert initial
+        picker.setCurrentIndex(picker.findData(desktop.CONNECT_SERVER))
+        assert window._current_ai_model() == initial
+        assert window._vision_ready()
+        window._select_ai_model("gemma4-12b")
+        picker.setCurrentIndex(picker.findData(desktop.CONNECT_SERVER))
+        assert window._current_ai_model() == "gemma4-12b"
+        assert "Gemma" in picker.toolTip()
+        window._save_settings()
+        assert window.qsettings.value("ai_model") == "gemma4-12b"
+    finally:
+        window.close()
+        desktop._cleanup_diagnostic_dir(window)
+
+
+def test_managed_setup_shows_progress_and_honors_cancel(qapp, monkeypatch) -> None:
+    import clipper.desktop as desktop
+
+    installed = {"minicpm-o-4.5"}
+    prompts = []
+    warnings = []
+
+    def agree(parent, title, message, **kwargs):
+        prompts.append((title, message, kwargs["detail"]))
+        return True
+
+    class Transfer(desktop.LlamaInstallWorker):
+        """Run the real UI slots with controlled, network-free transfers."""
+
+        def start(self):
+            self.progress.emit(502_000_000, 1_099_630_080)
+
+        def isRunning(self):
+            return True
+
+    monkeypatch.setattr(desktop, "ollama_status", lambda **kwargs: {"ok": False})
+    monkeypatch.setattr(desktop, "model_ready", lambda spec: spec.id in installed)
+    monkeypatch.setattr(desktop, "runtime_ready", lambda: True)
+    monkeypatch.setattr(desktop, "LlamaInstallWorker", Transfer)
+    monkeypatch.setattr(desktop, "ask_confirm", agree)
+    monkeypatch.setattr(desktop, "show_message", lambda *a, **kw: warnings.append(a[2]))
+    window = desktop.MainWindow(diagnostic=True)
+    try:
+        assert window._current_ai_model() == "minicpm-o-4.5"
+        assert window.ai_setup.isHidden()
+        assert window.analyze_btn.isEnabled()
+        window.install_ears_btn.click()
+        worker = window.llama_install_worker
+        assert worker and worker.for_ears
+        assert window._busy()
+        assert "2.05 GB" in prompts[0][1] and "commercial" in prompts[0][1]
+        assert desktop.LFM3_OMNI_2B.license_url in prompts[0][2]
+        assert window.ai_setup.isVisibleTo(window)
+        assert window.ai_setup_progress.isVisibleTo(window)
+        assert window.cancel_ai_btn.isVisibleTo(window)
+        assert window.ai_state.text() == "setting up"
+        assert "45%" in window.ai_setup_status.text()
+        assert not window.analyze_btn.isEnabled()
+        assert not window.ai_model.isEnabled()
+        assert not window.ai_ears_combo.isEnabled()
+        assert not window.install_ears_btn.isEnabled()
+        window._install_ears()
+        assert window.llama_install_worker is worker
+        window.cancel_ai_btn.click()
+        assert worker.cancelled
+        assert not window.cancel_ai_btn.isEnabled()
+        worker.progress.emit(55, 100)
+        worker.status.emit("Late update")
+        assert "Cancelling" in window.ai_setup_status.text()
+        worker.done.emit(False, "Model download cancelled.")
+        assert not warnings and not window._busy()
+        assert not window._current_ears_model()
+        assert window.analyze_btn.isEnabled()
+        assert window.ai_setup.isHidden()
+        assert "cancelled" in window.status.text()
+        window.install_ears_btn.click()
+        assert len(prompts) == 1
+        installed.add(desktop.LFM3_OMNI_2B.id)
+        window.llama_install_worker.done.emit(True, "Ready.")
+        assert window._build_settings().ai_ears
+        assert window._current_ears_model() == desktop.LFM3_OMNI_2B.id
+        assert window._current_ai_model() == "minicpm-o-4.5"
+        assert not window._busy()
+        # Another installed tier cannot hide the selected tier's setup.
+        window.ai_model.setCurrentIndex(window.ai_model.findData("gemma4-12b"))
+        assert window.ai_setup.isVisibleTo(window)
+        assert not window.analyze_btn.isEnabled()
+        window.download_model_btn.click()
+        assert window.llama_install_worker.spec.id == "gemma4-12b"
+        assert window.ai_setup_progress.isVisibleTo(window)
+        window.llama_install_worker.done.emit(False, "Check the connection.")
+        assert warnings == ["Check the connection."]
+        assert window.ai_setup_status.text() == warnings[0]
+        assert window.download_model_btn.isEnabled()
+        assert window.cancel_ai_btn.isHidden()
+        assert window.ai_setup_progress.isHidden()
+    finally:
+        window.llama_install_worker = None
+        window.close()
+        desktop._cleanup_diagnostic_dir(window)
+
+
+def test_vision_setup_completes_on_the_ui_thread_with_audio_off(qapp, monkeypatch) -> None:
+    import clipper.desktop as desktop
+
+    installed = set()
+    prompts = []
+    monkeypatch.setattr(desktop, "ollama_status", lambda **kwargs: {"ok": False})
+    monkeypatch.setattr(desktop, "runtime_ready", lambda: "runtime" in installed)
+    monkeypatch.setattr(desktop, "model_ready", lambda spec: spec.id in installed)
+    monkeypatch.setattr(desktop, "install_runtime", lambda **kw: installed.add("runtime"))
+    monkeypatch.setattr(desktop, "install_model", lambda spec, **kw: installed.add(spec.id))
+    monkeypatch.setattr(
+        desktop, "ask_confirm", lambda *a, **kw: prompts.append(a[2]) or True
+    )
+    window = desktop.MainWindow(diagnostic=True)
+    try:
+        window.ai_model.setCurrentIndex(window.ai_model.findData(desktop.LFM3_OMNI_2B.id))
+        assert window.ai_ears_combo.currentText() == "Off"
+        window.download_model_btn.click()
+        assert "749 MB" in prompts[0]
+        worker = window.llama_install_worker
+        assert worker and worker.wait(5000)
+        qapp.processEvents()
+        assert window.llama_install_worker is None
+        assert installed == {"runtime", desktop.LFM3_OMNI_2B.id}
+        assert window.analyze_btn.isEnabled()
+        assert not window._build_settings().ai_ears
+        assert window.ai_setup.isHidden()
+    finally:
+        window.close()
+        desktop._cleanup_diagnostic_dir(window)
 
 
 def test_startup_resume_verifies_but_never_auto_installs() -> None:

@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 
 from ..config import DetectionSettings
-from ..ffmpeg import FFmpegBinaries, FFmpegError, make_thumbnail
+from ..ffmpeg import MEDIA_SAMPLE_VERSION, FFmpegBinaries, FFmpegError, make_thumbnail
 from ..gpu import (
     GpuMemory,
     VramCheck,
@@ -38,10 +38,12 @@ from ..models import ClipWindow
 from .ai import (
     AIError,
     AI_HUD_CROP,
+    cached_verdict,
     chat,
     configure_runtime,
     model_available,
     model_cache_identity,
+    model_flag,
     runtime_name,
     stop_runtime,
     unload_model,
@@ -302,7 +304,7 @@ def _cache_key(
     identity = model_cache_identity(model, runtime=runtime)
     raw = (
         f"{video.resolve()}|{mtime}|{tag}|{identity}|"
-        f"{PROMPT_VERSION}|{SIGNAL_VERSION}"
+        f"{PROMPT_VERSION}|{SIGNAL_VERSION}|{MEDIA_SAMPLE_VERSION}"
     )
     return _cache_dir() / (hashlib.sha256(raw.encode()).hexdigest()[:24] + ".json")
 
@@ -312,6 +314,7 @@ def _ollama_chat(
     prompt: str,
     *,
     images: list[str] | None = None,
+    runtime: str | None = None,
     timeout: float = 300.0,
     num_predict: int = 700,
     num_ctx: int = 4096,
@@ -320,6 +323,7 @@ def _ollama_chat(
         model,
         prompt,
         images=images or (),
+        runtime=runtime,
         timeout=timeout,
         num_predict=num_predict,
         num_ctx=num_ctx,
@@ -415,6 +419,21 @@ def _window_transcript(lines: list[TranscriptLine], start: float, end: float) ->
     return " / ".join(picked)[:600]
 
 
+def _fit_tile(image: np.ndarray, height: int) -> np.ndarray:
+    """Fit a square-pixel frame into a fixed grid cell without stretching."""
+    h, w = image.shape[:2]
+    scale = min(FRAME_WIDTH / w, height / h)
+    width = max(1, round(w * scale))
+    rows = max(1, round(h * scale))
+    picture = cv2.resize(image, (width, rows), interpolation=cv2.INTER_AREA)
+    if (width, rows) == (FRAME_WIDTH, height):
+        return picture
+    tile = np.zeros((height, FRAME_WIDTH, 3), dtype=np.uint8)
+    left, top = (FRAME_WIDTH - width) // 2, (height - rows) // 2
+    tile[top : top + rows, left : left + width] = picture
+    return tile
+
+
 def _contact_sheet(
     video: Path,
     start: float,
@@ -428,6 +447,7 @@ def _contact_sheet(
     offsets = np.linspace(0.04, 0.96, FRAMES_PER_SHEET)
     full_tiles: list[np.ndarray] = []
     hud_tiles: list[np.ndarray] = []
+    decoded = 0
     with tempfile.TemporaryDirectory(prefix="clipper_story_") as raw:
         temp = Path(raw)
         for index, offset in enumerate(offsets):
@@ -453,11 +473,19 @@ def _contact_sheet(
             if image is None:
                 image = np.zeros((360, FRAME_WIDTH, 3), dtype=np.uint8)
             else:
-                image = cv2.resize(
-                    image,
-                    (FRAME_WIDTH, 360),
-                    interpolation=cv2.INTER_AREA,
-                )
+                decoded += 1
+            # Crop the HUD in picture coordinates, before adding the sheet
+            # timestamp or black bars for portrait and ultrawide recordings.
+            height, width = image.shape[:2]
+            x, y, w, h = AI_HUD_CROP
+            hud = image[
+                int(y * height) : int((y + h) * height),
+                int(x * width) : int((x + w) * width),
+            ]
+            hud_tiles.append(
+                _fit_tile(hud, 96) if hud.size else np.zeros((96, FRAME_WIDTH, 3), dtype=np.uint8)
+            )
+            image = _fit_tile(image, 360)
             cv2.putText(
                 image,
                 f"{timestamp:.1f}s",
@@ -469,21 +497,8 @@ def _contact_sheet(
                 cv2.LINE_AA,
             )
             full_tiles.append(image)
-            height, width = image.shape[:2]
-            x, y, w, h = AI_HUD_CROP
-            hud = image[
-                int(y * height) : int((y + h) * height),
-                int(x * width) : int((x + w) * width),
-            ]
-            if hud.size == 0:
-                hud = np.zeros((96, FRAME_WIDTH, 3), dtype=np.uint8)
-            else:
-                hud = cv2.resize(
-                    hud,
-                    (FRAME_WIDTH, 96),
-                    interpolation=cv2.INTER_AREA,
-                )
-            hud_tiles.append(hud)
+    if not decoded:
+        raise FFmpegError(f"No readable video frames from {start:.2f} to {end:.2f} seconds.")
 
     def grid(tiles: list[np.ndarray]) -> np.ndarray:
         rows = [
@@ -492,9 +507,10 @@ def _contact_sheet(
         ]
         return np.vstack(rows)
 
-    cv2.imwrite(str(output), grid(full_tiles), [cv2.IMWRITE_JPEG_QUALITY, 92])
     hud_output = output.with_name(output.stem + "_hud" + output.suffix)
-    cv2.imwrite(str(hud_output), grid(hud_tiles), [cv2.IMWRITE_JPEG_QUALITY, 92])
+    for path, tiles in ((output, full_tiles), (hud_output, hud_tiles)):
+        if not cv2.imwrite(str(path), grid(tiles), [cv2.IMWRITE_JPEG_QUALITY, 92]):
+            raise FFmpegError("Could not write the AI review frames.")
     return output, hud_output
 
 
@@ -568,6 +584,30 @@ Return JSON only:
 {{"interesting": true|false, "score": 0.0, "kind": "funny|banter|rage|hype|clutch|multikill|goal|round|reaction|gameplay|filler", "summary": "one short sentence", "evidence": "timestamp + exact HUD text, visible event, human quote, or signal tags"}}"""
 
 
+def _model_number(value: object, default: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (float, int, str)):
+        return default
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _window_result(verdict: dict[str, Any]) -> dict[str, Any]:
+    interesting = model_flag(verdict.get("interesting"))
+    if interesting is None:
+        raise AIError("The vision model did not say whether to keep this window.")
+    score = _model_number(verdict.get("score"), 0.0)
+    return {
+        "interesting": interesting,
+        "score": max(0.0, min(1.0, score)),
+        "kind": str(verdict.get("kind") or "filler")[:24],
+        "summary": str(verdict.get("summary") or "")[:240],
+        "evidence": str(verdict.get("evidence") or "")[:240],
+    }
+
+
 def _review_window(
     video: Path,
     window: StoryWindow,
@@ -576,17 +616,18 @@ def _review_window(
     game: str,
     runtime: str | None = None,
 ) -> dict[str, Any]:
+    # Transcription and signal availability can change between scans. Include
+    # the actual prompt in the digest without storing it in the cache file.
+    prompt = _window_prompt(window, game)
     key = _cache_key(
         video,
-        f"window:{window.start:.2f}-{window.end:.2f}:{game.lower()}",
+        f"window:{window.start:.3f}-{window.end:.3f}:{prompt}",
         model,
         runtime,
     )
-    if key.is_file():
-        try:
-            return json.loads(key.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
+    cached = cached_verdict(key)
+    if cached and model_flag(cached.get("interesting")) is not None and "score" in cached:
+        return _window_result(cached)
     with tempfile.TemporaryDirectory(prefix="clipper_story_") as raw:
         sheet = Path(raw) / "sheet.jpg"
         full_sheet, hud_sheet = _contact_sheet(
@@ -600,25 +641,13 @@ def _review_window(
         ]
         verdict = _ollama_chat(
             model,
-            _window_prompt(window, game),
+            prompt,
             images=images,
+            runtime=runtime,
             num_predict=420 if "7b" in model.lower() else 300,
             num_ctx=8192,
         )
-    interesting = verdict.get("interesting")
-    if isinstance(interesting, str):
-        interesting = interesting.lower() == "true"
-    try:
-        score = float(verdict.get("score", 0.0))
-    except (TypeError, ValueError):
-        score = 0.0
-    result = {
-        "interesting": bool(interesting),
-        "score": max(0.0, min(1.0, score)),
-        "kind": str(verdict.get("kind") or "filler")[:24],
-        "summary": str(verdict.get("summary") or "")[:240],
-        "evidence": str(verdict.get("evidence") or "")[:240],
-    }
+    result = _window_result(verdict)
     try:
         key.write_text(json.dumps(result, indent=2), encoding="utf-8")
     except OSError:
@@ -826,8 +855,8 @@ def _segments_from_windows(
     threshold = max(0.45, min(0.95, settings.ai_min_confidence))
     clusters: list[list[StoryWindow]] = []
     for window in windows:
-        keep = bool(window.visual.get("interesting")) and float(
-            window.visual.get("score", 0.0)
+        keep = model_flag(window.visual.get("interesting")) and _model_number(
+            window.visual.get("score"), 0.0
         ) >= threshold
         if not keep:
             continue
@@ -1180,21 +1209,16 @@ def _refine_clip(
     min_clip: float,
     runtime: str | None = None,
 ) -> ClipWindow | None:
+    transcript = _window_transcript(lines, clip.start, clip.end)
+    prompt = _refine_prompt(clip, game, transcript)
     key = _cache_key(
         video,
-        f"refine:{clip.start:.2f}-{clip.end:.2f}:{game.lower()}",
+        f"refine:{clip.start:.3f}-{clip.end:.3f}:{prompt}",
         model,
         runtime,
     )
-    transcript = _window_transcript(lines, clip.start, clip.end)
-    if key.is_file():
-        try:
-            verdict = json.loads(key.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            verdict = None
-    else:
-        verdict = None
-    if verdict is None:
+    verdict = cached_verdict(key)
+    if verdict is None or model_flag(verdict.get("keep")) is None:
         with tempfile.TemporaryDirectory(prefix="clipper_story_") as raw:
             sheet = Path(raw) / "refine.jpg"
             full_sheet, hud_sheet = _contact_sheet(
@@ -1204,7 +1228,8 @@ def _refine_clip(
 
             verdict = _ollama_chat(
                 model,
-                _refine_prompt(clip, game, transcript),
+                prompt,
+                runtime=runtime,
                 images=[
                     base64.b64encode(full_sheet.read_bytes()).decode("ascii"),
                     base64.b64encode(hud_sheet.read_bytes()).decode("ascii"),
@@ -1212,13 +1237,13 @@ def _refine_clip(
                 num_predict=320,
                 num_ctx=8192,
             )
+        if model_flag(verdict.get("keep")) is None:
+            raise AIError("The final review did not return a keep decision.")
         try:
             key.write_text(json.dumps(verdict, indent=2), encoding="utf-8")
         except OSError:
             pass
-    keep = verdict.get("keep")
-    if isinstance(keep, str):
-        keep = keep.lower() == "true"
+    keep = model_flag(verdict.get("keep"))
     summary = _clean_model_text(verdict.get("summary"))
     evidence = _clean_model_text(verdict.get("evidence"))
     if not keep:
@@ -1239,21 +1264,15 @@ def _refine_clip(
         if not summary and not evidence:
             return clip if hud_verified else None
         return None
-    try:
-        start = max(clip.start, min(clip.end, float(verdict.get("start", clip.start))))
-        end = max(clip.start, min(clip.end, float(verdict.get("end", clip.end))))
-    except (TypeError, ValueError):
-        start, end = clip.start, clip.end
+    start = max(clip.start, min(clip.end, _model_number(verdict.get("start"), clip.start)))
+    end = max(clip.start, min(clip.end, _model_number(verdict.get("end"), clip.end)))
     if end - start < min_clip:
         center = (clip.start + clip.end) / 2.0
         start = max(clip.start, center - min_clip / 2.0)
         end = min(clip.end, start + min_clip)
     if end <= start:
         return clip
-    try:
-        raw_score = float(verdict.get("score", clip.score))
-    except (TypeError, ValueError):
-        raw_score = clip.score
+    raw_score = _model_number(verdict.get("score"), clip.score)
     # The scan pass already proved this candidate. A second pass may add
     # confidence, but it must not erase it with a placeholder 0.0.
     score = max(clip.score, min(0.99, raw_score))
@@ -1613,6 +1632,7 @@ def direct_clip(
     bins: FFmpegBinaries,
     progress: ProgressFn | None = None,
     jerk: ScoreTrack | None = None,
+    video_start: float = 0.0,
 ) -> tuple[list[ClipWindow], list[str]]:
     main_spec = model_spec(settings.ai_model)
     ears_candidate = model_spec(settings.ai_ears_model)
@@ -1703,7 +1723,7 @@ def direct_clip(
         spec = model_spec(settings.ai_model)
         if spec is not None:
             raise AIError(
-                f"{spec.name} is not downloaded for the bundled runtime. "
+                f"{spec.name} is not downloaded for the managed runtime. "
                 "Open AI Setup to install it."
             )
         if not model_available(settings.ai_model):
@@ -1779,7 +1799,9 @@ def direct_clip(
     size = _window_size(duration)
     step = max(5.0, size * WINDOW_OVERLAP)
     starts: list[tuple[float, float]] = []
-    cursor = 0.0
+    # Seeking before the first picture returns a future frame. Avoid labeling
+    # that image as evidence during an audio-only introduction.
+    cursor = video_start
     while cursor < duration - 0.5:
         end = min(duration, cursor + size)
         if end - cursor >= 1.0:
@@ -1927,8 +1949,9 @@ def direct_clip(
                     )
                 except (AIError, FFmpegError, OSError):
                     reading = None
+                if reading is None:
                     failed_ears += 1
-                if reading is not None:
+                else:
                     clip = _apply_audio_reading(
                         clip,
                         reading,
@@ -2011,7 +2034,7 @@ def direct_clip(
                     bins,
                     settings.ai_game,
                     settings.min_clip,
-                    runtime_name(),
+                    runtime,
                 )
             except (AIError, FFmpegError, OSError) as exc:
                 failed_refines += 1
@@ -2042,7 +2065,9 @@ def direct_clip(
                     ("ai banter", "ai funny", "ai rage", "ai reaction", "ai hype")
                 )
             ]
-    clips = [clip for clip in clips if clip.duration >= settings.min_clip]
+    clips = [
+        clip for clip in clips if clip.duration >= settings.min_clip and clip.end > video_start
+    ]
     for clip in clips:
         clip.evidence = _merge_evidence(
             clip.evidence,

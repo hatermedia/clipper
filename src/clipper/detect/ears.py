@@ -24,7 +24,17 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..config import FFmpegBinaries
-from .ai import AIError, _cache_dir, chat, ollama_status, runtime_active
+from ..ffmpeg import MEDIA_SAMPLE_VERSION
+from .ai import (
+    AIError,
+    _cache_dir,
+    cached_verdict,
+    chat,
+    model_cache_identity,
+    model_flag,
+    ollama_status,
+    runtime_active,
+)
 
 OMNI_MODEL = "lfm3-omni"
 OMNI_PROMPT_VERSION = "ears-v1"
@@ -82,6 +92,8 @@ class AudioReading:
 
 
 def omni_available(model: str = OMNI_MODEL) -> bool:
+    if model.startswith("server:"):
+        return False
     try:
         from .llama_runtime import model_spec
 
@@ -89,9 +101,13 @@ def omni_available(model: str = OMNI_MODEL) -> bool:
         if spec is not None and not spec.audio:
             return False
     except Exception:
-        pass
+        return False
     if runtime_active(model):
         return True
+    # The desktop uses the canonical ID for the managed selection and an
+    # Ollama tag for the separate Ollama entry. Never reroute a failed load.
+    if spec is not None and model.strip().lower() == spec.id:
+        return False
     status = ollama_status()
     if not status.get("ok"):
         return False
@@ -156,9 +172,9 @@ def _energy(audio: Any, start: float, end: float) -> float:
 def _chunk_score(verdict: dict[str, Any], trusted: bool) -> float:
     tone = str(verdict.get("tone") or "").strip().lower()
     score = _TONE_SCORE.get(tone, 0.0)
-    if bool(verdict.get("laughter")):
+    if model_flag(verdict.get("laughter")):
         score += 0.34
-    if bool(verdict.get("shouting")):
+    if model_flag(verdict.get("shouting")):
         score += 0.16
     speech = str(verdict.get("speech") or "").strip()
     if speech:
@@ -183,14 +199,19 @@ def _chunk_prompt() -> str:
     )
 
 
-def _chunk_cache_key(video: Path, start: float, end: float, model: str) -> Path:
+def _chunk_cache_key(
+    video: Path, start: float, end: float, model: str, runtime: str | None = None
+) -> Path:
     try:
         mtime = video.stat().st_mtime
     except OSError:
         mtime = 0
+    if runtime is None:
+        runtime = "llamacpp" if runtime_active(model) else "ollama"
+    identity = model_cache_identity(model, runtime=runtime)
     raw = (
-        f"{video.resolve()}|{mtime}|{start:.2f}|{end:.2f}|{model}|"
-        f"{OMNI_PROMPT_VERSION}"
+        f"{video.resolve()}|{mtime}|{start:.2f}|{end:.2f}|{identity}|"
+        f"{OMNI_PROMPT_VERSION}|{MEDIA_SAMPLE_VERSION}"
     )
     return _cache_dir() / (hashlib.sha256(raw.encode()).hexdigest()[:24] + ".json")
 
@@ -199,11 +220,13 @@ def _ask_chunk(
     model: str,
     wav: Path,
     timeout: float = 120.0,
+    runtime: str | None = None,
 ) -> dict[str, Any]:
     return chat(
         model,
         _chunk_prompt(),
         audio=wav.read_bytes(),
+        runtime=runtime,
         timeout=timeout,
         num_predict=180,
         num_ctx=4096,
@@ -275,8 +298,8 @@ def _verdict_to_chunk(
 ) -> AudioChunk:
     speech = str(verdict.get("speech") or "").strip()
     tone = str(verdict.get("tone") or "neutral").strip().lower()
-    laughter = bool(verdict.get("laughter"))
-    shouting = bool(verdict.get("shouting"))
+    laughter = model_flag(verdict.get("laughter")) is True
+    shouting = model_flag(verdict.get("shouting")) is True
     sound = str(verdict.get("sound") or "").strip()
     proof = str(verdict.get("proof") or "").strip()
     overlap = transcript_overlap(speech, transcript)
@@ -284,11 +307,16 @@ def _verdict_to_chunk(
     # A laugh or shout is trustworthy when the acoustic track agrees, even if
     # the words are unclear. A tone claim needs two content words that Whisper
     # also heard: one overlapping word must not invent a reaction.
+    words_agree = overlap >= 0.25 and shared >= 2
     trusted = (
-        (overlap >= 0.25 and shared >= 2)
+        words_agree
         or (laughter and energy >= 0.22)
         or (shouting and energy >= 0.55)
     )
+    if not words_agree:
+        # An acoustic peak can support a laugh or shout, never a quotation.
+        speech = ""
+        proof = ""
     return AudioChunk(
         start=start,
         end=end,
@@ -334,6 +362,7 @@ def listen_clip(
         return None
     if not omni_available(model):
         return None
+    runtime = "llamacpp" if runtime_active(model) else "ollama"
 
     step = CHUNK_STEP if end - start <= 35.0 else CHUNK_SECONDS
     spans: list[tuple[float, float]] = []
@@ -348,7 +377,6 @@ def listen_clip(
     if not spans:
         return None
 
-    transcript = _transcript_for(lines, start, end)
     chunks: list[AudioChunk] = []
     with tempfile.TemporaryDirectory(prefix="clipper_ears_") as raw:
         temp = Path(raw)
@@ -358,18 +386,13 @@ def listen_clip(
                     0.0,
                     f"AI ears: {index + 1}/{len(spans)}",
                 )
-            key = _chunk_cache_key(video, chunk_start, chunk_end, model)
-            verdict: dict[str, Any] | None = None
-            if key.is_file():
-                try:
-                    verdict = json.loads(key.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    verdict = None
-            if verdict is None:
+            key = _chunk_cache_key(video, chunk_start, chunk_end, model, runtime)
+            verdict = cached_verdict(key)
+            if not verdict or not {"laughter", "shouting", "speech"}.intersection(verdict):
                 chunk_wav = temp / f"chunk_{index}.wav"
                 try:
                     _slice_wav(wav, chunk_start, chunk_end, chunk_wav, bins)
-                    verdict = _ask_chunk(model, chunk_wav, timeout=timeout)
+                    verdict = _ask_chunk(model, chunk_wav, timeout=timeout, runtime=runtime)
                 except (AIError, OSError):
                     continue
                 try:
@@ -421,6 +444,8 @@ def listen_clip(
     pieces = []
     if best.laughter:
         pieces.append("laughter")
+    elif best.shouting:
+        pieces.append("shouting")
     elif tone:
         pieces.append(tone)
     if best.speech:

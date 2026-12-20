@@ -3993,7 +3993,7 @@ def write_readme(manifest: dict[str, Any], output_root: Path) -> None:
         "## Commands",
         "",
         "```powershell",
-        "cd C:\\Users\\ADMIN\\clipper",
+        "# From the Clipper repository root:",
         ".\\.venv\\Scripts\\python.exe scripts\\clipper_ui_audit.py "
         + " ".join(manifest.get("arguments", [])),
         "```",
@@ -4338,8 +4338,7 @@ def main(argv: list[str] | None = None) -> int:
         run_mode = "offscreen"
 
     if not args.output:
-        parser.error("--output is required (for example "
-                     "C:\\Users\\ADMIN\\AppData\\Local\\Temp\\opencode\\clipper-ui-overhaul\\before)")
+        parser.error(r"--output is required (for example D:\PrivateQA\before)")
 
     output_root = Path(args.output).expanduser().resolve()
     output_root.mkdir(parents=True, exist_ok=True)

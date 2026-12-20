@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 import tempfile
 import threading
@@ -109,9 +110,9 @@ def read_hud(
                 cleaned = _clean(text)
                 try:
                     score_value = float(score or 0.0)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
-                if len(cleaned) < 2 or score_value < HUD_MIN_SCORE:
+                if len(cleaned) < 2 or not math.isfinite(score_value) or score_value < HUD_MIN_SCORE:
                     continue
                 key = re.sub(r"[^a-z0-9]", "", cleaned.lower())
                 if not key or key in seen:

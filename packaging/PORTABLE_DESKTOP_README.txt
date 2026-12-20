@@ -1,9 +1,9 @@
 Clipper __CLIPPER_VERSION__ - Windows x64
 =========================================
 
-Clipper is a native Windows app that scans gameplay footage with a local AI
-director and cuts highlights with FFmpeg. Everything runs on this PC. There are
-no accounts, no uploads, and no browser.
+Clipper is a Windows app that scans gameplay with an AI director and cuts
+highlights with FFmpeg. Managed models run on this PC. No account or browser
+is required. If you connect your own AI server, read Privacy below.
 
 This README is included with both the per-user installer and the portable zip.
 
@@ -65,7 +65,7 @@ highlights stays disabled until a vision model is ready.
 
 To set up the AI Director:
 1. Open the "AI model" dropdown in the Local AI director panel.
-2. Choose a bundled tier:
+2. Choose a model tier:
    - Lite: LFM3-Omni-2B
    - Standard: MiniCPM-o 4.5
    - Google: Gemma 4 12B
@@ -89,10 +89,10 @@ are not removed by the uninstaller. Delete them manually only if you want to
 reclaim the disk space or force a clean AI setup.
 
 Audio ears:
-The optional audio ears pass uses LFM3-Omni-2B. If the selected vision model is
-LFM3, the same model handles vision and audio. If the vision model is MiniCPM or
-Gemma, Clipper downloads LFM3 separately for the ears pass. Audio ears can be
-turned off in the AI panel.
+The optional audio review pass can use LFM3-Omni-2B. Lite reuses its vision
+model. For MiniCPM or Gemma, click Install next to Audio ears to download
+LFM3 separately if needed. Choose Off to skip this pass. Whisper transcription
+and audio tagging are separate.
 
 Local server:
 The AI model dropdown also offers "Connect local server...". Enter an
@@ -103,11 +103,10 @@ for users who already run LM Studio, llama.cpp server, vLLM, Jan, or a similar
 local endpoint.
 
 Ollama:
-Ollama is not required for the bundled setup. The app does not install it. It
+Ollama is not required for managed setup. The app does not install it. It
 remains an optional alternative backend for the CLI and existing
 configurations, and for models that need Ollama-specific audio support. The
-normal first-run path is the bundled llama.cpp runtime and one of the three
-bundled model tiers.
+normal first-run path downloads llama.cpp and one of the three model tiers.
 
 
 CLIP WORKFLOW
@@ -190,14 +189,14 @@ Not required:
 - A browser, .NET, or WebView2.
 
 NVIDIA GPU, optional but recommended:
-- The bundled llama.cpp runtime is built with CUDA 12.4.
+- The downloadable llama.cpp runtime is built with CUDA 12.4.
 - Use an NVIDIA Windows driver version 551.61 or newer. Current NVIDIA drivers
   are recommended.
 - No CUDA Toolkit install is needed. The runtime includes its own CUDA
   user-mode DLLs.
 - NVENC/NVDEC hardware encode and decode are used when the NVIDIA driver and
   GPU support them. FFmpeg falls back to CPU encoding when they do not.
-- AMD and Intel GPUs can run the app, but the bundled llama.cpp AI runtime
+- AMD and Intel GPUs can run the app, but the managed llama.cpp AI runtime
   and Clipper's GPU/NVENC path are NVIDIA/CUDA-focused.
 
 CPU-only AI:
@@ -307,7 +306,7 @@ Model does not start or analysis fails:
   %LOCALAPPDATA%\Clipper\ai-runtime\llama-b12776 and download it again.
 
 "No supported vision model installed":
-- Choose a bundled model and click Download, or use Connect local server.
+- Choose a model tier and click Download, or use Connect local server.
 - If a model was deleted manually, download it again.
 
 Local server connection fails:
@@ -321,7 +320,7 @@ Local server connection fails:
 
 Ollama:
 - Ollama is optional. If you use an existing Ollama setup, start it yourself and
-  make sure a supported vision model is installed. The bundled llama.cpp path
+  make sure a supported vision model is installed. The managed llama.cpp path
   does not need it and does not install it.
 
 Settings and reset:
@@ -352,12 +351,14 @@ size/hash check.
 
 PRIVACY
 -------
-Footage never leaves this machine. Analysis, OCR, transcription, and export are
-local. Clipper has no accounts and no telemetry. Network access is used for:
+The managed AI director, OCR, transcription and export run on this PC.
+Clipper has no accounts and no telemetry. Network access is used for:
 - The optional GitHub update check.
 - The AI runtime and model downloads when you request them.
-- The local server URL you configure. That server is expected to be on your
-  machine or local network. Clipper does not send an API key.
+- An AI server you connect. That server can receive video frames, HUD crops,
+  transcripts and audio samples. It may log or forward them. Check the URL
+  and the server's settings first. HTTP sends data without encryption.
+  Clipper does not send an API key to a server you configure.
 
 Release downloads use HTTPS and are checked against SHA-256 hashes.
 

@@ -65,6 +65,20 @@ def test_hud_runtime_failure_resets_engine(
     assert hud._ENGINE_FAILED_AT > 0.0
 
 
+def test_corrupt_ocr_confidence_never_proves_a_result(tmp_path, monkeypatch) -> None:
+    def read(_image):
+        return [
+            (None, "WON", "nan"), (None, "LOST", "Infinity"),
+            (None, "GOAL", 10**400), (None, "READY", 0.9),
+        ], None
+
+    monkeypatch.setattr(hud, "_ENGINE", read)
+    monkeypatch.setattr(hud, "make_thumbnail", lambda *args, **kwargs: None)
+    reading = hud.read_hud(tmp_path / "clip.mp4", 0, 1, None, samples=(0.0,))
+    assert reading.available
+    assert [line.text for line in reading.lines] == ["READY"]
+
+
 @pytest.mark.skipif(
     not signals.YAMNET_MODEL.is_file() or not signals.YAMNET_CLASSES.is_file(),
     reason="YAMNet assets are not present",

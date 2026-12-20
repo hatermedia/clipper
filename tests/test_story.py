@@ -571,6 +571,102 @@ def test_refine_does_not_erase_scan_confidence(
     assert result.start == 12.0
     assert result.end == 28.0
 
+
+def test_review_cache_follows_the_prompt_and_recovers_damaged_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"test")
+    monkeypatch.setattr(story, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(story, "_contact_sheet", lambda *_args: (video, video))
+    prompts: list[str] = []
+
+    def review(_model, prompt, **kwargs):
+        assert kwargs["runtime"] == "llamacpp"
+        prompts.append(prompt)
+        return {"interesting": "false", "score": "nan"}
+
+    monkeypatch.setattr(story, "_ollama_chat", review)
+    window = make_window(0, 5, "round", 0.8)
+
+    def result():
+        return story._review_window(video, window, "model", None, "game", "llamacpp")
+
+    initial = result()
+    assert initial["interesting"] is False and initial["score"] == 0.0
+    assert initial == result() and len(prompts) == 1
+    key, = tmp_path.glob("*.json")
+    key.write_bytes(b"[]")
+    assert result() == initial and len(prompts) == 2
+    window.transcript = "changed input"
+    assert result() == initial and len(prompts) == 3
+    window.audio_label = "low"
+    assert result() == initial and len(prompts) == 4
+    assert all("changed input" not in p.name for p in tmp_path.iterdir())
+
+
+def test_final_review_cache_follows_reason_and_does_not_promote_invalid_confidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"test")
+    monkeypatch.setattr(story, "_cache_dir", lambda: tmp_path)
+    monkeypatch.setattr(story, "_contact_sheet", lambda *_args: (video, video))
+    replies = iter([
+        {"keep": "true", "start": "nan", "end": "-inf", "score": "nan"},
+        {"keep": "false", "summary": "No event"},
+        {"keep": ["false"]},
+    ])
+    monkeypatch.setattr(story, "_ollama_chat", lambda *_a, **_kw: next(replies))
+    clip = ClipWindow(start=10, end=30, peak=20, score=0.75, reason="First reading")
+
+    def result():
+        return story._refine_clip(video, clip, [], 60, "model", None, "game", 3)
+
+    first = result()
+    assert (first.start, first.end, first.score) == (10, 30, 0.75)
+    assert result() == first
+    clip.reason = "Updated reading"
+    assert result() is None
+    clip.reason = "Third reading"
+    with pytest.raises(story.AIError, match="keep decision"):
+        result()
+
+
+@pytest.mark.parametrize("score", ["NaN", "Infinity", float("inf"), True, 10**400])
+def test_invalid_vision_score_cannot_pass_the_selection_threshold(score) -> None:
+    window = make_window(0, 5, "round", 0.9, evidence="VICTORY")
+    window.visual["score"] = score
+    assert story._window_result(window.visual)["score"] == 0.0
+    assert not _segments_from_windows([window], [], 5, DetectionSettings())
+
+
+def test_ai_review_rejects_a_sheet_when_every_frame_failed(tmp_path, monkeypatch) -> None:
+    def unreadable(*args, **kwargs):
+        raise story.FFmpegError("undecodable")
+
+    monkeypatch.setattr(story, "make_thumbnail", unreadable)
+    with pytest.raises(story.FFmpegError, match="No readable video frames"):
+        story._contact_sheet(tmp_path / "missing.mp4", 0, 10, tmp_path / "sheet.jpg", None)
+    assert not (tmp_path / "sheet.jpg").exists()
+
+
+def test_director_skips_the_audio_intro_when_sampling_vision(tmp_path, monkeypatch) -> None:
+    _stub_director(monkeypatch)
+    windows = []
+
+    def review(_video, window, *_args):
+        windows.append((window.start, window.end))
+        return {"interesting": False, "score": 0.0}
+
+    monkeypatch.setattr(story, "_review_window", review)
+    story.direct_clip(
+        tmp_path / "clip.mp4", 40.0, DetectionSettings(ai=True, ai_ears=False),
+        None, None, None, video_start=3.25,
+    )
+    assert windows[0][0] == 3.25
+    assert windows[-1][1] == 40.0
+
 def test_social_laughter_without_words_still_counts() -> None:
     clip = ClipWindow(
         start=0.0,

@@ -31,6 +31,15 @@ def test_crop_box_rejects_bad_dimensions() -> None:
         crop_box(0, 0, 1080, 1920)
     with pytest.raises(ReframeError):
         crop_box(1920, 1080, 0, 0)
+    for ratio in (0, -1, float("nan"), float("inf")):
+        with pytest.raises(ReframeError):
+            crop_box(1920, 1080, 1, 1, pixel_aspect=ratio)
+
+
+def test_crop_box_stays_inside_odd_sources_and_accounts_for_pixel_shape() -> None:
+    assert crop_box(1279, 719, 16, 9) == (1278, 718)
+    assert crop_box(720, 576, 1, 1, pixel_aspect=64 / 45) == (404, 576)
+    assert crop_box(576, 720, 1, 1, pixel_aspect=45 / 64) == (576, 404)
 
 
 def test_track_is_smoothed_and_clamped() -> None:
