@@ -6,11 +6,38 @@ alongside the [stable 0.9.13 installer](https://github.com/hatermedia/clipper/re
 Stay on 0.9 for the signed update channel, bundled media tools, RapidOCR
 and YAMNet. The preview has no installer or automatic updater.
 
+## Download and verify
+
+[Download the Windows x64 ZIP, 9.8 MB](https://github.com/hatermedia/clipper/releases/download/native-1.0.0-preview.1/clipper-1.0.0-preview.1-windows-x64.zip) ·
+[SHA-256 checksums](https://github.com/hatermedia/clipper/releases/download/native-1.0.0-preview.1/SHA256SUMS-native-1.0.0-preview.1.txt) ·
+[Release notes](https://github.com/hatermedia/clipper/releases/tag/native-1.0.0-preview.1)
+
+Open PowerShell in the download folder. Check the ZIP **before extracting it**:
+
+```powershell
+(Get-FileHash -Algorithm SHA256 .\clipper-1.0.0-preview.1-windows-x64.zip).Hash
+```
+
+The app ZIP published for [commit `03efdd8`](https://github.com/hatermedia/clipper/tree/03efdd8a38b1e20b2395f80bcdfec00ccedb69e4)
+has this SHA-256:
+
+```text
+6f87b19f816f59db979b507eea5c9a982c259d98694d52b3b596c325ec9b6504
+```
+
+Compare all 64 characters, ignoring case. Stop if they differ. Both the ZIP
+and the checksum list are unsigned. A match checks the bytes against your
+reference; it cannot establish the publisher's identity.
+
+You only need the app ZIP to start. The optional
+[media source snapshots](https://github.com/hatermedia/clipper/releases/download/native-1.0.0-preview.1/clipper-1.0.0-preview.1-media-sources.zip)
+cover FFmpeg, x264 and x265. They omit other libraries and the vendor build
+environment. For a local build of Clipper, see [From source](#from-source).
+
 ## First clip
 
-1. Check the Windows x64 preview ZIP's SHA-256 against a trusted copy of
-   the release checksums. The checksums are unsigned. Extract the entire
-   ZIP to **a new folder**. For a local build, see [From source](#from-source).
+1. Extract the entire app ZIP to **a new folder**. Leave any existing
+   0.9 installation in place.
 2. Start `clipper-desktop.exe`. If prompted, select **Set up FFmpeg**.
    This downloads about 119 MB from the [Windows build provider](https://github.com/GyanD/codexffmpeg/releases/tag/9.1).
    You can also use a trusted `ffmpeg.exe` and `ffprobe.exe` pair already

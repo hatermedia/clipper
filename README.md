@@ -7,14 +7,14 @@ configure can receive samples from your recording.
 
 [Website](https://hatermedia.github.io/clipper/) ·
 [Stable release](https://github.com/hatermedia/clipper/releases/tag/v0.9.13) ·
-[Rust preview guide](native/README.md) ·
+[Rust prerelease](https://github.com/hatermedia/clipper/releases/tag/native-1.0.0-preview.1) ·
 [AI test results](docs/AI_STACK_AUDIT.md)
 
 ## Choose an edition
 
 | | Stable 0.9.13 | Rust 1.0.0-preview.1 |
 | --- | --- | --- |
-| Windows x64 | [Installer, 404 MB](https://github.com/hatermedia/clipper/releases/download/v0.9.13/ClipperSetup-0.9.13.exe) or [portable ZIP, 506 MB](https://github.com/hatermedia/clipper/releases/download/v0.9.13/clipper-0.9.13-windows-x64-native.zip) | [Build the preview](native/README.md#from-source) |
+| Windows x64 | [Installer, 404 MB](https://github.com/hatermedia/clipper/releases/download/v0.9.13/ClipperSetup-0.9.13.exe) or [portable ZIP, 506 MB](https://github.com/hatermedia/clipper/releases/download/v0.9.13/clipper-0.9.13-windows-x64-native.zip) | [Preview ZIP, 9.8 MB](https://github.com/hatermedia/clipper/releases/download/native-1.0.0-preview.1/clipper-1.0.0-preview.1-windows-x64.zip) |
 | Trust and updates | Signed release checksums and installer update channel | Unsigned preview, separate profile, manual updates |
 | First scan | Set up a vision model or connect a compatible server | Quick scan finds sound and motion peaks without a model |
 | Video tools | FFmpeg included | Reuse compatible tools or download FFmpeg in the app (119 MB) |
@@ -25,9 +25,11 @@ configure can receive samples from your recording.
 **For an existing installation, stay on stable for signed updates.** The
 0.9.13 release signs its [SHA-256 list](https://github.com/hatermedia/clipper/releases/download/v0.9.13/SHA256SUMS-0.9.13.txt)
 with a [detached signature](https://github.com/hatermedia/clipper/releases/download/v0.9.13/SHA256SUMS-0.9.13.txt.sig).
-The installer has no Windows publisher signature. The preview does not use
-the stable release key. Check the source and integrity of a download before
-running it.
+The installer has no Windows publisher signature.
+
+**Trying the preview?** The app and its [SHA-256 checksums](https://github.com/hatermedia/clipper/releases/download/native-1.0.0-preview.1/SHA256SUMS-native-1.0.0-preview.1.txt)
+are unsigned. [Check the ZIP](native/README.md#download-and-verify), extract it
+to a new folder and run `clipper-desktop.exe`. Leave your 0.9 installation in place.
 
 ## Inside the Rust preview
 

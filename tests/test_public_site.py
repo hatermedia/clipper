@@ -142,6 +142,31 @@ def test_editions_privacy_and_hardware_claims_are_distinct() -> None:
     assert "msvcp140.dll" in (SITE / "INSTALL_0.9.md").read_text(encoding="utf-8")
 
 
+def test_preview_downloads_stay_separate_from_the_stable_channel() -> None:
+    version = "1.0.0-preview.1"
+    tag = f"native-{version}"
+    release = f"{REPO}/releases/tag/{tag}"
+    base = f"{REPO}/releases/download/{tag}/"
+    app = f"{base}clipper-{version}-windows-x64.zip"
+    sums = f"{base}SHA256SUMS-{tag}.txt"
+    sources = f"{base}clipper-{version}-media-sources.zip"
+    home = Page().markup
+    stable = home.split('id="stable">')[1].split("</article>")[0]
+    preview = home.split('id="preview">')[1].split("</article>")[0]
+    assert base not in stable and STABLE not in preview
+    assert {url for url in re.findall(r'href="([^"]+)"', preview) if "/download/" in url} == {
+        app, sums,
+    }
+    assert "Unsigned" in preview and "9.8 MB" in preview and "119 MB" in preview
+    guide = (ROOT / "native/README.md").read_text(encoding="utf-8")
+    for doc in (preview, (ROOT / "README.md").read_text(encoding="utf-8"), guide):
+        assert all(url in doc for url in (app, sums, release))
+        assert f"{sums}.sig" not in doc
+    assert sources in guide and "Get-FileHash -Algorithm SHA256" in guide
+    assert "6f87b19f816f59db979b507eea5c9a982c259d98694d52b3b596c325ec9b6504" in guide
+    assert "03efdd8a38b1e20b2395f80bcdfec00ccedb69e4" in guide
+
+
 def test_public_guides_have_working_relative_links_and_headings() -> None:
     for name in (
         "README.md", "native/README.md", "packaging/native/BUILD.md",
