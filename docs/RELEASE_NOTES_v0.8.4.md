@@ -49,9 +49,8 @@ and media.
 - Synchronized the main README, website, AI model documentation, CLI portable
   README, third-party notices, and publishing checklist.
 - Replaced stale screenshots with captures from the current GUI.
-- Added a current workflow demonstration covering footage selection, detection,
-  highlight preview, and export: `docs/media/demo.mp4`,
-  `docs/media/demo.gif`, and `docs/media/desktop.png`.
+- Added a workflow demonstration covering footage selection, detection,
+  highlight preview and export. The 0.8.4 media has since been retired.
 
 ## Verification
 

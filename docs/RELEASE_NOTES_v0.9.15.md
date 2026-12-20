@@ -2,6 +2,10 @@
 
 Unpublished full-installer acceptance candidate. Not a public release.
 
+These notes describe the original December 12 candidate. Later
+[Python source changes](../CHANGELOG.md) on `main` still carry the 0.9.15
+version number. They are outside this candidate.
+
 0.9.15 is prepared to exercise the full-installer release and install path end
 to end after the 0.9.14 signing response reached the hosted packaged QA stage.
 The runtime, desktop UI, detection, presets, stored data and compact-capable

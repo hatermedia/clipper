@@ -1,4 +1,8 @@
-# Clipper Content & SEO Plan
+# Archived: Clipper Content & SEO Plan
+
+These November 2026 drafts describe the original heuristic detector. The
+publication schedule, example posts and proposed URLs have been retired.
+See the [current workflow and editions](../../README.md).
 
 Status: 23 Nov 2026. Baseline: 0 stars, 0 forks, 0 issues, 3 release downloads. No analytics account. Hypotheses, not a traffic or revenue forecast.
 

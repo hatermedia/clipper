@@ -40,6 +40,24 @@ viewer and timecoded list follow the review priorities in section 9. Separate
 setup from the normal review path, give each long operation a visible stop
 control, and keep format and export scope visible together.
 
+## Public download page
+
+The static site in `docs/` uses the same scissors mark, dark surfaces, Inter,
+IBM Plex Mono timecodes and blue action color as the workbench. `site.css`
+owns the website tokens, action links, release rows, walkthrough and disclosure
+states. Keep a 2 px visible focus outline, a 44 px minimum height for standalone
+actions and a 16 px reading size. Wide release rows collapse to a single column
+on small screens. The walkthrough must work by keyboard, with reduced motion,
+and with scripting disabled. Video plays only on request.
+
+Show the Windows version, setup cost and release channel near the download.
+Keep the signed stable checksums distinct from an unsigned preview. OBS and
+HandBrake give the platform and release a prominent download; VS Code Insiders
+explains the separate install; Shutter Encoder demonstrates the actual tool.
+Use those patterns with a single generated recording that people can follow
+through the preview. Show real app renders and the actual output. No personal
+captures, local paths, analytics, external fonts or third-party embeds.
+
 ## Installed edition
 
 Scope is the native Windows desktop app: `src/clipper/desktop.py`, its
@@ -64,11 +82,16 @@ judging clips, not a landing page and not an editor.
   Plex Mono is currently loaded but unused in the stylesheet.
 - No new logo, no new palette, no illustration, no gradient wash, no glass, no
   oversized hero. The app is a tool at 1280x840, not a marketing surface.
-- **No new privacy claim in UI copy.** The default AI path is bundled and
-  local. If a user selects a remote OpenAI-compatible server, `_connect_local_server`
+- **Privacy in UI copy.** The managed AI path runs locally after setup.
+  If a user selects a remote OpenAI-compatible server, `_connect_local_server`
   already warns that frames, HUD crops, transcripts, and audio leave the PC.
   Any badge, footer note, or empty-state text this design adds must say local by
   default, never "everything stays on this PC".
+- **Model setup.** Show the selected model, per-file progress and Cancel in
+  the inspector during a download, including optional audio review. Keep Off
+  across refreshes and restarts. Avoid switching providers when a model is
+  missing. The source changes since 0.9.13 reuse the existing controls,
+  progress colors, spacing and settings key.
 
 **No drift to an NLE.** No timeline, track headers, playhead, ruler, in/out
 markers, trim or slip handles, keyframe lanes, scopes, waveforms, node graph,

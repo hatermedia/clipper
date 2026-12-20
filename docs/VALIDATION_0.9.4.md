@@ -56,13 +56,13 @@ automatically:
 
 ## Live two-file batch
 
-Two real NVIDIA DVR recordings were scanned in one folder run with the bundled
+Two real NVIDIA DVR recordings were scanned in one folder run with the managed
 llama.cpp runtime, MiniCPM-o 4.5 vision, and LFM3-Omni-2B ears on an RTX 3080.
 
 | File | Result | Clips |
 | --- | --- | ---: |
-| Desktop 2025.11.29 (90.3 s) | completed, no error | 1 |
-| Rocket League 2025.08.01 (73.9 s) | completed, no error | 1 |
+| Desktop capture (90.3 s) | completed, no error | 1 |
+| Gameplay capture (73.9 s) | completed, no error | 1 |
 
 Both files completed in 261 seconds. On the second file the preflight accepted
 the ears model, the batch released the vision model ("Available VRAM recovered

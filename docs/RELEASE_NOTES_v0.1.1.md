@@ -2,9 +2,8 @@
 
 Windows portable build, public landing page, and a lower-friction download path.
 
-![Clipper demo](https://raw.githubusercontent.com/hatermedia/clipper/main/docs/media/demo.gif)
-
-*Current workflow demo. The original v0.1.1 recording has been retired.*
+*The original v0.1.1 recording has been retired. The
+[current walkthrough](https://hatermedia.github.io/clipper/#demo) shows the Rust preview.*
 
 **SHA-256 checksums:** [SHA256SUMS.txt](https://github.com/hatermedia/clipper/releases/download/v0.1.1/SHA256SUMS.txt)
 
@@ -16,11 +15,10 @@ Windows portable build, public landing page, and a lower-friction download path.
 - **Frozen-build FFmpeg discovery** - the executable looks in its own folder,
   `bin/`, and `ffmpeg/bin/` before falling back to `PATH`.
 - **Public site** - [hatermedia.github.io/clipper](https://hatermedia.github.io/clipper/)
-  with a real UI demo, install paths, guides, and an optional
+  originally showed a UI demo, install paths, guides and an optional
   done-for-you clip service.
-- **Demo media** - the current workflow demo is `docs/media/demo.mp4` and
-  `demo.gif`, recorded from the current UI doing scan, detect, preview, and
-  export. The original v0.1.1 recording has been retired.
+- **Demo media** - the site demonstrated scanning, detection, preview and
+  export in the web UI.
 - **Historical guides** - batch ShadowPlay trimming, automatic highlight detection, and an
   honest open-source comparison.
 - **Service pilot** - a separate, optional done-for-you clip pack. The software

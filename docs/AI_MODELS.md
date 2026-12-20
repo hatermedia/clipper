@@ -1,13 +1,16 @@
-# Local AI models
+# Local AI models in Clipper 0.9
 
-Clipper runs every model locally. The default setup uses a pinned llama.cpp
+This page covers the [installed Python edition](INSTALL_0.9.md). For the Rust preview, see
+the [native guide](../native/README.md) and [AI comparison](AI_STACK_AUDIT.md).
+
+The managed setup runs locally. It uses a pinned llama.cpp
 runtime that Clipper downloads on demand. There is no system install and no
-background daemon. The app's AI model picker contains bundled model tiers and
+background daemon. The app's AI model picker contains downloadable model tiers and
 explicitly connected OpenAI-compatible local servers.
 
 ## Runtime
 
-The bundled runtime is llama.cpp release `b12776`, built for Windows x64 with
+The managed runtime is llama.cpp release `b12776`, built for Windows x64 with
 CUDA 12.4. It is downloaded to:
 
 ```text
@@ -23,11 +26,11 @@ Downloads:
 | **Total download** | **749,426,307 bytes (749 MB, 715 MiB)** |
 | **Installed size** | **about 1.41 GB (1.31 GiB)** |
 
-The runtime archive does not include the Microsoft Visual C++ runtime. Clipper
-copies `msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and the related
-runtime DLLs beside `llama-server.exe` after extraction and before the server
-starts. This keeps the runtime self-contained on a clean Windows install. No
-Visual C++ Redistributable is required.
+The runtime archive does not include the Microsoft Visual C++ runtime. The
+packaged 0.9 app ships those DLLs and tries to copy `msvcp140.dll`,
+`vcruntime140.dll`, `vcruntime140_1.dll` and related files beside
+`llama-server.exe`. If the server reports a missing DLL, see the
+[runtime troubleshooting steps](INSTALL_0.9.md#troubleshooting).
 
 The runtime also includes its own CUDA user-mode DLLs. The CUDA Toolkit is not
 required. An NVIDIA Windows driver version 551.61 or newer is required for the
@@ -38,21 +41,19 @@ CUDA 12.4 build; current drivers are recommended.
 Models are stored under `%LOCALAPPDATA%\Clipper\ai-models\<model-id>` and
 survive app upgrades.
 
-| Tier | Model | Download / installed | Recommended VRAM | Audio | Status |
-| --- | --- | ---: | ---: | --- | --- |
-| Lite | LFM3-Omni-2B | 2,049,471,328 bytes (2.05 GB, 1.91 GiB) | about 4 GB | native | Tested; fastest, good ears, weaker final visual judgment |
-| Standard | MiniCPM-o 4.5 (vision) | 6,121,827,584 bytes (6.12 GB, 5.70 GiB) | about 8.5 GB | via LFM3 ears | Tested on 10 GB; good HUD reading and clips |
-| Google | Gemma 4 12B (vision) | 7,556,499,296 bytes (7.56 GB, 7.04 GiB) | about 10.5 GB | via LFM3 ears | Tested on 10 GB; strongest, slowest |
+| Tier | Model | Download / installed | Planning target | Audio |
+| --- | --- | ---: | ---: | --- |
+| Lite | LFM3-Omni-2B | 2,049,471,328 bytes (2.05 GB, 1.91 GiB) | about 4 GB | native |
+| Standard | MiniCPM-o 4.5 (vision) | 6,121,827,584 bytes (6.12 GB, 5.70 GiB) | about 8.5 GB | via LFM3 ears |
+| Google | Gemma 4 12B (vision) | 7,556,499,296 bytes (7.56 GB, 7.04 GiB) | about 10.5 GB | via LFM3 ears |
 
-The **Standard** and **Google** tiers combine their vision model with the Lite
-LFM3 ears model. MiniCPM-o and Gemma 4 audio encoders are not exposed by
-upstream llama.cpp today; using LFM3 for audio keeps the stack on one runtime
-and one GPU budget.
+With audio ears enabled, the **Standard** and **Google** tiers use a separate
+Lite LFM3 model for audio. The Lite tier reuses the same model for both tasks.
 
 ### Actual VRAM use
 
-The VRAM column is a conservative planning target from the model manifests, not
-an exact measurement. Actual use depends on context size, the vision projector,
+The planning targets come from the model manifests. Actual GPU memory use
+depends on context size, the vision projector,
 driver, desktop composition, and other GPU apps.
 
 Measured on the Clipper test machine (RTX 3080 10 GB, NVIDIA driver 610.88,
@@ -123,7 +124,7 @@ second copy is used.
 
 The app, runtime, and models are separate:
 
-- Clipper installer download: about 380 MiB.
+- Clipper 0.9.13 installer download: about 385 MiB.
 - Installed app: about 1.05 GB (1.0 GiB), including the bundled Whisper model.
 - llama.cpp runtime: 749 MB download, about 1.41 GB installed.
 - Models: see the table above.
@@ -146,14 +147,15 @@ counts in this document are the source of truth.
 ## Setup flow
 
 1. Open the **AI model** dropdown in the Local AI director panel.
-2. Choose a bundled tier or **Connect local server...**.
-3. Click **Download** for a bundled tier. Clipper installs the runtime first,
+2. Choose a managed tier or **Connect local server...**.
+3. Click **Download** for a managed tier. Clipper installs the runtime first,
    then the model, with progress shown in the panel.
 4. Wait for the model to report ready, then start a scan.
 
 Downloads are pinned by size and SHA-256. Partial downloads are kept as `.part`
-files and resume when possible. Models and the runtime are shared by every
-Clipper install for the same Windows user.
+files and resume when possible. Installed 0.9 copies for the same Windows user
+share models and the runtime. The Rust preview can reuse compatible files
+read-only and keeps its own downloads in a separate profile.
 
 ## Audio ears
 
@@ -167,14 +169,21 @@ For each candidate clip the ears pass:
 
 The ears pass never invents a candidate and never deletes a HUD-verified clip.
 
+In the current Python source, acoustic energy can support a laugh or a
+shout. Clipper retains a quote only if the audio model and Whisper share
+at least two content words and at least a quarter of the audio model's
+content words match. Check the wording against the recording. This check
+does not establish who spoke or guarantee a verbatim quote.
+
 ## Local server
 
 The AI model picker also offers **Connect local server...**. It accepts an
 OpenAI-compatible base URL, reads `/v1/models`, and lets the user explicitly
-choose which model to add. Only that chosen model appears in the picker; the URL
-and model list are saved for future launches. This works with LM Studio,
-llama.cpp server, vLLM, Jan, and similar local endpoints. The model must support
-vision input and JSON responses for the Director. No API key is sent.
+choose which model to add. The URL and selected models are saved for future
+launches. The model must support vision input and JSON responses for the
+Director. No API key is sent. Use a server you trust: it can receive frames,
+HUD crops, transcripts and audio samples. Plain HTTP is unencrypted. Check
+the server's address, logging and upstream connections before connecting.
 
 Use the base URL, for example `http://127.0.0.1:1234`. Clipper appends
 `/v1/models` and `/v1/chat/completions`. A server that requires an API key is
@@ -182,11 +191,11 @@ not currently supported by this connection flow.
 
 ## Ollama
 
-Ollama is **not required** for the bundled setup. Clipper does not install it
+Ollama is **not required** for the managed setup. Clipper does not install it
 and the normal picker does not list Ollama models. It remains an optional
 alternative backend for the CLI and existing configurations, and for models
 that need Ollama-specific audio support. The normal first-run path is the
-bundled llama.cpp runtime plus one of the three model tiers.
+downloadable llama.cpp runtime plus one of the three model tiers.
 
 ## Low-power mode
 
@@ -204,9 +213,14 @@ thread/proxy/priority preset.
 
 ## Model sources
 
-- LFM3-Omni-2B: Ollama registry blobs, LFM Open License v1.0.
+- LFM3-Omni-2B: Ollama registry blobs,
+  [LFM Open License v1.0](https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/481be81f08f3a8f6bec402b3f413a8f07fa9f660/LICENSE).
+  Review the commercial-use conditions in section 5, including the
+  US$10 million annual revenue threshold.
 - MiniCPM-o 4.5: `openbmb/MiniCPM-o-4_5-gguf`, Apache-2.0.
-- Gemma 4 12B: Ollama registry blobs, Gemma Terms of Use.
+- Gemma 4 12B: Ollama registry blobs,
+  [Apache-2.0](https://ai.google.dev/gemma/docs/gemma_4_license).
+  Earlier releases display an outdated link to the general Gemma terms.
 - Qwen2.5-VL 7B: `ggml-org/Qwen2.5-VL-7B-Instruct-GGUF`, Apache-2.0.
 
 Every download is pinned by size and SHA-256. Runtime archives are pinned to
@@ -218,12 +232,15 @@ The 0.9 director records the evidence behind each clip: model id, confidence,
 transcript lines, HUD lines, audio and motion signals, reviewed windows, and the
 final edit confirmation. The desktop evidence panel reads that record. The clip
 library stores the same local evidence with notes, tags, and export history in
-`%LOCALAPPDATA%\Clipper\library`. It does not upload footage or model output.
+`%LOCALAPPDATA%\Clipper\library`. Treat this folder and diagnostic logs as
+private. Managed analysis runs on this machine. A separate server you configure
+can log or forward data.
 
 ## Troubleshooting
 
 - **Runtime download fails:** check internet, VPN/proxy, firewall, and free
-  disk. Retry; partial files resume. The runtime is about 1.41 GB installed.
+  disk. Retry; partial files resume when possible. The runtime is about
+  1.41 GB installed.
 - **Model download fails:** check free disk and retry. Model folders can be
   removed and downloaded again.
 - **Model does not start:** open
@@ -248,4 +265,4 @@ library stores the same local evidence with notes, tags, and export history in
 - Gemma 4 12B native audio works through Ollama's OpenAI endpoint, not
   llama.cpp; the current tier uses LFM3 ears instead.
 - Qwen2.5-VL 7B GGUF produced good clips but was much slower than Ollama on
-  the test machine, so it is not part of the bundled picker yet.
+  the test machine. It is not offered in the 0.9 picker.

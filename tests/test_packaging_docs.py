@@ -79,7 +79,7 @@ def _load_whisper_module():
     return module
 
 
-def test_installer_readme_describes_the_bundled_runtime() -> None:
+def test_installer_readme_describes_the_on_demand_runtime() -> None:
     text = (ROOT / "packaging" / "PORTABLE_DESKTOP_README.txt").read_text(
         encoding="utf-8"
     )

@@ -57,7 +57,7 @@ VRAM guard: 9140 MiB free; both models need about 9600 MiB plus 1024 MiB reserve
 ```
 
 The automatic guard scan returned one clip at 14.28-35.02 seconds with score 80
-and reason `AI goal (HUD): VELY SCORED`. Low-power returned the same goal at
+and a goal identified from the HUD. Low-power returned the same goal at
 13.28-35.02 seconds. No CUDA OOM occurred.
 
 ### External workload and dynamic recheck
@@ -97,25 +97,25 @@ start.
 
 ## Real-clip validation
 
-Model: LFM3-Omni-2B unless noted. All clips were decoded from the local NVIDIA
-capture library.
+Model: LFM3-Omni-2B unless noted. All clips were decoded from a local NVIDIA
+capture library. Recording names, player names and speech are omitted.
 
 | Category | Source | Outcome | Notes |
 | --- | --- | --- | --- |
-| Gameplay achievement without voice | Rocket League 2025.08.01 | 13-35 s, score 80 | HUD goal only; audio score 0.0 |
-| Funny social conversation | Omegle-style Desktop 2025.09.05 | 49.2-78.0 s, score 90 | Birthday laughter and reaction |
-| Laughter and excited reactions | Chained Together 2026.02.15 | 60.1-86.1 s, score 90 | Banter and laughter; source had H.264 decode errors, visual pass skipped |
-| Ordinary gameplay, loud audio | Counter-strike 2 2026.02.18 | No clips | No story beats; one unreadable window; no false positive |
-| Sarcastic and joking insults | Chained Together 2026.02.19 | 63.9-90.4 s, score 90 | Insults and laughter; clip reaches the end of the source |
-| Social banter in a game menu | Arc Raiders 2026.01.17 | 57.0-87.0 s, score 85 | Hype, laughter, and a reaction while matchmaking; not an in-game event |
-| Combined visual and audio evidence | Rocket League in Desktop 2025.11.29 | 14.8-45.6 s, score 90 | HUD goal plus laughter and "We gotta win!" |
+| Gameplay achievement without voice | Rocket League A | 13-35 s, score 80 | HUD goal only; audio score 0.0 |
+| Funny social conversation | Video chat | 49.2-78.0 s, score 90 | Laughter and reaction |
+| Laughter and excited reactions | Chained Together A | 60.1-86.1 s, score 90 | Banter and laughter; source had H.264 decode errors, visual pass skipped |
+| Ordinary gameplay, loud audio | Counter-Strike 2 | No clips | No story beats; one unreadable window; no false positive |
+| Sarcastic and joking insults | Chained Together B | 63.9-90.4 s, score 90 | Insults and laughter; clip reaches the end of the source |
+| Social banter in a game menu | Arc Raiders | 57.0-87.0 s, score 85 | Hype, laughter, and a reaction while matchmaking; not an in-game event |
+| Combined visual and audio evidence | Rocket League B | 14.8-45.6 s, score 90 | HUD goal plus laughter and speech |
 
 ## False positives and missed highlights
 
 - No clear false positive was found in the selected clips.
 - The Counter-strike 2 sample produced no clip, which is the desired result for
   ordinary gameplay with loud but uninteresting audio.
-- The Chained Together 2026.02.15 source has damaged H.264 frames. The visual
+- The Chained Together A source has damaged H.264 frames. The visual
   pass was skipped and the clip was found from audio evidence. Visual-only
   moments in that source may have been missed.
 - The Counter-strike 2 sample also reported one unreadable analysis window.

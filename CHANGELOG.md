@@ -4,6 +4,57 @@ All notable changes to Clipper are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Rust 1.0.0-preview.1
+
+- Added a Windows desktop workbench and command line with a shared Rust
+  engine. Quick scan uses audio and motion without a model. Optional local
+  analysis includes Qwen3.5 vision, Whisper speech and LFM3 reactions.
+- Added Vulkan for managed AI and per-codec hardware checks for AMD AMF,
+  NVIDIA NVENC and Intel Quick Sync. CPU fallback is available. See the
+  [tested hardware and AI results](docs/AI_STACK_AUDIT.md).
+- Review and search clips, trim or reset a suggestion, make manual cuts,
+  compare framing and choose which audio tracks to save. Activity shows
+  the actual encoder and duration. Check both edges of stream-copy cuts.
+- Align sound and picture to the recording clock. Precise cuts preserve
+  opening sound before the first picture and silence before a delayed track.
+  Check the number of exported tracks before saving the file.
+- Added a separate library, explicit 0.9 import, recovery for moved files,
+  a persistent queue and watched folders. The [preview](native/README.md)
+  does not replace the installed app or use the 0.9 update channel.
+
+### Python source since the 0.9.15 acceptance candidate
+
+- Keep audio review off after a refresh or restart when the user chose Off.
+  Show progress and cancellation for managed downloads, preserve the selected
+  model on failure and correct the links to the LFM3 and Gemma 4 licenses.
+- Fixed local web client initialization, keyboard access to the file picker,
+  stale results and cancellation. Explain where analysis samples go. Replace
+  unused padding and weight controls with minimum clip length and merge gap.
+- Respect display rotation and non-square pixels when making thumbnails,
+  analysis proxies, AI review sheets and resized clips. Analyze the first
+  audio track used for export, preserve delayed starts and exclude source
+  tags and chapters from cuts. Invalidate cached readings made from earlier
+  samples.
+- Keep vision requests on the chosen backend after a model restart. Refresh
+  cached judgments when the transcript, prompt or server changes. Handle
+  malformed confidence values and text such as `"false"` in AI replies.
+  Laughter or shouting alone no longer verifies a quotation.
+- Check cuts for missing audio, report a failed stream copy that retried on
+  CPU and allow cancellation while tracking a crop. Both editions use the
+  fast AAC coder for precise exports after two other coders stalled on
+  different generated timing tests with the pinned Windows FFmpeg 9.1 build.
+- These source changes are separate from the published 0.9.13 binaries.
+
+### Documentation and support
+
+- Compare editions on the download page and follow a generated recording
+  through review, trim, framing and export. The Python package has its own
+  setup instructions.
+- Replaced the retired service form with public bug reports and feature
+  requests that explain how to keep recordings and personal data private.
+
 ## [0.9.15] - 2026-12-12
 
 Unpublished full-installer acceptance candidate. This is not a public release

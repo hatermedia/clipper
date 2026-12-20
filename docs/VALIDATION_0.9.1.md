@@ -31,8 +31,8 @@ batch with Audio ears disabled:
 
 | File | Result |
 | --- | --- |
-| Desktop 2025.11.29, 90.3 s | 1 clip, no warnings |
-| Rocket League 2025.08.01, 73.9 s | 1 clip, no warnings |
+| Desktop capture, 90.3 s | 1 clip, no warnings |
+| Gameplay capture, 73.9 s | 1 clip, no warnings |
 
 Both files were analyzed by the same resident server, the run returned two
 clips total, and no low-VRAM warning or leftover `llama-server` process remained.

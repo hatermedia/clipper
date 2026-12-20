@@ -56,9 +56,9 @@ A local-first, AI-assisted highlight cutter for gameplay recordings. One folder
 of footage in, a flat list of scored clips out, cut with FFmpeg. No accounts, no
 telemetry, no Clipper-operated cloud service, no browser dependency.
 
-**Local is the default, not an absolute.** The bundled path runs entirely on the
-PC: bundled llama.cpp runtime, bundled models, Whisper, OCR, and FFmpeg. There is
-exactly one opt-in exception. The AI model picker offers **Connect local
+**Local by default.** The installed desktop app can download llama.cpp and a
+vision model. Analysis runs on the PC with Whisper, OCR and FFmpeg. The
+AI model picker also offers **Connect local
 server...**, which accepts an OpenAI-compatible base URL. If that URL is not on
 this PC or the local network, Clipper states that video frames, HUD crops,
 transcripts, and audio clips are sent to it, calls out a plain HTTP URL as
@@ -167,7 +167,7 @@ keyboard path, or a persisted setting.
   opt-in remote endpoint is a user-configured OpenAI-compatible AI server, used
   only after the explicit confirmation in `_connect_local_server`.
 - No browser dependency and no web view.
-- No third AI backend path invented for the desktop app. The bundled runtime
+- No third AI backend path invented for the desktop app. The managed runtime
   and one user-configured OpenAI-compatible server remain the only options.
 - No heuristic-only highlighting mode.
 

@@ -1,4 +1,8 @@
-# Clipper - Go-to-Market & Monetization Brief
+# Archived: Clipper market research
+
+Historical proposals from November 2026. The service pilot has ended.
+There are no paid tiers or footage intake service. Keep private recordings
+and links out of public issues. See the [current editions](../../README.md).
 
 *23 Nov 2026. Repo state: 0 stars, 0 forks, 5 commits, v0.1.0; `clipper-gg` is not on PyPI. Targets are planning numbers, not forecasts.*
 

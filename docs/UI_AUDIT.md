@@ -1,4 +1,8 @@
-# Clipper desktop UI audit
+# Clipper 0.9 desktop UI audit
+
+This is a historical report for the Python edition at the revisions below.
+The current source has since changed. Evidence directories are private and
+are shown relative to the audit workspace.
 
 Status: **after evidence recorded. UI gates pass on measured evidence; the
 performance gate is not passed.** This file records what the audited baseline
@@ -56,16 +60,12 @@ root.
 | paired comparator files | `harness-final` | `COMPARE-CORRECTED.md`, `PAIRS-CORRECTED.md`, `REPORT.md` |
 | before (paired offscreen, superseded) | `before-offscreen` | `PAIRED-METHOD.md` |
 
-Base root: `C:\Users\ADMIN\AppData\Local\Temp\opencode\clipper-ui-overhaul`. The
-earlier `before-offscreen`, `workspace`, `dialogs-after` and `monitor3` runs are
+The earlier `before-offscreen`, `workspace`, `dialogs-after` and `monitor3` runs are
 superseded by the calibrated pair and the corrected runs; they are kept only as
 history and none of them is acceptance evidence now.
 
-Representative after PNG paths use `**base**\` plus the relative path below,
-for example
-`C:\Users\ADMIN\AppData\Local\Temp\opencode\clipper-ui-overhaul\harness-final\after-corrected\1280x840-offscreen\main_highlights\08_window.png`.
-
-Representative after PNG paths, relative to the base root above:
+Representative after PNG paths. The `after-corrected` and `visible-corrected`
+folders are under `harness-final`:
 
 | State | Relative path |
 | --- | --- |
@@ -250,8 +250,8 @@ Representative baseline images, relative to the `before` root:
 
 ## 5. Commands
 
-Commands actually used for the recorded evidence. Every one ran from
-`C:\Users\ADMIN\clipper` with the repo venv.
+The recorded runs used the repository's virtual environment. Start at the
+repository root. The examples replace the private evidence root with `...`.
 
 Matched offscreen pair (baseline from the archived commit, after from the live
 tree). This is the like-for-like comparison:
@@ -294,10 +294,11 @@ Layout metrics across all three sizes, and the corrected functional captures:
 Performance, offscreen-only (the native phases are skipped, never passed):
 
 ```powershell
-cd C:\Users\ADMIN\AppData\Local\Temp\opencode\clipper-ui-overhaul\performance
+$python = (Resolve-Path .\.venv\Scripts\python.exe).Path
+cd ...\performance
 $env:PYTHONDONTWRITEBYTECODE = "1"
-C:\Users\ADMIN\clipper\.venv\Scripts\python.exe bench_runner.py --offscreen-only --samples 5 --out after.json
-C:\Users\ADMIN\clipper\.venv\Scripts\python.exe compare.py after.json
+& $python bench_runner.py --offscreen-only --samples 5 --out after.json
+& $python compare.py after.json
 ```
 
 `compare.py` exit codes: `0` only when every gate is measured and passing,

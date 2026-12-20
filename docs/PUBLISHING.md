@@ -6,10 +6,13 @@ It uses `native-` tags and has no installer or signed updater.
 
 ## Installed 0.9 edition
 
-Clipper ships two ways from the same version:
-
-- Windows installer and portable zip from GitHub Releases
-- Python wheel/sdist on PyPI as `clipper-gg`
+Use [GitHub Releases](https://github.com/hatermedia/clipper/releases) for
+the Windows installer and portable ZIP. Check the tag and actual assets:
+0.9.13 has no Python wheel or sdist attached. To install that Python version,
+use [the tagged source](INSTALL_0.9.md#build-from-source). The main branch
+can contain unpublished changes, and the separate `clipper-gg` listing on
+PyPI can lag behind. Publishing the Rust preview leaves both 0.9 channels
+unchanged.
 
 ## Before publishing
 
@@ -37,9 +40,12 @@ Clipper ships two ways from the same version:
    and one analysis. Verify Ollama is not installed or required.
 9. Build wheel/sdist with `python -m build`.
 10. Verify notices and license files are present in the payload.
-11. Verify every website, README, and release-note media reference points to
-    the current workflow demo and current GUI screenshots. Remove retired
-    screenshots and recordings instead of leaving stale promotional assets.
+11. Verify every public download and media link against the named edition.
+    The walkthrough shows the Rust preview on a generated recording. Use a
+    clean profile for 0.9 captures. Check each frame and file for usernames,
+    recording names, paths, transcripts and source metadata. Remove obsolete
+    media from `docs/` even if no page links to it. Test the walkthrough,
+    captions, keyboard navigation and missing-media states after publication.
 12. On NVIDIA hardware, verify live free-VRAM detection with no external
     workload, with a simulated external CUDA allocation, and with telemetry
     unavailable. Confirm that a full model does not start when free memory is
@@ -378,6 +384,11 @@ not push the tag first; if the tag workflow runs afterwards it sees the release
 already exists and stops, or refuses a compact-capable build.
 
 ## PyPI
+
+Treat a Python upload as a separate release decision. Check the description
+in the built wheel and sdist against [the Python package guide](../src/README.md).
+Use absolute public links there. Verify the target version and test both
+packages in clean environments before any upload.
 
 ```powershell
 python -m twine upload --repository pypi dist\clipper_gg-X.Y.Z-py3-none-any.whl dist\clipper_gg-X.Y.Z.tar.gz

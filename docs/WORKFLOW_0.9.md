@@ -1,10 +1,14 @@
 # Clipper 0.9 workflow
 
 Clipper 0.9 turns the detector into a complete local clipping workflow. This
-page documents the features in the published 0.9.0 Windows release.
+page describes the workflow introduced in 0.9.0. See the
+[0.9.13 installation guide](INSTALL_0.9.md) for the current stable packages.
 
-Everything here is local. The library, queue, notes, and evidence are JSON or
-text on this PC. Footage is never uploaded.
+The library, queue, notes and evidence live on this PC. Managed models run
+locally. If you configure a separate AI server, it can receive frames,
+HUD crops, transcripts and audio samples. Check its address and logging
+before scanning private recordings. For the separate Rust preview, see the
+[native guide](../native/README.md).
 
 ## Clip library
 
@@ -47,6 +51,11 @@ The export panel now has a **Format** picker and a **Name** template.
 
 NVENC is used when the installed FFmpeg build and driver can actually encode.
 Otherwise Clipper falls back to libx264 or libx265.
+
+Every 0.9 preset uses the first audio track if present. A stream copy can
+include earlier footage, and a failed copy can retry on CPU with re-encoding.
+Review both ends and listen to the exported file before sharing. See
+[the installation guide](INSTALL_0.9.md#privacy) for current source changes.
 
 The filename template supports:
 

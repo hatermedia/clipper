@@ -76,21 +76,21 @@ also installed into the normal per-user profile with `install_runtime` and
 
 ## Live AI scans
 
-Both scans used real NVIDIA DVR gameplay recordings, the bundled llama.cpp
+Both scans used real NVIDIA DVR gameplay recordings, the managed llama.cpp
 runtime, GPU analysis proxies, Whisper transcription, HUD OCR, and LFM3 ears.
 
 | Run | Source | Model | Time | Clip | Score | Peak VRAM |
 | --- | --- | --- | ---: | --- | ---: | ---: |
-| Lite | Rocket League 2025.08.01, 73.9 s | LFM3-Omni-2B | 82.6 s | 44.22-73.42 s | 85 | 4,087 MiB |
-| Standard | Desktop 2025.11.29, 90.3 s | MiniCPM-o 4.5 + LFM3 | 106.8 s | 14.8-45.59 s | 99 | 7,612 MiB |
+| Lite | Gameplay capture, 73.9 s | LFM3-Omni-2B | 82.6 s | 44.22-73.42 s | 85 | 4,087 MiB |
+| Standard | Desktop capture, 90.3 s | MiniCPM-o 4.5 + LFM3 | 106.8 s | 14.8-45.59 s | 99 | 7,612 MiB |
 
 Lite returned one clip with a HUD goal, 23 transcript lines, 2 HUD lines, a
 trusted sarcastic LFM3 reading, 6 reviewed windows, and one llama-server at a
 time. Peak used memory was 4,087 MiB; free memory returned to 8,977 MiB after
 shutdown.
 
-Standard returned one clip with `B997SCORED!`, 24 transcript lines, a HUD goal,
-trusted laughter and the line "We gotta win!", and 9 reviewed windows. The log
+Standard returned one clip with 24 transcript lines, a HUD goal, trusted
+laughter and 9 reviewed windows. The log
 showed the vision model being released before the ears pass and the audio model
 being released before the final edit. Peak used memory was 7,612 MiB, minimum
 free memory was 2,440 MiB, and only one llama-server was resident at a time.

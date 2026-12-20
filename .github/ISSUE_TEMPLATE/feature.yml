@@ -1,0 +1,21 @@
+name: Suggest a change
+description: Tell us what you want to do in Clipper and where you get stuck.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This issue will be public.** Keep footage, recording links, filenames, paths, transcripts, raw logs, scan JSON and personal details private.
+  - type: textarea
+    id: task
+    attributes:
+      label: What are you trying to do?
+      description: Mention which edition you use and the step that slows you down.
+    validations:
+      required: true
+  - type: textarea
+    id: change
+    attributes:
+      label: What would make that easier?
+      description: Describe the result you want and any workaround you use today.
+    validations:
+      required: true

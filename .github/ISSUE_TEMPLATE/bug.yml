@@ -1,0 +1,46 @@
+name: Report a problem
+description: Describe an installation, scan, playback or export problem.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **This report will be public.** Keep footage, recording links, filenames, paths, transcripts, raw logs, scan JSON and personal details private. Change identifying text in any error message. A short description or a way to recreate the problem with generated media is enough.
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Which edition did you use?
+      options:
+        - Windows installer or portable app (0.9)
+        - Rust preview (desktop)
+        - Rust preview (CLI)
+        - Python source or package (desktop, CLI or web)
+        - Website
+        - Other or unsure
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Clipper version and operating system
+      placeholder: "1.0.0-preview.1, Windows 11 x64"
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we reproduce it?
+      description: Include relevant settings. For media problems, mention the file type, resolution and audio track count if known.
+      placeholder: "Open a two-track MP4, select track 2 and choose a vertical H.264 export."
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+      description: For a missed highlight, describe the event and its approximate time. Include only redacted error text.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, driver and selected processor or encoder
+      description: Helpful for AI, playback or export problems. Leave blank if unrelated.
+      placeholder: "Radeon RX 7800 XT, Vulkan, AMD AMF (HEVC)"

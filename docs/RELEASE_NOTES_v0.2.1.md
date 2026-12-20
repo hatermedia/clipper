@@ -2,8 +2,6 @@
 
 GPU detection fix for the native app.
 
-![Clipper native desktop app](https://raw.githubusercontent.com/hatermedia/clipper/main/docs/media/desktop.png)
-
 **SHA-256 checksums:** [SHA256SUMS.txt](https://github.com/hatermedia/clipper/releases/download/v0.2.1/SHA256SUMS.txt)
 
 ## Why this release exists

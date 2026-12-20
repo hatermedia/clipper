@@ -63,7 +63,7 @@ fn main() -> Result<()> {
             let end = (start + f64::from(args.seconds)).min(info.duration);
             let now = Instant::now();
             let reading = tools
-                .sheet(&path, start, end, &job.stop)
+                .sheet(&path, &info, start, end, &job.stop)
                 .and_then(|sheet| service.review(&sheet, &settings.focus, &job.stop));
             // Test the text gate in isolation. The scanner also checks measured
             // motion for "play", score, overlap and per-file budget.
