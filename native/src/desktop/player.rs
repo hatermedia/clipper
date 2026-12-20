@@ -3,9 +3,9 @@
 use anyhow::{Result, bail};
 use clipper_core::{
     job::Stop,
-    media::{Tools, check_source},
+    media::Tools,
     model::Clip,
-    preview::{self, AUDIO_HZ, CHANNELS, FPS, Picture},
+    preview::{self, AUDIO_HZ, CHANNELS, FPS, Picture, Still},
 };
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
 use rodio::{OutputStream, OutputStreamBuilder, Sink, Source};
@@ -154,9 +154,10 @@ pub struct Player {
     pub position: f64,
     pub error: String,
     pub sound_note: String,
+    pub before_picture: Option<f64>,
     pub shown: u64,
     stop: Stop,
-    poster: Option<Receiver<Result<ColorImage>>>,
+    poster: Option<Receiver<Result<Still>>>,
     live: Option<Streaming>,
     device: Option<OutputStream>,
     workers: Vec<JoinHandle<()>>,
@@ -190,6 +191,7 @@ impl Player {
     pub fn clear(&mut self) {
         self.pause();
         self.texture = None;
+        self.before_picture = None;
         self.position = 0.;
         self.shown = 0;
         self.error.clear();
@@ -198,8 +200,8 @@ impl Player {
 
     pub fn still(&mut self, tools: &Tools, clip: &Clip, at: f64, ctx: &Context) {
         self.clear();
-        let seek = at.clamp(clip.start, (clip.end - 0.07).max(clip.start));
-        self.position = at.clamp(clip.start, clip.end);
+        let at = at.clamp(clip.start, clip.end);
+        self.position = at;
         self.stop = Stop::default();
         let stop = self.stop.clone();
         let tools = tools.clone();
@@ -208,15 +210,7 @@ impl Player {
         let (tx, rx) = mpsc::channel();
         self.poster = Some(rx);
         self.workers.push(thread::spawn(move || {
-            let result = (|| {
-                check_source(&clip.source, &clip.media)?;
-                let bytes = tools.frame(&clip.source, seek, &stop)?;
-                let image = image::load_from_memory(&bytes)?.into_rgb8();
-                Ok(ColorImage::from_rgb(
-                    [image.width() as usize, image.height() as usize],
-                    &image,
-                ))
-            })();
+            let result = preview::still(&tools, &clip, at, &stop);
             if tx.send(result).is_ok() {
                 ctx.request_repaint();
             }
@@ -236,6 +230,7 @@ impl Player {
         self.pause();
         self.error.clear();
         self.sound_note.clear();
+        self.before_picture = None;
         self.shown = 0;
         let from = if at >= clip.end - 0.05 {
             clip.start
@@ -309,7 +304,10 @@ impl Player {
                 Ok(image) => {
                     self.poster = None;
                     match image {
-                        Ok(frame) => self.upload(ctx, frame),
+                        Ok(Still::Frame(frame)) => {
+                            self.upload(ctx, ColorImage::from_rgb(frame.size, &frame.rgb));
+                        }
+                        Ok(Still::BeforePicture(first)) => self.before_picture = Some(first),
                         Err(e) => self.error = format!("{e:#}"),
                     }
                 }

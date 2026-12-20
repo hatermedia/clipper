@@ -120,7 +120,7 @@ fn audio(
         settings.track + 1,
         info.audio_tracks
     );
-    let mut cmd = tools.audio(path, settings.track, 0., info.duration);
+    let mut cmd = tools.audio(path, info, settings.track, 0., info.duration);
     cmd.args(["-f", "s16le", "pipe:1"]);
     let limit = (info.duration * HZ).ceil() as usize + 4;
     let timeout = Duration::from_secs((info.duration as u64 * 2).max(90));

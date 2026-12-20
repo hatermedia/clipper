@@ -221,8 +221,12 @@ impl Default for Export {
 #[serde(default)]
 pub struct Media {
     pub duration: f64,
+    /// Seconds to the first picture. Older reviews do not store this value.
+    pub video_start: Option<f64>,
+    /// Coded size. Rotation is applied by FFmpeg before preview and resizing.
     pub width: u32,
     pub height: u32,
+    pub rotation_degrees: i16,
     /// The number of streams, or a lower bound when 0.9 supplied only has_audio.
     pub audio_tracks: usize,
     pub audio_tracks_known: bool,
@@ -232,6 +236,31 @@ pub struct Media {
 }
 
 impl Media {
+    pub(crate) fn needs_probe(&self) -> bool {
+        !self.audio_tracks_known || self.video_start.is_none()
+    }
+
+    pub(crate) fn first_picture(&self) -> f64 {
+        self.video_start.unwrap_or_default()
+    }
+
+    pub(crate) fn check_video_end(&self, end: f64) -> Result<()> {
+        ensure!(
+            end > self.first_picture(),
+            "Extend the cut past the first video frame at {:.2} s.",
+            self.first_picture()
+        );
+        Ok(())
+    }
+
+    pub fn oriented_size(&self) -> (u32, u32) {
+        if self.rotation_degrees.rem_euclid(180) == 90 {
+            (self.height, self.width)
+        } else {
+            (self.width, self.height)
+        }
+    }
+
     /// Unknown counts go through the same strict stream map as probed files.
     pub fn can_select_audio(&self, index: usize) -> bool {
         index < 32 && (!self.audio_tracks_known || index < self.audio_tracks)
@@ -324,6 +353,7 @@ impl Clip {
             end - start >= 0.1 - 1e-9,
             "End must be at least 0.1 seconds after start."
         );
+        self.media.check_video_end(end)?;
         let peak = self.original().peak;
         ensure!(
             self.engine == MANUAL_ENGINE || (start..=end).contains(&peak),
@@ -350,7 +380,8 @@ impl Clip {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.range().valid(self.media.duration)
+            (0.0..=self.media.duration).contains(&self.media.first_picture())
+                && self.range().valid(self.media.duration)
                 && self.original_range.is_none_or(|original| {
                     original.valid(self.media.duration)
                         && (self.engine == MANUAL_ENGINE || original.peak == self.peak)

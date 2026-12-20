@@ -2,7 +2,7 @@
 //! name. An encoder can fail after a successful probe (busy driver, bad size).
 use crate::hardware::{Capabilities, Codec, encode_args};
 use crate::job::{self, Job};
-use crate::media::{Tools, check_source, seconds};
+use crate::media::{AUDIO_SYNC, Tools, check_source, fit_picture, picture_intro, seconds, seek};
 use crate::model::{Clip, Export, Format, Framing, Hardware, Scan, clock, label};
 use crate::storage::Profile;
 use anyhow::{Context, Result, bail, ensure};
@@ -17,6 +17,9 @@ use tempfile::{Builder, TempPath};
 pub struct Output {
     pub path: PathBuf,
     pub encoder: String,
+    /// Measured container duration, which can exceed the selected range
+    /// when stream copy starts at an earlier keyframe.
+    pub duration: f64,
     pub warning: String,
     pub subtitles: Option<PathBuf>,
 }
@@ -369,12 +372,17 @@ pub fn video_filter(clip: &Clip, options: &Export) -> String {
     };
     if options.framing == Framing::Fit {
         return format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1"
+            "{},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+            fit_picture(w, h)
         );
     }
+    // Crop in coded pixels, accounting for how wide each pixel is when
+    // displayed. Scaling the crop to the output then makes pixels square.
+    // The input clock and any black intro already make t relative to the cut.
+    // Resetting timestamps here could include pictures after the selected end.
     let focus = focus_expr(clip, options.framing);
     format!(
-        "setpts=PTS-STARTPTS,crop=w='trunc(min(iw,ih*{w}/{h})/2)*2':h='trunc(min(ih,iw*{h}/{w})/2)*2':x='clip(iw*({focus})-ow/2,0,iw-ow)':y='(ih-oh)/2',scale={w}:{h}:flags=bicubic,setsar=1"
+        "crop=w='max(2,trunc(min(iw,ih*{w}/{h}/sar)/2)*2)':h='max(2,trunc(min(ih,iw*{h}/{w}*sar)/2)*2)':x='clip(iw*({focus})-ow/2,0,iw-ow)':y='(ih-oh)/2',scale={w}:{h}:flags=bicubic,setsar=1"
     )
 }
 
@@ -385,7 +393,7 @@ fn attempt(
     hw: Hardware,
     path: &Path,
     job: &Job,
-) -> Result<(TempPath, String)> {
+) -> Result<(TempPath, String, f64)> {
     let ext = path
         .extension()
         .context("Missing file extension")?
@@ -396,15 +404,8 @@ fn attempt(
         .tempfile_in(path.parent().context("Choose an output folder")?)?
         .into_temp_path();
     let mut cmd = tools.ff();
-    cmd.args([
-        "-y",
-        "-progress",
-        "pipe:1",
-        "-ss",
-        &seconds(clip.start),
-        "-threads",
-        "4",
-    ]);
+    cmd.args(["-y", "-progress", "pipe:1", "-threads", "4"]);
+    let extra = seek(&mut cmd, &clip.media, clip.start);
     Tools::input(&mut cmd, &clip.source);
     cmd.args([
         "-t",
@@ -412,6 +413,8 @@ fn attempt(
         "-map",
         "0:V:0",
         "-map_metadata",
+        "-1",
+        "-map_metadata:s",
         "-1",
         "-map_chapters",
         "-1",
@@ -425,16 +428,34 @@ fn attempt(
     }
     let encoder = if options.format == Format::Copy {
         cmd.args(["-c", "copy", "-avoid_negative_ts", "make_zero"]);
+        if extra > 0. {
+            // Discard earlier audio, but keep the first keyframe even if
+            // its decode timestamp falls just before the presentation time.
+            cmd.args(["-copypriorss:v", "1", "-copypriorss:a", "0"]);
+        }
         "copy"
     } else {
         let codec = options.codec();
-        cmd.args(["-vf", &video_filter(clip, options)]);
+        let intro = picture_intro(&clip.media, clip.start);
+        cmd.args(["-vf", &format!("{intro}{}", video_filter(clip, options))]);
         encode_args(&mut cmd, codec, hw, options.quality);
         if codec == Codec::Hevc {
             cmd.args(["-tag:v", "hvc1"]);
         }
-        if !options.mute {
-            cmd.args(["-c:a", "aac", "-b:a", "192k"]);
+        if !options.mute && clip.media.audio_tracks > 0 {
+            // With the pinned FFmpeg 9.1 build, NMR stalled on delayed
+            // 44.1 kHz mono and twoloop on a tone before the first picture.
+            // Fast completed both timing fixtures.
+            cmd.args([
+                "-af",
+                AUDIO_SYNC,
+                "-c:a",
+                "aac",
+                "-aac_coder",
+                "fast",
+                "-b:a",
+                "192k",
+            ]);
         }
         cmd.args(["-movflags", "+faststart"]);
         codec.name(hw)
@@ -471,7 +492,8 @@ fn attempt(
     };
     ensure!(
         verified.audio_tracks == expected,
-        "The exported audio track count is incorrect"
+        "Audio tracks in the cut: expected {expected}, found {}. Check whether the selected tracks cover this time. Try a precise cut or choose No audio.",
+        verified.audio_tracks
     );
     if let Some((w, h)) = options.format.dimensions() {
         ensure!(
@@ -485,7 +507,7 @@ fn attempt(
             "The exported duration is incorrect. Check the source file."
         );
     }
-    Ok((temp, encoder.into()))
+    Ok((temp, encoder.into(), verified.duration))
 }
 
 pub fn render(
@@ -500,10 +522,9 @@ pub fn render(
     clip.validate()?;
     check_source(&clip.source, &clip.media)?;
     options.validate()?;
-    // 0.9 saved file size but no stream count. Probe the original, without
-    // mutating the imported review, before choosing an encoder or writing.
+    // Recover missing timing and stream counts without rewriting old reviews.
     let mut probed;
-    let clip = if !clip.media.audio_tracks_known {
+    let clip = if clip.media.needs_probe() {
         probed = clip.clone();
         probed.media = tools.probe(&clip.source, &job.stop)?;
         probed.validate()?;
@@ -512,6 +533,7 @@ pub fn render(
         clip
     };
     options.check_audio(clip)?;
+    clip.media.check_video_end(clip.end)?;
     let name = filename(clip, index, options)?;
     fs::create_dir_all(&options.folder).context("Could not create the export folder")?;
     let path = options.folder.canonicalize()?.join(name);
@@ -531,7 +553,7 @@ pub fn render(
             options.hardware.label()
         );
     }
-    let (temp, encoder) = match attempt(tools, clip, options, hw, &path, job) {
+    let (temp, encoder, duration) = match attempt(tools, clip, options, hw, &path, job) {
         Err(err) if hw != Hardware::Cpu => {
             job.check()?;
             warning = format!("{} export failed. Used CPU. {err}", hw.label());
@@ -543,6 +565,13 @@ pub fn render(
     job.check()?;
     check_source(&clip.source, &clip.media)?;
     let path = publish(temp, &path)?;
+    if options.format == Format::Copy && (duration - clip.duration()).abs() > 0.5 {
+        warning = format!(
+            "{}: lossless cut is {duration:.2} s for a {:.2} s selection. Check the edges before sharing. Choose H.264 or HEVC for precise timing.",
+            label(&path),
+            clip.duration()
+        );
+    }
     let mut subtitles = None;
     if options.subtitles {
         let result = write_srt(clip, &path);
@@ -559,6 +588,7 @@ pub fn render(
     Ok(Output {
         path,
         encoder,
+        duration,
         warning,
         subtitles,
     })

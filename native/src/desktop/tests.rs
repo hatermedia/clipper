@@ -297,6 +297,33 @@ fn preview_never_replaces_the_selected_scan_track_with_the_first_stream() {
 }
 
 #[test]
+fn audio_only_opening_is_explained_and_cannot_be_saved_as_a_cut() {
+    let mut screen = Screen::review();
+    screen.app.scan.as_mut().unwrap().clips[0].media.video_start = Some(3.);
+    screen.click("Trim clip");
+    screen.app.tools = Some(Tools {
+        ffmpeg: "ffmpeg".into(),
+        ffprobe: "ffprobe".into(),
+    });
+    screen.app.player.before_picture = Some(3.);
+    screen.app.player.position = 2.5;
+    let tree = screen.key(Key::O, Modifiers::NONE);
+    assert!(widget(&tree, "Save trim").is_disabled());
+    assert!(widget(&tree, "Play range").is_disabled());
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.value()
+            .is_some_and(|v| v.contains("Before the first picture"))
+    }));
+    screen.key(Key::S, Modifiers::COMMAND);
+    assert!(screen.app.draft.is_some());
+    assert_eq!(screen.app.current().unwrap().end, 6.);
+    screen.app.player.position = 3.5;
+    let tree = screen.key(Key::O, Modifiers::NONE);
+    assert!(!widget(&tree, "Save trim").is_disabled());
+    assert!(!widget(&tree, "Play range").is_disabled());
+}
+
+#[test]
 fn trim_edit_previews_the_range_and_preserves_notes_history_and_keep_state() {
     let mut screen = Screen::review();
     let scan = screen.app.scan.as_mut().unwrap();
@@ -583,6 +610,7 @@ fn an_export_history_conflict_keeps_paths_available_for_recovery() {
         outputs: vec![clipper_core::export::Output {
             path: path.clone(),
             encoder: "copy".into(),
+            duration: 7.64,
             warning: String::new(),
             subtitles: None,
         }],
@@ -597,6 +625,14 @@ fn an_export_history_conflict_keeps_paths_available_for_recovery() {
         Ok(Outcome::Export(Box::new(edited), report)),
     );
     assert!(screen.app.save_error.contains("Export history"));
+    assert!(
+        screen
+            .app
+            .notice
+            .details
+            .iter()
+            .any(|line| { line.contains("copy · 7.64 s") && line.contains("exported.mp4") })
+    );
     assert!(screen.app.dirty_since.is_some());
     screen.click("Save a copy");
     assert!(screen.app.save_error.is_empty());

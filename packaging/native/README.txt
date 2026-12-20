@@ -14,8 +14,10 @@ https://github.com/hatermedia/clipper/releases/tag/v0.9.13
    Ctrl+E opens export settings. Check the folder, clip count and audio.
    All tracks may include chat or your microphone. Muting playback affects
    only the preview. Check any separate subtitle file before sharing it.
-5. Choose a precise cut format for exact boundaries. Lossless cut uses
-   stream copy and can include footage from an earlier keyframe.
+5. Choose H.264 or HEVC for precise timing. Lossless cut uses stream copy
+   and can include footage from an earlier keyframe. Review both ends.
+   When sound starts before the picture, precise cuts show black until
+   the first frame. Include at least one video frame in the selection.
 
 Hardware > Test hardware checks the available encoders. AMD AMF, NVIDIA
 NVENC and Intel Quick Sync are checked separately for H.264 and HEVC.
@@ -28,7 +30,7 @@ used by an optional component may require the Microsoft Visual C++ x64
 Redistributable: https://aka.ms/vc14/vc_redist.x64.exe
 
 Managed analysis runs locally. Setup contacts the component distributors.
-Local server mode sends sampled frames and preference text to your chosen
+Local server mode sends sampled frames and focus text to your chosen
 loopback server. That software may forward data. Check its configuration.
 
 Portable refers to the executables. Preferences, scans, queue and downloads

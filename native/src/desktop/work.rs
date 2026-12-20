@@ -75,7 +75,9 @@ pub fn source(tools: &Tools, file: PathBuf, job: &Job) -> Result<Clip> {
     let info = tools.probe(&file, &job.stop)?;
     let duration = info.duration;
     let mut video = scan::manual(file, info, 0., duration)?;
-    video.peak = (duration * 0.1).min(2.);
+    video.peak = (duration * 0.1)
+        .min(2.)
+        .max(video.media.video_start.unwrap_or_default());
     Ok(video)
 }
 
@@ -129,10 +131,13 @@ pub fn relink(
     {
         job.check()?;
         let old = &clip.media;
+        // Some 0.9 probes already swapped width and height for rotated files.
+        let size_matches = (old.width == 0 || old.width == media.width)
+            && (old.height == 0 || old.height == media.height);
+        let imported_rotation = scan.imported && (old.width, old.height) == media.oriented_size();
         ensure!(
             (old.size_bytes == 0 || old.size_bytes == media.size_bytes)
-                && (old.width == 0 || old.width == media.width)
-                && (old.height == 0 || old.height == media.height)
+                && (size_matches || imported_rotation)
                 && (old.duration - media.duration).abs() <= 0.1
                 && clip.end <= media.duration + 0.02,
             "The file does not match the recorded size, resolution or duration. Choose the original recording or scan the new file separately."

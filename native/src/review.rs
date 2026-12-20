@@ -445,6 +445,11 @@ pub(crate) fn select(
             start = (peak - 0.5).max(0.);
             end = (peak + 0.5).min(info.duration);
         }
+        // An earlier sound can be a highlight if the cut also has picture.
+        // Do not use a slot for a range that cannot be exported as video.
+        if end <= info.first_picture() {
+            continue;
+        }
         let duplicate = kept.iter().any(|other| {
             let overlap = end.min(other.end) - start.max(other.start);
             (peak - other.peak).abs() < 1.5 || overlap > (end - start).min(other.duration()) * 0.42
@@ -604,6 +609,36 @@ mod tests {
         assert_eq!(clips[1].peak, 13.);
         assert_eq!(clips[2].end, 50.);
         assert!(clips.iter().all(|c| c.keep && c.validate().is_ok()));
+    }
+    #[test]
+    fn a_sound_before_the_first_picture_needs_a_visible_cut() {
+        let settings = Detection {
+            before: 1.,
+            after: 2.,
+            limit: 1,
+            ..Default::default()
+        };
+        let media = Media {
+            duration: 20.,
+            video_start: Some(10.),
+            ..Default::default()
+        };
+        let mut track = Track {
+            ticks: vec![Tick::default(); 40],
+            duration: media.duration,
+        };
+        track.ticks[3].audio = 1.;
+        track.ticks[18].audio = 0.9;
+        let clips = select(
+            quick(&track, &settings),
+            Path::new("game.mp4"),
+            &media,
+            &settings,
+            &track,
+            &[],
+        );
+        assert_eq!(clips.len(), 1);
+        assert_eq!((clips[0].peak, clips[0].end), (9.25, 11.25));
     }
     #[test]
     fn speech_and_ears_need_support() {

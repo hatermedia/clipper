@@ -15,6 +15,78 @@ pub const EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "mts", "m2ts", "flv",
 ];
 
+/// PCM has no timestamps. Preserve gaps, including a delayed first packet,
+/// relative to the requested seek. Use the same clock for analysis, playback
+/// and re-encoding, with a separate filter for each mapped audio stream.
+pub(crate) const AUDIO_SYNC: &str = "aresample=async=1000:first_pts=0";
+
+fn video_start(format: &Value, video: &Value, duration: f64) -> f64 {
+    let start = |v: &Value| {
+        v["start_time"]
+            .as_str()?
+            .parse::<f64>()
+            .ok()
+            .filter(|t| t.is_finite())
+    };
+    match (start(format), start(video)) {
+        (Some(origin), Some(first)) if (0.0..=duration).contains(&(first - origin)) => {
+            first - origin
+        }
+        _ => 0.,
+    }
+}
+
+/// Demuxer seeking, even to zero, can jump to the first video keyframe and
+/// discard earlier sound. Before that frame, read from the beginning and
+/// shift both tracks together. Return the extra input time to read.
+pub(crate) fn seek(cmd: &mut Command, media: &Media, at: f64) -> f64 {
+    if at <= 0. {
+        return 0.;
+    }
+    if at < media.first_picture() {
+        cmd.args(["-itsoffset", &format!("-{}", seconds(at))]);
+        return at;
+    }
+    cmd.args(["-ss", &seconds(at)]);
+    0.
+}
+
+/// A raw frame pipe has no timestamps, and an MP4 with no audio would
+/// otherwise lose its leading gap. Only rebase the first picture when we
+/// also insert the measured gap. Ordinary seeks keep the decoder's clock.
+pub(crate) fn picture_intro(media: &Media, at: f64) -> String {
+    if media.first_picture() > at {
+        format!(
+            "setpts=PTS-STARTPTS,tpad=start_duration={}:color=black,",
+            seconds(media.first_picture() - at)
+        )
+    } else {
+        String::new()
+    }
+}
+
+/// Fit the displayed picture into an even, square-pixel box. The coded
+/// dimensions alone can squeeze anamorphic recordings. Use the display
+/// aspect after FFmpeg's autorotation and keep older FFmpeg builds usable.
+pub(crate) fn fit_picture(w: u32, h: u32) -> String {
+    format!(
+        "scale=w='max(2,2*round(min({w},{h}*dar)/2))':h='max(2,2*round(min({h},{w}/dar)/2))',setsar=1"
+    )
+}
+
+fn rotation_degrees(video: &Value) -> i16 {
+    // Prefer the display matrix, including an explicit zero, to a legacy tag.
+    video["side_data_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|side| &side["rotation"])
+        .chain([&video["tags"]["rotate"]])
+        .filter_map(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+        .find(|angle| angle.is_finite())
+        .map_or(0, |angle| (angle.round() % 360.) as i16)
+}
+
 pub fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|s| s.to_str())
@@ -215,7 +287,7 @@ impl Tools {
         local_file(path)?;
         let mut cmd = job::command(&self.ffprobe);
         cmd.args(["-v", "error", "-protocol_whitelist", "file,pipe", "-show_entries",
-            "format=duration:stream=codec_type,codec_name,width,height,duration:stream_disposition=attached_pic",
+            "format=duration,start_time:stream=codec_type,codec_name,width,height,duration,start_time:stream_disposition=attached_pic:stream_side_data=rotation:stream_tags=rotate",
             "-of", "json", "-i"]).arg(path);
         let json: Value = serde_json::from_slice(&job::capture(&mut cmd, stop, 30, 2 << 20)?)?;
         let streams = json["streams"].as_array().context("No media streams")?;
@@ -238,8 +310,10 @@ impl Tools {
         ensure!(width > 0 && height > 0, "Missing video dimensions");
         Ok(Media {
             duration,
+            video_start: Some(video_start(&json["format"], video, duration)),
             width,
             height,
+            rotation_degrees: rotation_degrees(video),
             size_bytes,
             modified_ms,
             audio_tracks: streams
@@ -262,7 +336,7 @@ impl Tools {
             "-frames:v",
             "1",
             "-vf",
-            "scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+            &fit_picture(960, 540),
             "-q:v",
             "3",
             "-c:v",
@@ -283,22 +357,29 @@ impl Tools {
     /// One bounded decode per window. Pin the first sample to time zero: after
     /// a seek between frames, rounding the first positive PTS up otherwise
     /// skips an entire sample interval (two seconds for a typical sheet).
-    pub fn sheet(&self, path: &Path, start: f64, end: f64, stop: &Stop) -> Result<Vec<u8>> {
+    pub fn sheet(
+        &self,
+        path: &Path,
+        media: &Media,
+        start: f64,
+        end: f64,
+        stop: &Stop,
+    ) -> Result<Vec<u8>> {
         local_file(path)?;
+        ensure!(
+            end > media.first_picture(),
+            "No picture during this review window"
+        );
         let length = (end - start).max(0.1);
         let filter = format!(
-            "fps={:.8}:start_time=0:round=up,scale=416:234:force_original_aspect_ratio=decrease,pad=416:234:(ow-iw)/2:(oh-ih)/2,setsar=1,tile=3x2:nb_frames=6:padding=2:color=black",
-            6. / length
+            "{}fps={:.8}:start_time=0:round=up,{},pad=416:234:(ow-iw)/2:(oh-ih)/2,tile=3x2:nb_frames=6:padding=2:color=black",
+            picture_intro(media, start),
+            6. / length,
+            fit_picture(416, 234)
         );
         let mut cmd = self.ff();
-        cmd.args([
-            "-ss",
-            &seconds(start),
-            "-t",
-            &seconds(length),
-            "-threads",
-            "4",
-        ]);
+        let extra = seek(&mut cmd, media, start);
+        cmd.args(["-t", &seconds(length + extra), "-threads", "4"]);
         Self::input(&mut cmd, path);
         cmd.args([
             "-map",
@@ -320,21 +401,27 @@ impl Tools {
         Ok(data)
     }
 
-    pub fn audio(&self, path: &Path, track: usize, start: f64, length: f64) -> Command {
+    pub fn audio(
+        &self,
+        path: &Path,
+        media: &Media,
+        track: usize,
+        start: f64,
+        length: f64,
+    ) -> Command {
         let mut cmd = self.ff();
-        cmd.args([
-            "-ss",
-            &seconds(start),
-            "-t",
-            &seconds(length),
-            "-threads",
-            "2",
-        ]);
+        let extra = seek(&mut cmd, media, start);
+        cmd.args(["-t", &seconds(length + extra), "-threads", "2"]);
         Self::input(&mut cmd, path);
         cmd.args([
+            // Bound the resampled output as well as the input packets.
+            "-t",
+            &seconds(length),
             "-map",
             &format!("0:a:{track}"),
             "-vn",
+            "-af",
+            AUDIO_SYNC,
             "-ac",
             "1",
             "-ar",
@@ -353,6 +440,41 @@ pub fn seconds(n: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_picture_uses_the_container_clock_and_ignores_bad_values() {
+        let origin = serde_json::json!({"start_time": "120.750"});
+        let video = |start| serde_json::json!({"start_time":start});
+        assert_eq!(video_start(&origin, &video("121.25"), 4.), 0.5);
+        for start in ["N/A", "NaN", "inf", "119", "130"] {
+            assert_eq!(video_start(&origin, &video(start), 4.), 0.);
+        }
+        assert_eq!(video_start(&Value::Null, &video("2"), 4.), 0.);
+    }
+
+    #[test]
+    fn display_matrix_overrides_rotation_tags_including_explicit_zero() {
+        let mut data = serde_json::json!({"tags":{"rotate": "-90.0"}});
+        assert_eq!(rotation_degrees(&data), -90);
+        data["side_data_list"] = serde_json::json!([{}, {"rotation": 0}]);
+        assert_eq!(rotation_degrees(&data), 0);
+        data["side_data_list"][1]["rotation"] = serde_json::json!(90);
+        assert_eq!(rotation_degrees(&data), 90);
+        for (angle, size) in [
+            (-90, (720, 1280)),
+            (90, (720, 1280)),
+            (270, (720, 1280)),
+            (180, (1280, 720)),
+        ] {
+            let media = Media {
+                width: 1280,
+                height: 720,
+                rotation_degrees: angle,
+                ..Default::default()
+            };
+            assert_eq!(media.oriented_size(), size);
+        }
+    }
+
     #[test]
     fn recursive_scan_deduplicates_excludes_destination_and_ignores_staging() {
         let root = tempfile::tempdir().unwrap();

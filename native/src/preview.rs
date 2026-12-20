@@ -2,8 +2,8 @@
 //! source position and the same end point. No temporary media files are needed.
 use crate::{
     job::{self, Stop},
-    media::{Tools, check_source, seconds},
-    model::Clip,
+    media::{AUDIO_SYNC, Tools, check_source, fit_picture, picture_intro, seconds, seek},
+    model::{Clip, Media},
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -22,18 +22,56 @@ pub struct Picture {
     pub rgb: Vec<u8>,
 }
 
-fn input(tools: &Tools, clip: &Clip, at: f64) -> Result<Command> {
+fn recording(tools: &Tools, clip: &Clip, stop: &Stop) -> Result<Media> {
     clip.validate()?;
+    check_source(&clip.source, &clip.media)?;
+    // Older reviews can lack picture timing even when the track count is known.
+    if clip.media.needs_probe() {
+        tools.probe(&clip.source, stop)
+    } else {
+        Ok(clip.media.clone())
+    }
+}
+
+pub enum Still {
+    Frame(Picture),
+    BeforePicture(f64),
+}
+
+/// A single-frame decoder returns the first available frame *after* a seek.
+/// During an audio intro that would display a future picture at the cursor.
+pub fn still(tools: &Tools, clip: &Clip, at: f64, stop: &Stop) -> Result<Still> {
+    let media = recording(tools, clip, stop)?;
+    ensure!(
+        (clip.start..=clip.end).contains(&at),
+        "Seek within the selected clip"
+    );
+    let first = media.first_picture();
+    if at < first || clip.end <= first {
+        return Ok(Still::BeforePicture(first));
+    }
+    let seek = at.min((clip.end - 0.07).max(first).max(clip.start));
+    let bytes = tools.frame(&clip.source, seek, stop)?;
+    let image = image::load_from_memory(&bytes)?.into_rgb8();
+    Ok(Still::Frame(Picture {
+        number: 0,
+        size: [image.width() as usize, image.height() as usize],
+        rgb: image.into_raw(),
+    }))
+}
+
+fn input(tools: &Tools, clip: &Clip, at: f64, stop: &Stop) -> Result<(Command, Media)> {
     ensure!(
         (clip.start..clip.end).contains(&at),
         "Seek within the selected clip"
     );
-    check_source(&clip.source, &clip.media)?;
+    let media = recording(tools, clip, stop)?;
     let mut cmd = tools.ff();
-    cmd.args(["-ss", &seconds(at), "-threads", "3"]);
+    seek(&mut cmd, &media, at);
+    cmd.args(["-threads", "3"]);
     Tools::input(&mut cmd, &clip.source);
     cmd.args(["-t", &seconds(clip.end - at)]);
-    Ok(cmd)
+    Ok((cmd, media))
 }
 
 fn timeout(clip: &Clip, at: f64) -> Duration {
@@ -73,11 +111,25 @@ pub fn video(
     stop: &Stop,
     mut emit: impl FnMut(Picture) -> Result<()> + Send,
 ) -> Result<()> {
-    let mut cmd = input(tools, clip, at)?;
+    let (mut cmd, media) = input(tools, clip, at, stop)?;
+    media.check_video_end(clip.end)?;
     cmd.args([
-        "-map", "0:V:0", "-an", "-vf",
-        &format!("fps={FPS}:start_time=0,scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"),
-        "-pix_fmt", "rgb24", "-c:v", "ppm", "-f", "image2pipe", "pipe:1",
+        "-map",
+        "0:V:0",
+        "-an",
+        "-vf",
+        &format!(
+            "{}fps={FPS}:start_time=0,{}",
+            picture_intro(&media, at),
+            fit_picture(960, 540)
+        ),
+        "-pix_fmt",
+        "rgb24",
+        "-c:v",
+        "ppm",
+        "-f",
+        "image2pipe",
+        "pipe:1",
     ]);
     job::stream(&mut cmd, stop, timeout(clip, at), |out| {
         let mut reader = BufReader::with_capacity(128 * 1024, out);
@@ -107,13 +159,13 @@ pub fn audio(
         clip.media.can_select_audio(track),
         "Missing preview audio track"
     );
-    let mut cmd = input(tools, clip, at)?;
+    let (mut cmd, _) = input(tools, clip, at, stop)?;
     cmd.args([
         "-map",
         &format!("0:a:{track}"),
         "-vn",
         "-af",
-        "aresample=async=1000:first_pts=0",
+        AUDIO_SYNC,
         "-ac",
         &CHANNELS.to_string(),
         "-ar",

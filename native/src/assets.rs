@@ -276,11 +276,12 @@ impl Package {
             ),
             Self::Model(Vision::Lite) => (
                 "LFM Open License v1.0",
-                "https://ollama.com/library/lfm3-omni",
+                "https://huggingface.co/LiquidAI/LFM3-Omni-2B/blob/481be81f08f3a8f6bec402b3f413a8f07fa9f660/LICENSE",
             ),
-            Self::Model(Vision::Gemma) => {
-                ("Gemma Terms of Use", "https://ai.google.dev/gemma/terms")
-            }
+            Self::Model(Vision::Gemma) => (
+                "Apache-2.0",
+                "https://ai.google.dev/gemma/docs/gemma_4_license",
+            ),
             Self::Model(Vision::Standard) => (
                 "Apache-2.0",
                 "https://huggingface.co/openbmb/MiniCPM-o-4_5-gguf",
@@ -945,6 +946,20 @@ mod tests {
                 assert!(f.sha.bytes().all(|b| b.is_ascii_hexdigit()));
             }
         }
+    }
+    #[test]
+    fn registry_model_metadata_links_to_the_matching_license() {
+        let gemma = Package::Model(Vision::Gemma);
+        assert_eq!(
+            gemma.terms(),
+            (
+                "Apache-2.0",
+                "https://ai.google.dev/gemma/docs/gemma_4_license"
+            )
+        );
+        let (name, link) = Package::Model(Vision::Lite).terms();
+        assert_eq!(name, "LFM Open License v1.0");
+        assert!(link.ends_with("/LICENSE"));
     }
     #[test]
     fn each_runtime_verifies_its_own_executable_and_libraries() {

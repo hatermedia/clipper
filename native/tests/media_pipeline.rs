@@ -5,7 +5,7 @@ use clipper_core::{
     hardware::Capabilities,
     job::{self, Job, Stop},
     media::{self, Tools},
-    model::{Clip, Detection, Export, Format, Hardware, Line, Mode, Scan},
+    model::{Clip, Detection, Export, Format, Framing, Hardware, Line, Mode, Scan},
     preview, scan,
     storage::Profile,
     workflow::Request,
@@ -107,6 +107,450 @@ fn preview_uses_the_same_seek_and_end_for_sound_and_picture() -> Result<()> {
     Ok(())
 }
 
+fn preview_onset(
+    tools: &Tools,
+    clip: &Clip,
+    track: usize,
+    at: f64,
+    stop: &Stop,
+) -> Result<Option<f64>> {
+    let mut samples = Vec::new();
+    preview::audio(tools, clip, track, at, stop, |packet| {
+        samples.extend(packet);
+        Ok(())
+    })?;
+    let rate = f64::from(preview::AUDIO_HZ) * f64::from(preview::CHANNELS);
+    assert!((samples.len() as f64 / rate - (clip.end - at)).abs() < 0.025);
+    Ok(samples
+        .iter()
+        .position(|v| v.abs() > 0.02)
+        .map(|i| i as f64 / rate))
+}
+
+#[test]
+fn delayed_audio_stays_on_the_video_clock_through_analysis_preview_and_export() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let profile = Profile::isolated(root.path().join("profile"));
+    let job = Job::default();
+    let source = root.path().join("late microphone.mkv");
+    let mut cmd = tools.ff();
+    // The tone is 2.1s into the audio stream, which starts 3s into the video.
+    // There are no audio packets at all during the first three seconds.
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:size=320x180:rate=12:duration=12",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=800:sample_rate=16000:duration=9",
+        "-af",
+        "volume=0:enable='not(between(t,2.05,2.37))',asetpts=PTS+3/TB",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-preset",
+        "ultrafast",
+        "-c:a",
+        "pcm_s16le",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let options = Export {
+        folder: root.path().join("exports"),
+        format: Format::H264,
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    let settings = Detection {
+        before: 4.25,
+        after: 1.25,
+        ..Default::default()
+    };
+    let scan = scan::scan(
+        &tools,
+        &profile,
+        std::slice::from_ref(&source),
+        &options.folder,
+        &settings,
+        &job,
+    )?;
+    assert_eq!(scan.clips.len(), 1);
+    let clip = &scan.clips[0];
+    assert_eq!((clip.start, clip.peak, clip.end), (1., 5.25, 6.5));
+    // Speech chunks and the five-second reaction sample use this mono decode.
+    for (start, length) in [(0., 12.), (1.2, 5.), (clip.peak - 2., 5.)] {
+        let mut cmd = tools.audio(&source, &clip.media, 0, start, length);
+        let raw = job::capture(cmd.args(["-f", "s16le", "pipe:1"]), &job.stop, 30, 400_000)?;
+        assert_eq!(raw.len(), (length * 32_000.) as usize);
+        let first = raw
+            .chunks_exact(2)
+            .position(|v| i16::from_le_bytes([v[0], v[1]]).unsigned_abs() > 512)
+            .expect("expected the tone");
+        let at = start + first as f64 / 16_000.;
+        assert!(
+            (5.05..5.13).contains(&at),
+            "tone at {at} after seek to {start}"
+        );
+    }
+    let onset = |clip: &Clip, at| preview_onset(&tools, clip, 0, at, &job.stop);
+    for at in [clip.start, 4.13] {
+        assert!((5.05..5.13).contains(&(at + onset(clip, at)?.unwrap())));
+    }
+    let encoded = |clip: &Clip| -> Result<Clip> {
+        let out = export::render(&tools, clip, 1, &options, &Capabilities::default(), &job)?;
+        let media = tools.probe(&out.path, &job.stop)?;
+        assert_eq!(media.audio_tracks, 1);
+        scan::manual(out.path, media, 0., clip.duration())
+    };
+    let cut = encoded(clip)?;
+    assert!((5.05..5.13).contains(&(clip.start + onset(&cut, 0.)?.unwrap())));
+    // Even a cut entirely before the first packet should preserve a silent track.
+    let early = scan::manual(source, clip.media.clone(), 0., 2.)?;
+    assert_eq!(onset(&encoded(&early)?, 0.)?, None);
+    Ok(())
+}
+
+#[test]
+fn cropping_keeps_delayed_video_in_sync_and_excludes_frames_after_the_cut() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("late picture.mp4");
+    let job = Job::default();
+    // The picture starts one second after the audio. A flash and a beep
+    // coincide at 2s on the recording clock, 1s into the video stream.
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-itsoffset",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=blue:s=320x180:r=20:d=3,drawbox=color=white:t=fill:enable='between(t,1,1.48)'",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='if(between(t,2,2.5),0.35*sin(2*PI*440*t),0)':s=48000:d=4",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "20",
+        "-c:a",
+        "aac",
+        "-aac_coder",
+        "twoloop",
+        "-fps_mode",
+        "passthrough",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let media = tools.probe(&source, &job.stop)?;
+    let options = Export {
+        folder: root.path().join("exports"),
+        format: Format::Square,
+        framing: Framing::Action,
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    for end in [1.8, 3.25] {
+        let clip = scan::manual(source.clone(), media.clone(), 0.4, end)?;
+        let output = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+        let encoded = tools.probe(&output.path, &job.stop)?;
+        let cut = scan::manual(output.path, encoded, 0., clip.duration())?;
+        let mut flash = None;
+        preview::video(&tools, &cut, 0., &job.stop, |frame| {
+            let center = (frame.size[1] / 2 * frame.size[0] + frame.size[0] / 2) * 3;
+            if flash.is_none() && frame.rgb[center] > 180 {
+                flash = Some(frame.number as f64 / f64::from(preview::FPS));
+            }
+            Ok(())
+        })?;
+        let tone = preview_onset(&tools, &cut, 0, 0., &job.stop)?;
+        if end < 2. {
+            assert_eq!((flash, tone), (None, None), "included the later event");
+        } else {
+            let (flash, tone) = (flash.unwrap(), tone.unwrap());
+            assert!((flash - 1.6).abs() < 0.06 && (tone - flash).abs() < 0.06);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn sound_before_the_first_picture_survives_seeking_and_export() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("intro.mp4");
+    let job = Job::default();
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-itsoffset",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=white:s=320x180:r=20:d=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='if(between(t,0.5,0.75),0.35*sin(2*PI*440*t),0)':s=48000:d=4",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-g",
+        "20",
+        "-c:a",
+        "aac",
+        "-aac_coder",
+        "twoloop",
+        "-fps_mode",
+        "passthrough",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let media = tools.probe(&source, &job.stop)?;
+    let original = scan::manual(source.clone(), media.clone(), 0., 3.25)?;
+    for known in [true, false] {
+        let mut clip = original.clone();
+        if !known {
+            clip.media.video_start = None;
+        }
+        for at in [0., 0.4, 0.99] {
+            assert!(matches!(
+                preview::still(&tools, &clip, at, &job.stop)?,
+                preview::Still::BeforePicture(first) if (first - 1.).abs() < 0.001
+            ));
+        }
+        let preview::Still::Frame(frame) = preview::still(&tools, &clip, 1., &job.stop)? else {
+            panic!("missing first picture");
+        };
+        assert_eq!(frame.size, [960, 540]);
+        assert!(frame.rgb[0] > 180);
+        assert_eq!(clip.media.video_start.is_some(), known);
+    }
+    assert!(tools.sheet(&source, &media, 0., 0.7, &job.stop).is_err());
+    let jpeg = tools.sheet(&source, &media, 0.4, 3.4, &job.stop)?;
+    let sheet = image::load_from_memory(&jpeg)?.into_luma8();
+    for panel in 0..6 {
+        let luma = sheet.get_pixel(208 + panel % 3 * 418, 117 + panel / 3 * 236)[0];
+        assert_eq!(luma > 200, panel >= 2, "panel {panel}: {luma}");
+    }
+    for start in [0., 0.4] {
+        let onset = preview_onset(&tools, &original, 0, start, &job.stop)?;
+        assert!((0.48..0.52).contains(&(start + onset.expect("missing intro"))));
+        let mut cmd = tools.audio(&source, &media, 0, start, 1.5);
+        let raw = job::capture(cmd.args(["-f", "s16le", "pipe:1"]), &job.stop, 30, 60_000)?;
+        assert_eq!(raw.len(), 48_000);
+        let index = raw
+            .chunks_exact(2)
+            .position(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs() > 3500)
+            .expect("missing intro in scan");
+        assert!((0.48..0.52).contains(&(start + index as f64 / 16_000.)));
+    }
+    let mut options = Export {
+        folder: root.path().join("exports"),
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    for (format, mute) in [
+        (Format::Copy, false),
+        (Format::H264, false),
+        (Format::Square, true),
+    ] {
+        options.format = format;
+        options.mute = mute;
+        let mut clip = scan::manual(source.clone(), media.clone(), 0.4, 3.25)?;
+        if !mute {
+            // Recover picture timing with or without an exact stream count.
+            clip.media.audio_tracks_known = format == Format::H264;
+            clip.media.video_start = None;
+            let onset = preview_onset(&tools, &clip, 0, 0.4, &job.stop)?.expect("intro omitted");
+            assert!((0.08..0.12).contains(&onset));
+        }
+        let output = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+        if !mute {
+            assert!(clip.media.video_start.is_none());
+        }
+        let encoded = tools.probe(&output.path, &job.stop)?;
+        let cut = scan::manual(output.path, encoded, 0., 2.6)?;
+        if !mute {
+            let onset = preview_onset(&tools, &cut, 0, 0., &job.stop)?.expect("intro omitted");
+            assert!((0.06..0.14).contains(&onset), "{format:?}: {onset}");
+        }
+        if format != Format::Copy {
+            assert!((output.duration - clip.duration()).abs() < 0.06);
+        }
+        let mut first_white = None;
+        preview::video(&tools, &cut, 0., &job.stop, |frame| {
+            if frame.rgb[0] > 180 && first_white.is_none() {
+                first_white = Some(frame.number as f64 / f64::from(preview::FPS));
+            }
+            Ok(())
+        })?;
+        assert!((first_white.unwrap() - 0.6).abs() < 0.06, "{format:?}");
+    }
+    for end in [0.7, 1.] {
+        assert!(original.check_range(0., end).is_err());
+        let error = scan::manual(source.clone(), media.clone(), 0., end).unwrap_err();
+        assert!(error.to_string().contains("first video frame"));
+    }
+    // Older saved ranges must remain readable, but may not be exported
+    // after the missing first-frame timing is recovered.
+    let mut imported = media;
+    imported.video_start = None;
+    let empty = scan::manual(source, imported, 0., 0.7)?;
+    let error = export::render(&tools, &empty, 1, &options, &Default::default(), &job).unwrap_err();
+    assert!(error.to_string().contains("first video frame"));
+    assert_eq!(fs::read_dir(&options.folder)?.count(), 3);
+    Ok(())
+}
+
+#[test]
+fn a_delayed_44100_hz_mono_track_encodes_after_silence() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("delayed.mkv");
+    let job = Job::default();
+    // With FFmpeg 9.1 the default NMR encoder can stop making progress
+    // at the change from silence to this 440 Hz tone at 192 kb/s.
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=blue:s=320x180:r=24:d=3",
+        "-itsoffset",
+        "1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=2",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "2",
+        "-c:a",
+        "pcm_s16le",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let clip = scan::manual(source.clone(), tools.probe(&source, &job.stop)?, 0.25, 2.5)?;
+    let options = Export {
+        folder: root.path().join("encoded"),
+        format: Format::H264,
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    let out = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+    let media = tools.probe(&out.path, &job.stop)?;
+    assert_eq!(media.audio_tracks, 1);
+    let cut = scan::manual(out.path, media, 0., 2.25)?;
+    let onset = preview_onset(&tools, &cut, 0, 0., &job.stop)?.unwrap();
+    assert!((0.72..=0.78).contains(&onset), "tone starts at {onset}");
+    Ok(())
+}
+
+#[test]
+fn a_late_second_track_cannot_be_dropped_or_replaced_by_the_first() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let job = Job::default();
+    let source = root.path().join("two clocks.mp4");
+    let mut cmd = tools.ff();
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=black:size=320x180:rate=12:duration=6",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=800:sample_rate=16000:duration=6",
+        "-itsoffset",
+        "3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=300:sample_rate=48000:duration=3",
+        "-map",
+        "0:v",
+        "-map",
+        "1:a",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-preset",
+        "ultrafast",
+        "-g",
+        "120",
+        "-c:a",
+        "aac",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let info = tools.probe(&source, &job.stop)?;
+    assert_eq!(info.audio_tracks, 2);
+    let early = scan::manual(source.clone(), info.clone(), 0., 2.)?;
+    let across = scan::manual(source, info, 1.25, 5.)?;
+    let caps = Capabilities::default();
+    let mut options = Export {
+        folder: root.path().join("exports"),
+        hardware: Hardware::Cpu,
+        ..Default::default()
+    };
+    let render =
+        |clip: &Clip, options: &Export| export::render(&tools, clip, 1, options, &caps, &job);
+    // MP4 drops packetless tracks. Never publish an apparently successful
+    // export that silently omitted the microphone or substituted other audio.
+    for (track, counts) in [
+        (None, "expected 2, found 1"),
+        (Some(2), "expected 1, found 0"),
+    ] {
+        options.audio_track = track;
+        let error = render(&early, &options).unwrap_err().to_string();
+        assert!(
+            error.contains(counts) && error.contains("precise cut"),
+            "{error}"
+        );
+        assert_eq!(fs::read_dir(&options.folder)?.count(), 0);
+    }
+    // A lossless cut that includes both tracks can have a long keyframe lead-in.
+    options.audio_track = None;
+    let copied = render(&across, &options)?;
+    assert!(copied.duration > across.duration() + 0.5);
+    assert!(copied.warning.contains("Check the edges"));
+    assert_eq!(
+        copied.duration,
+        tools.probe(&copied.path, &job.stop)?.duration
+    );
+
+    options.format = Format::H264;
+    let encoded = |clip: &Clip, options: &Export| -> Result<Clip> {
+        let out = render(clip, options)?;
+        assert!(out.warning.is_empty());
+        let media = tools.probe(&out.path, &job.stop)?;
+        scan::manual(out.path, media, 0., clip.duration())
+    };
+    let onset = |clip: &Clip, track| preview_onset(&tools, clip, track, clip.start, &job.stop);
+    for clip in [&across, &encoded(&across, &options)?] {
+        assert_eq!(clip.media.audio_tracks, 2);
+        assert!(onset(clip, 0)?.unwrap() < 0.03);
+        assert!((1.70..1.80).contains(&onset(clip, 1)?.unwrap()));
+    }
+    options.audio_track = Some(2);
+    let sole = encoded(&early, &options)?;
+    assert_eq!(sole.media.audio_tracks, 1);
+    assert_eq!(onset(&sole, 0)?, None);
+    let sole = encoded(&across, &options)?;
+    assert_eq!(sole.media.audio_tracks, 1);
+    assert!((1.70..1.80).contains(&onset(&sole, 0)?.unwrap()));
+    Ok(())
+}
+
 #[test]
 fn contact_sheet_starts_at_the_requested_time_even_between_frames() -> Result<()> {
     let Some(tools) = ffmpeg() else { return Ok(()) };
@@ -129,8 +573,9 @@ fn contact_sheet_starts_at_the_requested_time_even_between_frames() -> Result<()
         "ultrafast",
     ]);
     job::run(cmd.arg(&source), &stop, 30)?;
+    let media = tools.probe(&source, &stop)?;
     for offset in [0., 0.017, 0.45] {
-        let bytes = tools.sheet(&source, offset, 12. + offset, &stop)?;
+        let bytes = tools.sheet(&source, &media, offset, 12. + offset, &stop)?;
         let sheet = image::load_from_memory(&bytes)?.into_luma8();
         assert_eq!(sheet.dimensions(), (1252, 470));
         for panel in 0..6 {
@@ -141,6 +586,107 @@ fn contact_sheet_starts_at_the_requested_time_even_between_frames() -> Result<()
                 "panel {panel}, seek {offset}"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn cuts_keep_the_picture_orientation_but_drop_private_tags_and_chapters() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let mut clip = recording(&tools, root.path())?;
+    let job = Job::default();
+    let source = root.path().join("portrait.mp4");
+    let metadata = root.path().join("chapter.txt");
+    fs::write(
+        &metadata,
+        ";FFMETADATA1\ntitle=private-title\ncomment=private-comment\n\
+         [CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=4000\ntitle=private-chapter\n",
+    )?;
+    let rotate = |matrix: bool| {
+        let mut cmd = tools.ff();
+        cmd.arg("-y");
+        if matrix {
+            cmd.args(["-display_rotation", "90"]);
+        }
+        cmd.arg("-i")
+            .arg(&clip.source)
+            .args(["-f", "ffmetadata", "-i"])
+            .arg(&metadata);
+        cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0",
+            "-c",
+            "copy",
+            "-map_metadata",
+            "1",
+            "-map_chapters",
+            "1",
+            "-metadata:s:a:0",
+            "handler_name=private-audio",
+            "-metadata:s:v:0",
+            "handler_name=private-video",
+        ]);
+        if !matrix {
+            cmd.args(["-metadata:s:v:0", "rotate=90"]);
+        }
+        job::run(cmd.arg(&source), &job.stop, 30)
+    };
+    // Older FFmpeg versions set the display matrix via a rotate tag.
+    rotate(true).or_else(|_| rotate(false))?;
+    let tags = |path: &Path| -> Result<String> {
+        let mut cmd = job::command(&tools.ffprobe);
+        cmd.args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_entries",
+            "format_tags:stream_tags:chapter_tags:chapter=id",
+            "-i",
+        ])
+        .arg(path);
+        Ok(String::from_utf8(job::capture(
+            &mut cmd, &job.stop, 30, 65536,
+        )?)?)
+    };
+    let originals = tags(&source)?;
+    for marker in [
+        "private-title",
+        "private-chapter",
+        "private-audio",
+        "private-video",
+    ] {
+        assert!(originals.contains(marker), "fixture missing {marker}");
+    }
+    clip.media = tools.probe(&source, &job.stop)?;
+    clip.source = source;
+    assert_eq!((clip.media.width, clip.media.height), (480, 270));
+    assert_eq!(clip.media.oriented_size(), (270, 480));
+    let check_frame = |path: &Path| -> Result<()> {
+        let frame = image::load_from_memory(&tools.frame(path, 0.2, &job.stop)?)?;
+        assert_eq!((frame.width(), frame.height()), (304, 540));
+        Ok(())
+    };
+    check_frame(&clip.source)?;
+    for format in [Format::Copy, Format::H264] {
+        let options = Export {
+            folder: root.path().join("exports"),
+            format,
+            hardware: Hardware::Cpu,
+            ..Default::default()
+        };
+        let output = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+        let properties = tools.probe(&output.path, &job.stop)?;
+        assert_eq!(properties.oriented_size(), (270, 480));
+        assert_eq!(properties.rotation_degrees != 0, format == Format::Copy);
+        check_frame(&output.path)?;
+        let result = tags(&output.path)?;
+        assert!(!result.contains("private-"), "{format:?}: {result}");
+        let info: serde_json::Value = serde_json::from_str(&result)?;
+        assert!(info["chapters"].as_array().is_none_or(Vec::is_empty));
     }
     Ok(())
 }
@@ -158,7 +704,7 @@ fn video_and_audio_survive_real_cuts_and_cpu_fallback() -> Result<()> {
     };
     let frame = tools.frame(&clip.source, clip.peak, &job.stop)?;
     assert_eq!(image::load_from_memory(&frame)?.width(), 960);
-    let sheet = tools.sheet(&clip.source, clip.start, clip.end, &job.stop)?;
+    let sheet = tools.sheet(&clip.source, &clip.media, clip.start, clip.end, &job.stop)?;
     assert_eq!(image::load_from_memory(&sheet)?.width(), 1252);
     let copied = export::render(&tools, &clip, 1, &options, &caps, &job)?;
     assert_eq!(copied.encoder, "copy");
@@ -324,6 +870,70 @@ fn export_preserves_only_the_requested_audio_and_never_substitutes_a_track() -> 
     assert_eq!(tools.probe(&both.path, &job.stop)?.audio_tracks, 2);
     assert_eq!(fs::read_dir(&options.folder)?.count(), 6);
     assert!(!profile.load(&id)?.clips[0].media.audio_tracks_known);
+    Ok(())
+}
+
+#[test]
+fn anamorphic_video_uses_display_aspect_for_review_and_resized_exports() -> Result<()> {
+    let Some(tools) = ffmpeg() else { return Ok(()) };
+    let root = tempfile::tempdir()?;
+    let source = root.path().join("wide.mp4");
+    let job = Job::default();
+    let mut cmd = tools.ff();
+    // 720x576 with 64:45 pixels displays as 16:9. The middle gray region
+    // is square on screen and should just fill a square center crop.
+    cmd.args([
+        "-f",
+        "lavfi",
+        "-i",
+        "color=white:size=720x576:rate=24:duration=2",
+        "-vf",
+        "drawbox=x=156:y=0:w=408:h=576:color=gray:t=fill,setsar=64/45",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "2",
+    ]);
+    job::run(cmd.arg(&source), &job.stop, 30)?;
+    let clip = scan::manual(source.clone(), tools.probe(&source, &job.stop)?, 0., 1.)?;
+    let poster = image::load_from_memory(&tools.frame(&source, 0., &job.stop)?)?.into_luma8();
+    assert_eq!(poster.dimensions(), (960, 540));
+    preview::video(&tools, &clip, 0., &job.stop, |frame| {
+        assert_eq!(frame.size, [960, 540]);
+        Ok(())
+    })?;
+    let sheet = image::load_from_memory(&tools.sheet(&source, &clip.media, 0., 2., &job.stop)?)?
+        .into_luma8();
+    for panel in 0..6 {
+        let y = 117 + panel / 3 * 236;
+        let x = panel % 3 * 418;
+        assert!(sheet.get_pixel(x + 20, y)[0] > 235);
+        assert!(sheet.get_pixel(x + 208, y)[0].abs_diff(128) < 14);
+    }
+    for (format, framing, edge) in [
+        (Format::Landscape, Framing::Fit, 255),
+        (Format::Square, Framing::Action, 128),
+    ] {
+        let options = Export {
+            format,
+            framing,
+            hardware: Hardware::Cpu,
+            folder: root.path().join("cuts"),
+            ..Default::default()
+        };
+        let out = export::render(&tools, &clip, 1, &options, &Default::default(), &job)?;
+        let frame = image::load_from_memory(&tools.frame(&out.path, 0., &job.stop)?)?.into_luma8();
+        let y = frame.height() / 2;
+        for x in [frame.width() / 20, frame.width() * 19 / 20] {
+            assert!(
+                frame.get_pixel(x, y)[0].abs_diff(edge) < 14,
+                "{format:?}, x={x}"
+            );
+        }
+        assert!(frame.get_pixel(frame.width() / 2, y)[0].abs_diff(128) < 14);
+    }
     Ok(())
 }
 
@@ -511,14 +1121,29 @@ fn cancelling_during_an_encode_removes_staging_and_preserves_finished_cuts() -> 
     let root = tempfile::tempdir()?;
     let profile = Profile::isolated(root.path().join("profile"));
     let clip = recording(&tools, root.path())?;
+    // Extend the fixture cheaply with stream copy. A short input may already
+    // have finished when FFmpeg first reports a nonzero timestamp.
+    let source = root.path().join("long.mkv");
+    let mut cmd = tools.ff();
+    cmd.args(["-stream_loop", "36", "-i"])
+        .arg(&clip.source)
+        .args(["-c", "copy"])
+        .arg(&source);
+    job::run(&mut cmd, &Stop::default(), 30)?;
+    let long = scan::manual(
+        source.clone(),
+        tools.probe(&source, &Stop::default())?,
+        0.,
+        180.,
+    )?;
     let mut scan = Scan {
-        clips: vec![clip; 2],
+        clips: vec![clip, long],
         ..Default::default()
     };
     profile.save(&mut scan)?;
     let options = Export {
         folder: root.path().join("clips"),
-        format: Format::H264,
+        format: Format::Vertical,
         hardware: Hardware::Cpu,
         ..Default::default()
     };
@@ -526,7 +1151,7 @@ fn cancelling_during_an_encode_removes_staging_and_preserves_finished_cuts() -> 
     // The second encoder has to emit output time before we cancel. A stop
     // between files would leave the cleanup of a live staging file untested.
     let job = Job::new(cancel.clone(), move |p, text| {
-        if p > 0.53 && text.starts_with("Exporting ") {
+        if (0.53..0.95).contains(&p) && text.starts_with("Exporting ") {
             cancel.cancel();
         }
     });

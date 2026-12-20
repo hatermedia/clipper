@@ -27,6 +27,7 @@ enum View {
     AddCut,
     Trim,
     InvalidRange,
+    IntroRange,
     Tighten,
     PreviewRange,
     SaveTrim,
@@ -36,6 +37,7 @@ enum View {
     NoMatches,
     ClearSearch,
     Export,
+    ExportCurrent,
     WriteKept,
     Library,
     Archived,
@@ -274,6 +276,7 @@ impl Workbench {
                 view,
                 View::AddCut
                     | View::InvalidRange
+                    | View::IntroRange
                     | View::Tighten
                     | View::PreviewRange
                     | View::SaveTrim
@@ -341,6 +344,21 @@ impl Workbench {
                     "Expected to reject a missed peak"
                 );
             }
+            View::IntroRange => {
+                let draft = self.draft.as_ref().context("No active edit")?;
+                let first = draft
+                    .video
+                    .media
+                    .video_start
+                    .context("Unknown picture start")?;
+                ensure!(first > 0.2, "Expected an audio intro");
+                self.seek(first / 2., false);
+                self.set_boundary(false);
+                ensure!(
+                    self.draft.as_ref().unwrap().check().is_err(),
+                    "Expected to reject a range without a picture"
+                );
+            }
             View::Tighten => {
                 let draft = self.draft.as_ref().context("No active edit")?;
                 let start = draft.start.midpoint(draft.video.peak);
@@ -398,6 +416,11 @@ impl Workbench {
                 self.filter();
             }
             View::Export => self.inspector = Inspector::Export,
+            View::ExportCurrent => {
+                ensure!(self.current().is_some(), "Select a clip before exporting");
+                self.export_kept = false;
+                self.inspector = Inspector::Export;
+            }
             View::WriteKept => {
                 ensure!(
                     !self.prefs.export.folder.as_os_str().is_empty(),

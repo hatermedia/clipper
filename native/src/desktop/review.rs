@@ -223,12 +223,8 @@ impl Workbench {
             .video()
             .map_or_else(|| text.clone(), |clip| human_path(&clip.source));
         let meta = self.video().map(|clip| {
-            format!(
-                "{} × {}  ·  {}",
-                clip.media.width,
-                clip.media.height,
-                clock(clip.media.duration)
-            )
+            let (w, h) = clip.media.oriented_size();
+            format!("{w} × {h}  ·  {}", clock(clip.media.duration))
         });
         let resizable = self.inspector == Inspector::Export
             && self.prefs.export.format.dimensions().is_some()
@@ -284,7 +280,8 @@ impl Workbench {
                 ui.label(small(if draft.preview.is_some() { "Cut preview" } else { "Full recording" }));
             }
             if wide && let Some(meta) = meta {
-                ui.label(small(meta));
+                ui.label(small(meta))
+                    .on_hover_text("Frame size after rotation and recording length. Pixel shape can change the displayed proportions.");
             }
         });
     }
@@ -324,7 +321,13 @@ impl Workbench {
         } else if self.player.loading() && self.player.texture.is_none() {
             Some(("Loading frame...", SECONDARY, String::new()))
         } else {
-            None
+            self.player.before_picture.map(|first| {
+                (
+                    "Before the first picture",
+                    SECONDARY,
+                    format!("Video starts at {} in this recording.", timecode(first)),
+                )
+            })
         };
         if let Some((title, color, detail)) = status {
             let inset = rect.shrink2(vec2(30., 12.));

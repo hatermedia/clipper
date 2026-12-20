@@ -4,7 +4,7 @@ use crate::{
     assets,
     job::{self, Job},
     media::Tools,
-    model::{Detection, Line, Media, clock},
+    model::{Clip, Detection, Line, Media, clock},
     storage::Profile,
 };
 use anyhow::{Context, Result, ensure};
@@ -76,7 +76,7 @@ pub fn transcribe(
         let part = job.part(0.04, 1.).item(index, count);
         part.check()?;
         part.progress(0., "Preparing speech audio");
-        let mut audio = tools.audio(source, settings.track, start, length);
+        let mut audio = tools.audio(source, info, settings.track, start, length);
         job::run(audio.args(["-y", "-f", "wav"]).arg(&wav), &part.stop, 120)?;
         if wav.metadata()?.len() < 3200 {
             continue;
@@ -130,14 +130,14 @@ pub fn transcribe(
 
 /// Provide a finite WAV header; a pipe-produced WAV normally has an unknown
 /// size, which some audio projectors cannot read reliably.
-pub fn reaction_sample(
-    tools: &Tools,
-    source: &Path,
-    track: usize,
-    peak: f64,
-    job: &Job,
-) -> Result<Vec<u8>> {
-    let mut cmd = tools.audio(source, track, (peak - 2.).max(0.), 5.);
+pub fn reaction_sample(tools: &Tools, clip: &Clip, track: usize, job: &Job) -> Result<Vec<u8>> {
+    let mut cmd = tools.audio(
+        &clip.source,
+        &clip.media,
+        track,
+        (clip.peak - 2.).max(0.),
+        5.,
+    );
     let pcm = job::capture(cmd.args(["-f", "s16le", "pipe:1"]), &job.stop, 25, 320_000)?;
     ensure!(
         pcm.len() >= 3200,

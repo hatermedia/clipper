@@ -123,11 +123,13 @@ impl<'a> Director<'a> {
         &mut self,
         tools: &Tools,
         source: &Path,
+        media: &Media,
         track: &Track,
         job: &Job,
     ) -> Result<Vec<Candidate>> {
         let settings = self.settings;
-        let windows = windows(track, settings);
+        let windows = windows(track, settings, media.first_picture());
+        ensure!(!windows.is_empty(), "No picture during this recording");
         let startup = if self.guard.loaded() { 0. } else { 0.14 };
         self.call(false, &job.part(0., startup), |_, _| Ok(()))?;
         let mut candidates = Vec::new();
@@ -149,7 +151,7 @@ impl<'a> Director<'a> {
             );
             let result = self.call(false, &part, |service, request| {
                 request.progress(0.12, &title);
-                let jpeg = tools.sheet(source, start, end, &request.stop)?;
+                let jpeg = tools.sheet(source, media, start, end, &request.stop)?;
                 service.review(&jpeg, &settings.focus, &request.stop)
             });
             job.check()?;
@@ -211,7 +213,7 @@ impl<'a> Director<'a> {
             let track = self.settings.track;
             let reaction = self.call(true, &part, |service, request| {
                 request.progress(0.15, &format!("Checking reactions ({}/{count})", i + 1));
-                let wav = speech::reaction_sample(tools, &clip.source, track, clip.peak, request)?;
+                let wav = speech::reaction_sample(tools, clip, track, request)?;
                 service.listen(&wav, &request.stop)
             })?;
             review::corroborate(clip, reaction);
@@ -252,7 +254,7 @@ impl<'a> Director<'a> {
             &job.part(measured, spoken),
         )?;
         let mut candidates = if ai {
-            self.review(tools, source, &track, &job.part(spoken, 0.99))?
+            self.review(tools, source, &info, &track, &job.part(spoken, 0.99))?
         } else {
             review::quick(&track, settings)
         };
@@ -273,31 +275,35 @@ impl<'a> Director<'a> {
 
 /// Normal mode covers short clips densely, then balances the strongest peaks
 /// with samples distributed across longer recordings. Thorough mode keeps every
-/// overlapping window, including quiet sections and the last partial interval.
-fn windows(track: &Track, settings: &Detection) -> Vec<(f64, f64)> {
+/// overlapping window. Start at the first picture: an audio-only opening is
+/// still available for speech and padding, but has no visual evidence.
+fn windows(track: &Track, settings: &Detection, first: f64) -> Vec<(f64, f64)> {
     const LENGTH: f64 = 12.;
     let duration = track.duration;
-    if duration <= LENGTH {
-        return vec![(0., duration)];
+    if first >= duration {
+        return Vec::new();
+    }
+    if duration - first <= LENGTH {
+        return vec![(first, duration)];
     }
     let last = duration - LENGTH;
     let budget = (settings.limit * 4).clamp(24, 120);
-    let needed = (last / 10.).ceil() as usize + 1;
+    let needed = ((last - first) / 10.).ceil() as usize + 1;
     if settings.thorough || needed <= budget {
-        let stride = last / (needed - 1) as f64;
+        let stride = (last - first) / (needed - 1) as f64;
         return (0..needed)
             .map(|i| {
-                let start = i as f64 * stride;
+                let start = first + i as f64 * stride;
                 (start, (start + LENGTH).min(duration))
             })
             .collect();
     }
     let spread = budget / 2;
     let mut starts = (0..spread)
-        .map(|i| last * i as f64 / (spread - 1) as f64)
+        .map(|i| first + (last - first) * i as f64 / (spread - 1) as f64)
         .collect::<Vec<_>>();
     for index in track.peaks(settings.sensitivity, budget * 2, 5.) {
-        let start = (track.time(index) - LENGTH / 2.).clamp(0., last);
+        let start = (track.time(index) - LENGTH / 2.).clamp(first, last);
         if starts.iter().all(|s| (s - start).abs() > 4.) {
             starts.push(start);
         }
@@ -416,6 +422,7 @@ pub fn manual(source: PathBuf, media: Media, start: f64, end: f64) -> Result<Cli
         ..Default::default()
     };
     clip.validate()?;
+    clip.media.check_video_end(end)?;
     Ok(clip)
 }
 
@@ -431,14 +438,21 @@ mod tests {
         };
         track.ticks[4200].audio = 1.;
         let mut settings = Detection::default();
-        let sampled = windows(&track, &settings);
+        let sampled = windows(&track, &settings, 0.);
         assert_eq!(sampled.first().unwrap().0, 0.);
         assert_eq!(sampled.last().unwrap().1, 3600.);
         assert!(sampled.len() <= 48 && sampled.iter().any(|&(a, b)| a <= 2100.25 && b > 2100.25));
+        let late = windows(&track, &settings, 45.);
+        assert_eq!(late.first().unwrap().0, 45.);
+        assert_eq!(late.last().unwrap().1, 3600.);
         settings.thorough = true;
-        let full = windows(&track, &settings);
+        let full = windows(&track, &settings, 45.);
+        assert_eq!(full.first().unwrap().0, 45.);
+        assert_eq!(full.last().unwrap().1, 3600.);
         assert!(full.len() > 350 && full.windows(2).all(|p| p[0].1 >= p[1].0));
         track.duration = 3.5;
-        assert_eq!(windows(&track, &settings), [(0., 3.5)]);
+        assert_eq!(windows(&track, &settings, 0.), [(0., 3.5)]);
+        assert_eq!(windows(&track, &settings, 1.), [(1., 3.5)]);
+        assert!(windows(&track, &settings, 3.5).is_empty());
     }
 }

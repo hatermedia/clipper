@@ -15,7 +15,7 @@ declared license expression and the included notices under licenses/crates/.
 The crate sources are available from the listed crates.io URLs. Where a
 crate omitted its workspace licenses, the license texts come from the same
 upstream revision as the published crate. The packaging script verifies
-the additional license files against native/license-sources.json.
+the additional license files against packaging/native/license-sources.json.
 
 Inter and IBM Plex Mono are covered by licenses/fonts/OFL.txt. The egui
 fallback font notices for Hack, Noto Emoji, Ubuntu Light and the emoji icon

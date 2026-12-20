@@ -550,8 +550,9 @@ impl Workbench {
                 self.notice.details.extend(report.warnings);
                 for output in report.outputs {
                     self.notice.details.push(format!(
-                        "{} · {}",
+                        "{} · {:.2} s · {}",
                         output.encoder,
+                        output.duration,
                         human_path(&output.path)
                     ));
                     if let Some(srt) = output.subtitles {
